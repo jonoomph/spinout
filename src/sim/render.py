@@ -11,7 +11,10 @@ from .colors import (
 
 class RenderContext:
     def __init__(self, width, height):
-        self.ctx = moderngl.create_context()
+        # get_context() attaches to whatever GL context is current (GLX or EGL).
+        # create_context() only does that on its first call; later calls probe
+        # GLX, which fails under Wayland.
+        self.ctx = moderngl.get_context()
         self.ctx.enable(moderngl.DEPTH_TEST | moderngl.BLEND | moderngl.PROGRAM_POINT_SIZE)
         self.ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
         self.ctx.blend_equation = moderngl.FUNC_ADD

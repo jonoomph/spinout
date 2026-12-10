@@ -8,6 +8,7 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
+from scipy.spatial import cKDTree
 
 from . import plan as cfg
 
@@ -21,7 +22,7 @@ _vec2 = np.ndarray
 def _sigma_curve(t: float, steepness: float) -> float:
     """Return a 0..1 curve shaped like a logistic sigma."""
 
-    t = float(np.clip(t, 0.0, 1.0))
+    t = min(max(float(t), 0.0), 1.0)
     if steepness <= 0.0:
         return t
     half = steepness * 0.5
@@ -107,9 +108,9 @@ def _road_surface_height(
     center_surface = sample["center_surface"]
     cross_pitch_mode = str(sample.get("cross_pitch_mode", "crown"))
     if cross_pitch_mode == "bank":
-        clamped_offset = float(np.clip(offset, -half_road, half_road))
+        clamped_offset = min(max(float(offset), -half_road), half_road)
         deck_height = center_surface + math.tan(cross_pitch) * clamped_offset
-        edge_height = center_surface + math.tan(cross_pitch) * half_road * float(np.sign(offset or 1.0))
+        edge_height = center_surface + math.tan(cross_pitch) * half_road * (-1.0 if offset < 0 else 1.0)
     else:
         edge_height = center_surface - math.tan(cross_pitch) * half_road
         deck_drop = math.tan(cross_pitch) * min(abs(offset), half_road)
@@ -168,33 +169,8 @@ def _cross_pitch_at_s(
     return float(cross_pitch)
 
 
-def _collect_profile(
-    terrain,
-    path_np: list[np.ndarray],
-    half_road: float,
-    shoulder: float,
-    road_height: float,
-    cross_pitch: float,
-    cross_pitch_profile,
-    cross_pitch_mode: str,
-    ditch_width: float,
-    ditch_depth: float,
-    along_step: float,
-    smooth_span: float,
-):
-    """Gather per-sample geometry information shared by several builders."""
-
-    def base_height(x: float, z: float) -> float:
-        return float(terrain.get_height(x, z, include_roads=False))
-
-    curb_height = cfg.CURB_HEIGHT
-    ditch_sigma = float(
-        np.interp(
-            ditch_depth,
-            [cfg.DITCH_DEPTH_MIN, cfg.DITCH_DEPTH_MAX],
-            [cfg.DITCH_SIGMA_MIN, cfg.DITCH_SIGMA_MAX],
-        )
-    )
+def _centerline_samples(path_np: list[np.ndarray], along_step: float) -> list[dict]:
+    """Dense samples along the centreline: position, normal, direction and station."""
 
     s_path = [0.0]
     for p0, p1 in zip(path_np[:-1], path_np[1:]):
@@ -225,6 +201,143 @@ def _collect_profile(
             dir_last = np.array([0.0, 1.0], dtype=float)
         nrm_last = np.array([-dir_last[1], dir_last[0]], dtype=float)
         samples.append({"center": last, "nrm2": nrm_last, "s": s_path[-1], "dir2": dir_last})
+    return samples
+
+
+def _smooth_along(heights: np.ndarray, s_values: np.ndarray, along_step: float, smooth_span: float) -> np.ndarray:
+    """Gaussian-smooth centreline heights over ``smooth_span`` metres."""
+
+    if len(heights) < 2 or smooth_span <= 1e-6:
+        return heights
+    diffs = np.diff(s_values)
+    valid = diffs[diffs > 1e-6]
+    mean_step = float(np.mean(valid)) if valid.size else float(along_step)
+    step = max(mean_step, float(along_step), 1e-3)
+    sigma_samples = smooth_span / step
+    if sigma_samples <= 1e-3:
+        return heights
+    return gaussian_filter1d(heights, sigma=sigma_samples, mode="nearest")
+
+
+def _path_key(path_np: list[np.ndarray]) -> tuple:
+    if not path_np:
+        return (0,)
+    first, last = path_np[0], path_np[-1]
+    return (len(path_np), float(first[0]), float(first[1]), float(last[0]), float(last[1]))
+
+
+def _profile_key(path_np, half_road, shoulder, road_height, cross_pitch, cross_pitch_mode, ditch_width) -> tuple:
+    return _path_key(path_np) + (
+        float(half_road), float(shoulder), float(road_height), float(cross_pitch),
+        str(cross_pitch_mode), float(ditch_width),
+    )
+
+
+def _grade_terrain(
+    terrain,
+    path_np: list[np.ndarray],
+    half_road: float,
+    shoulder: float,
+    road_height: float,
+    max_edge_drop: float,
+    along_step: float,
+    smooth_span: float,
+) -> None:
+    """Cut and fill the heightmap so the ground meets the road.
+
+    The road's centreline elevation is designed from the natural ground
+    (smoothed along the road, plus ``road_height``).  The heightmap is then
+    reshaped around it: close to the road the ground is set ``road_height``
+    below the centreline, and further out it eases back to the natural ground
+    at no more than ``GRADE_MAX_SLOPE``.  Hills beside the road are cut back
+    and hollows are filled, instead of leaving the deck on a tall embankment.
+
+    The design is stored on ``terrain.road_design`` so the collision surface
+    and the render mesh use the same elevations.
+    """
+
+    samples = _centerline_samples(path_np, along_step)
+    if len(samples) < 2:
+        return
+    centers = np.array([smp["center"] for smp in samples], dtype=float)
+    s_values = np.array([float(smp["s"]) for smp in samples], dtype=float)
+
+    eps = 1e-6
+    ground = np.array(
+        [
+            terrain._height_from_grid(
+                min(max(c[0], 0.0), terrain.width - eps),
+                min(max(c[1], 0.0), terrain.height - eps),
+            )
+            for c in centers
+        ],
+        dtype=float,
+    )
+    surface = _smooth_along(ground, s_values, along_step, smooth_span) + road_height
+
+    # Ground level beside the road, relative to the centreline surface.  Keep
+    # it below the lowest deck edge so the heightmap never pokes through.
+    bed = max(road_height, max_edge_drop + cfg.GRADE_MIN_BED)
+    formation = surface - bed
+
+    xs = np.arange(terrain.res_x) * terrain.cell_size_x
+    zs = np.arange(terrain.res_z) * terrain.cell_size_z
+    grid_x, grid_z = np.meshgrid(xs, zs, indexing="ij")
+    points = np.column_stack([grid_x.ravel(), grid_z.ravel()])
+
+    cell_diag = math.hypot(terrain.cell_size_x, terrain.cell_size_z)
+    flat_width = half_road + shoulder + cell_diag
+    reach = flat_width + cfg.GRADE_BLEND_MAX
+    dist, idx = cKDTree(centers).query(points, distance_upper_bound=reach)
+    near = np.isfinite(dist)
+    if not near.any():
+        terrain.road_design = {"key": _path_key(path_np), "s": s_values, "surface": surface}
+        return
+
+    heights = terrain.heights.ravel().copy()
+    natural = heights[near]
+    delta = formation[idx[near]] - natural
+    blend = np.clip(
+        1.5 * np.abs(delta) / max(cfg.GRADE_MAX_SLOPE, 1e-6),
+        cfg.GRADE_BLEND_MIN,
+        cfg.GRADE_BLEND_MAX,
+    )
+    t = np.clip((dist[near] - flat_width) / blend, 0.0, 1.0)
+    weight = 1.0 - t * t * (3.0 - 2.0 * t)
+    heights[near] = natural + weight * delta
+    terrain.heights = heights.reshape(terrain.heights.shape)
+    terrain.road_design = {"key": _path_key(path_np), "s": s_values, "surface": surface}
+
+
+def _collect_profile(
+    terrain,
+    path_np: list[np.ndarray],
+    half_road: float,
+    shoulder: float,
+    road_height: float,
+    cross_pitch: float,
+    cross_pitch_profile,
+    cross_pitch_mode: str,
+    ditch_width: float,
+    ditch_depth: float,
+    along_step: float,
+    smooth_span: float,
+):
+    """Gather per-sample geometry information shared by several builders."""
+
+    def base_height(x: float, z: float) -> float:
+        return float(terrain.get_height(x, z, include_roads=False))
+
+    curb_height = cfg.CURB_HEIGHT
+    ditch_sigma = float(
+        np.interp(
+            ditch_depth,
+            [cfg.DITCH_DEPTH_MIN, cfg.DITCH_DEPTH_MAX],
+            [cfg.DITCH_SIGMA_MIN, cfg.DITCH_SIGMA_MAX],
+        )
+    )
+
+    samples = _centerline_samples(path_np, along_step)
 
     sample_info: list[dict] = []
     raw_heights: list[float] = []
@@ -247,31 +360,22 @@ def _collect_profile(
         )
 
     max_ditch_width = 0.0
+    design = getattr(terrain, "road_design", None)
+    if design is not None and design.get("key") != _path_key(path_np):
+        design = None
     if sample_info:
-        heights_arr = np.array(raw_heights, dtype=float)
-        if len(heights_arr) >= 2 and smooth_span > 1e-6:
-            s_arr = np.array(s_values, dtype=float)
-            diffs = np.diff(s_arr)
-            valid = diffs[diffs > 1e-6]
-            if valid.size:
-                mean_step = float(np.mean(valid))
-            else:
-                mean_step = float(along_step)
-            step = max(mean_step, float(along_step), 1e-3)
-            sigma_samples = smooth_span / step
-            if sigma_samples > 1e-3:
-                smooth_heights = gaussian_filter1d(
-                    heights_arr, sigma=sigma_samples, mode="nearest"
-                )
-            else:
-                smooth_heights = heights_arr
+        s_arr = np.array(s_values, dtype=float)
+        if design is not None:
+            # The terrain was graded for this road: use its design elevations.
+            smooth_heights = np.interp(s_arr, design["s"], design["surface"]) - road_height
         else:
-            smooth_heights = heights_arr
-
-        if heights_arr.size:
-            lift = float(np.max(heights_arr - smooth_heights))
-            if lift > 0.0:
-                smooth_heights = smooth_heights + lift
+            heights_arr = np.array(raw_heights, dtype=float)
+            smooth_heights = _smooth_along(heights_arr, s_arr, along_step, smooth_span)
+            # Without grading the deck has to clear the highest ground under it.
+            if heights_arr.size:
+                lift = float(np.max(heights_arr - smooth_heights))
+                if lift > 0.0:
+                    smooth_heights = smooth_heights + lift
 
     for idx, info in enumerate(sample_info):
         center_surface = float(smooth_heights[idx] + road_height)
@@ -306,6 +410,9 @@ def _collect_profile(
     offsets = _build_offsets(half_road, shoulder, max_ditch_width)
 
     return {
+        "key": _profile_key(
+            path_np, half_road, shoulder, road_height, cross_pitch, cross_pitch_mode, ditch_width
+        ),
         "samples": samples,
         "sample_info": sample_info,
         "offsets": offsets,
@@ -325,6 +432,7 @@ class RoadSurface:
 
     def __init__(self, terrain, profile: dict):
         self.terrain = terrain
+        self.profile = profile
         self.sample_info = profile.get("sample_info", [])
         self.half_road = float(profile.get("half_road", 0.0))
         self.shoulder = float(profile.get("shoulder", 0.0))
@@ -617,20 +725,35 @@ def build_road_vertices(
         + t * (cfg.ROAD_PROFILE_SMOOTH_MAX - cfg.ROAD_PROFILE_SMOOTH_MIN)
     )
 
-    profile = _collect_profile(
-        terrain,
-        path_np,
-        half_road,
-        shoulder,
-        road_height,
-        cross_pitch,
-        cross_pitch_profile,
-        cross_pitch_mode,
-        ditch_width,
-        ditch_depth,
-        along_step,
-        smooth_span,
+    # The collision surface built by ``apply_plan`` already holds this exact
+    # geometry; reuse it rather than evaluating every cross-section again.
+    road_surface = getattr(terrain, "road_surface", None)
+    profile = getattr(road_surface, "profile", None)
+    reuse = (
+        profile is not None
+        and profile.get("key") == _profile_key(
+            path_np, half_road, shoulder, road_height, cross_pitch, cross_pitch_mode, ditch_width
+        )
+        and (
+            cross_pitch_profile is profile.get("cross_pitch_profile")
+            or (not cross_pitch_profile and not profile.get("cross_pitch_profile"))
+        )
     )
+    if not reuse:
+        profile = _collect_profile(
+            terrain,
+            path_np,
+            half_road,
+            shoulder,
+            road_height,
+            cross_pitch,
+            cross_pitch_profile,
+            cross_pitch_mode,
+            ditch_width,
+            ditch_depth,
+            along_step,
+            smooth_span,
+        )
 
     samples = profile["samples"]
     sample_info = profile["sample_info"]
@@ -667,6 +790,15 @@ def build_road_vertices(
     rings: list[list[list[float]]] = []
     ring_heights: list[np.ndarray] = []
     for info in sample_info:
+        if reuse:
+            cached = info["heights"]
+            cx, cz = float(info["center"][0]), float(info["center"][1])
+            nx, nz = float(info["nrm2"][0]), float(info["nrm2"][1])
+            rings.append(
+                [[cx + nx * off, float(y), cz + nz * off] for off, y in zip(offsets, cached)]
+            )
+            ring_heights.append(cached)
+            continue
         ring: list[list[float]] = []
         heights: list[float] = []
         for off in offsets:
@@ -987,6 +1119,7 @@ def apply_plan(terrain, path: List[Tuple[float, float]], params: dict, rng: Opti
     """Apply non-destructive road data to the terrain."""
 
     terrain.road_surface = None
+    terrain.road_design = None
     if not path:
         return
 
@@ -1023,10 +1156,27 @@ def apply_plan(terrain, path: List[Tuple[float, float]], params: dict, rng: Opti
         + t * (cfg.ROAD_PROFILE_SMOOTH_MAX - cfg.ROAD_PROFILE_SMOOTH_MIN)
     )
 
+    half_road = 0.5 * lane_width * lanes
+    max_pitch = abs(cross_pitch)
+    if cross_pitch_profile and not callable(cross_pitch_profile):
+        max_pitch = max(
+            [max_pitch] + [abs(float(seg.get("cross_pitch", cross_pitch))) for seg in cross_pitch_profile]
+        )
+    _grade_terrain(
+        terrain,
+        path_np,
+        half_road,
+        shoulder,
+        road_height,
+        math.tan(max_pitch) * half_road,
+        along_step,
+        smooth_span,
+    )
+
     profile = _collect_profile(
         terrain,
         path_np,
-        0.5 * lane_width * lanes,
+        half_road,
         shoulder,
         road_height,
         cross_pitch,

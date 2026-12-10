@@ -70,16 +70,29 @@ DITCH_WIDTH_MAX = 4.0
 DITCH_DEPTH_MIN = 0.25  # m (extra cut below original terrain)
 DITCH_DEPTH_MAX = 1.25
 
-# Road crown above terrain (prevents z-fighting)
-ROAD_HEIGHT_MIN = 0.0  # m
-ROAD_HEIGHT_MAX = 4.0  # m
+# How far the deck edge sits above the ground beside it, by road class (m).
+# Every road keeps its cross slope for runoff; only the embankment differs.
+ROAD_CLASSES = (
+    # name, lanes up to, embankment min, embankment max
+    ("rural", 2, 0.0, 0.15),      # slow country road, level with the ground
+    ("arterial", 4, 0.15, 0.5),
+    ("highway", 6, 0.5, 1.2),
+)
+RAISED_ROAD_CHANCE = 0.08        # occasional causeway-style raised road
+RAISED_ROAD_HEIGHT = (1.5, 3.0)  # m
+
+# Terrain grading (cut and fill) around the road
+GRADE_MAX_SLOPE = 0.33   # steepest cut/fill slope back to natural ground (1:3)
+GRADE_BLEND_MIN = 10.0   # m, shortest transition back to natural ground
+GRADE_BLEND_MAX = 45.0   # m, longest transition
+GRADE_MIN_BED = 0.02     # m the graded ground stays below the lowest deck edge
 
 # Cross-section shaping for floating roads
 CURB_HEIGHT = 0.18  # m drop from deck into the shoulder
 SHOULDER_SIGMA_K = 6.0  # logistic steepness for curb drop
 DITCH_SIGMA_MIN = 3.0  # min steepness for shallow ditches
 DITCH_SIGMA_MAX = 7.0  # max steepness for deep ditches
-SKIRT_MAX_GRADE = 0.7   # max vertical drop per meter when extending skirt
+SKIRT_MAX_GRADE = 0.33  # max vertical drop per meter when extending skirt (1:3)
 SKIRT_EXTRA_MAX = 12.0  # max additional skirt length per side (m)
 SKIRT_SAMPLE_SPACING = 1.0  # spacing used when generating ring offsets (m)
 SKIRT_EPS = 0.005  # keep skirt slightly above terrain while staying below the deck
@@ -202,55 +215,6 @@ def _estimate_min_radius(path: List[_vec2], min_rad_required: float) -> bool:
     max_kappa = np.max(kappa)
     min_rad = 1 / max_kappa if max_kappa > 0 else np.inf
     return min_rad >= min_rad_required
-
-
-def _minimum_crown_height(
-    terrain,
-    path: List[Tuple[float, float]],
-    half_road: float,
-    cross_pitch: float,
-) -> float:
-    """Estimate the minimum crown height needed to keep the deck above terrain."""
-
-    if not path or half_road <= 1e-6:
-        return max(ROAD_EPS, 0.0)
-
-    pts = np.asarray(path, dtype=float)
-    tangents = np.zeros_like(pts)
-    count = len(pts)
-    for i in range(count):
-        if count == 1:
-            tdir = np.array([0.0, 1.0], dtype=float)
-        elif i == 0:
-            tdir = pts[1] - pts[0]
-        elif i == count - 1:
-            tdir = pts[-1] - pts[-2]
-        else:
-            tdir = pts[i + 1] - pts[i - 1]
-        norm = np.linalg.norm(tdir)
-        if norm <= 1e-6:
-            tdir = np.array([0.0, 1.0], dtype=float)
-        else:
-            tdir = tdir / norm
-        tangents[i] = tdir
-
-    deck_drop = math.tan(abs(cross_pitch)) * half_road
-    clearance = ROAD_EPS + 0.02
-    required = deck_drop + clearance
-
-    for pt, tdir in zip(pts, tangents):
-        center_ground = float(terrain.get_height(pt[0], pt[1], include_roads=False))
-        nrm = np.array([-tdir[1], tdir[0]], dtype=float)
-        max_delta = 0.0
-        for side in (-1.0, 1.0):
-            edge = pt + nrm * (half_road * side)
-            edge_ground = float(terrain.get_height(edge[0], edge[1], include_roads=False))
-            if not math.isfinite(edge_ground):
-                continue
-            max_delta = max(max_delta, edge_ground - center_ground)
-        required = max(required, deck_drop + max(0.0, max_delta) + clearance)
-
-    return float(required)
 
 
 def _max_tail_heading_change(xs, ys, check_meters=300.0):
@@ -640,9 +604,21 @@ def generate_plan(
     shoulder = float(rng.uniform(SHOULDER_MIN, SHOULDER_MAX))
     ditch_width = float(rng.uniform(DITCH_WIDTH_MIN, DITCH_WIDTH_MAX))
     ditch_depth = float(rng.uniform(DITCH_DEPTH_MIN, DITCH_DEPTH_MAX))
-    road_height = float(rng.uniform(ROAD_HEIGHT_MIN, ROAD_HEIGHT_MAX))
     cross_pitch = math.radians(float(rng.uniform(CROSS_PITCH_MIN_DEG, CROSS_PITCH_MAX_DEG)))
     half_road = 0.5 * lane_width * lanes
+
+    # Embankment height comes from the road class; the terrain is graded to
+    # meet the road, so it no longer has to be lifted clear of the hills.
+    road_class, _, embank_lo, embank_hi = next(
+        (c for c in ROAD_CLASSES if lanes <= c[1]), ROAD_CLASSES[-1]
+    )
+    embankment = float(rng.uniform(embank_lo, embank_hi))
+    if float(rng.random()) < RAISED_ROAD_CHANCE:
+        road_class = f"{road_class} (raised)"
+        embankment = float(rng.uniform(*RAISED_ROAD_HEIGHT))
+    # ``road_height`` is the centreline above the graded ground: the
+    # embankment plus the crown's own rise from edge to centre.
+    road_height = embankment + math.tan(abs(cross_pitch)) * half_road + ROAD_EPS
 
     noise_f = float(rng.uniform(NOISE_FREQ_MIN, NOISE_FREQ_MAX))
     bump_amp = float(rng.uniform(0.0, BUMP_MAX))
@@ -655,11 +631,6 @@ def generate_plan(
         bump_amp *= 0.25  # holey, few bumps
 
     path = _generate_bottom_to_top(terrain, rng, lanes, lane_width, shoulder)
-
-    # Ensure the crowned road surface clears the surrounding terrain across its width.
-    min_required_height = _minimum_crown_height(terrain, path, half_road, cross_pitch)
-    if road_height < min_required_height:
-        road_height = min_required_height
 
     # Determine speed limits and drive line before returning
     speed_limits = _compute_speed_limits(path, terrain, road_friction)
@@ -687,7 +658,8 @@ def generate_plan(
     print(f"  Lanes: {lanes}")
     print(f"  Lane width: {lane_width:.2f} m")
     print(f"  Shoulder width: {shoulder:.2f} m")
-    print(f"  Road height above terrain: {road_height:.2f} m")
+    print(f"  Road class: {road_class}")
+    print(f"  Embankment height: {embankment:.2f} m")
     print(f"  Cross pitch: {math.degrees(cross_pitch):.2f} deg")
     print(f"  Ditch width: {ditch_width:.2f} m")
     print(f"  Ditch depth: {ditch_depth:.2f} m")
@@ -701,6 +673,8 @@ def generate_plan(
         "lanes": lanes,
         "shoulder": shoulder,
         "road_height": road_height,
+        "road_class": road_class,
+        "embankment": embankment,
         "cross_pitch": cross_pitch,
         "ditch_width": ditch_width,
         "ditch_depth": ditch_depth,

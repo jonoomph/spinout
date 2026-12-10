@@ -85,6 +85,10 @@ DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 # Simple Gym-style environment ------------------------------------------------
 
 
+# The OpenGL window created by ``Environment.init_renderer`` and its flags.
+_GL_WINDOW = None
+
+
 class Environment:
     """Spinout simulator wrapped in a Gym-style API.
 
@@ -956,9 +960,25 @@ class Environment:
         global WIDTH, HEIGHT
         WIDTH, HEIGHT = self.width, self.height
 
-        pygame.display.set_mode(
-            (self.width, self.height), pygame.OPENGL | pygame.DOUBLEBUF
+        # Keep the OpenGL window this module created.  Re-creating it on every
+        # reset tears down the GL context, which crashes under Wayland.  A
+        # window made by anyone else (e.g. the splash screen) is replaced: its
+        # flags can claim OpenGL while the context belongs to SDL's 2D renderer.
+        global _GL_WINDOW
+        surface = pygame.display.get_surface()
+        reuse = (
+            surface is not None
+            and _GL_WINDOW is not None
+            and surface is _GL_WINDOW[0]
+            and surface.get_flags() == _GL_WINDOW[1]
         )
+        if not reuse:
+            surface = pygame.display.set_mode(
+                (self.width, self.height), pygame.OPENGL | pygame.DOUBLEBUF
+            )
+            _GL_WINDOW = (surface, surface.get_flags())
+            # Bind moderngl to the new GL context (works for GLX and EGL).
+            moderngl.init_context()
         pygame.display.set_caption("Spinout")
         self.clock = pygame.time.Clock()
         self._realtime_anchor = None

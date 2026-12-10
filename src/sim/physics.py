@@ -255,6 +255,8 @@ class Terrain:
         self.road_friction = np.zeros((self.res_x, self.res_z), dtype=float)
         # Optional road surface geometry used for collision queries
         self.road_surface = None
+        # Design elevations of the road the heightmap was graded for
+        self.road_design = None
 
     def _height_from_grid(self, x, z):
         if x < 0 or x > self.width or z < 0 or z > self.height:
