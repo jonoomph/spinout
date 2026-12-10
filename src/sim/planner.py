@@ -216,10 +216,15 @@ class PlannerPreviewer:
             return
         s_now, road_error, path_heading = self._project(position)
         self._last_projection = (s_now, road_error, path_heading)
-        slope = curvature = 0.0
-        if speed > 0.5:
-            slope = math.tan(max(-1.2, min(1.2, _wrap_angle(path_heading - heading))))
-            curvature = lat_accel / (speed * speed) - self._curvature_at(s_now)
+        # The line leaves along the car's nose, moving or not.  The turn the
+        # car is already making only counts once it is rolling: at a crawl the
+        # measured lateral acceleration is mostly noise, and dividing it by a
+        # tiny speed would bend the line wildly.
+        slope = math.tan(max(-1.2, min(1.2, _wrap_angle(path_heading - heading))))
+        curvature = 0.0
+        rolling = min(max((speed - 1.0) / 3.0, 0.0), 1.0)
+        if rolling > 0.0:
+            curvature = rolling * (lat_accel / (speed * speed) - self._curvature_at(s_now))
         # Size the manoeuvre for the speed the car is heading to, so a merge
         # planned while pulling away is not too sharp once it is up to speed.
         sizing_speed = max(speed, 0.5 * self._speed_limit_at(s_now))

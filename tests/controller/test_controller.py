@@ -1,3 +1,4 @@
+import dataclasses
 import math
 import os
 import csv
@@ -343,6 +344,51 @@ def test_pid_steering_stays_gentle_at_walking_pace():
     command = controller.step(_snapshot(lateral_error=0.1, v_ego=1.0), DriverCommand())
 
     assert abs(command.steer) < 0.1
+
+
+@pytest.mark.parametrize("v_ego", [0.0, 0.1, 0.5, 2.0, -0.5, -3.0])
+def test_pid_does_not_steer_against_road_crown_when_stopped(v_ego: float):
+    """Sitting on a cambered road with no error, the wheels stay near straight."""
+    controller = PIDSteeringController()
+    controller.enable()
+    snapshot = _snapshot(v_ego=v_ego)
+    snapshot = dataclasses.replace(
+        snapshot, target=dataclasses.replace(snapshot.target, roll_lataccel=0.5)
+    )
+
+    for _ in range(5):
+        command = controller.step(snapshot, DriverCommand())
+
+    # Before the fix this was full lock (1.0) at any speed below walking pace.
+    assert abs(command.steer) < 0.15
+
+
+def test_merge_path_is_never_too_tight_to_steer():
+    """At a crawl the line may be short, but not tighter than the car can turn."""
+    limits = MergeLimits()
+    for offset, slope in ((5.0, 0.0), (5.0, -1.0), (5.0, 0.6), (-3.0, 0.9), (1.0, -0.8)):
+        path = MergePath(offset=offset, slope=slope, curvature=0.0, speed=2.0)
+        curvature = [
+            abs(path.sample(float(d))[2]) for d in np.linspace(0.1 * path.length, path.length, 200)
+        ]
+        assert max(curvature) <= limits.max_curvature * 1.05, (offset, slope)
+
+
+def test_driving_line_leaves_along_the_nose_of_a_stopped_car():
+    """A stopped car that sits at an angle gets a line that starts where it points."""
+    env = _offset_env(offset_m=2.0, speed_mps=0.0)
+    planner = env._planner  # type: ignore[attr-defined]
+    position = (float(env.car.body.pos[0]), float(env.car.body.pos[2]))
+
+    road_heading = planner._project(position)[2]  # type: ignore[attr-defined]
+
+    planner.plan_merge(position, heading=road_heading - math.radians(15.0), speed=0.0)
+    angled = planner.merge_at(planner._merge_start_s)[1]  # type: ignore[attr-defined]
+    planner.plan_merge(position, heading=road_heading, speed=0.0)
+    straight = planner.merge_at(planner._merge_start_s)[1]  # type: ignore[attr-defined]
+
+    assert abs(straight) < 1e-6
+    assert abs(angled) == pytest.approx(math.tan(math.radians(15.0)), rel=0.02)
 
 
 def _offset_env(offset_m: float, speed_mps: float = 12.0) -> Environment:

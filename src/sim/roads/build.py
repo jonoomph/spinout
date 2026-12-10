@@ -4,13 +4,15 @@
 from __future__ import annotations
 
 import math
-from typing import List, Optional, Tuple
+from bisect import bisect_right
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
 from scipy.spatial import cKDTree
 
 from . import plan as cfg
+from .alignment import design_profile, path_rng, smooth_centerline
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -170,37 +172,23 @@ def _cross_pitch_at_s(
 
 
 def _centerline_samples(path_np: list[np.ndarray], along_step: float) -> list[dict]:
-    """Dense samples along the centreline: position, normal, direction and station."""
+    """Dense samples along the centreline: position, normal, direction and station.
 
-    s_path = [0.0]
-    for p0, p1 in zip(path_np[:-1], path_np[1:]):
-        s_path.append(s_path[-1] + np.linalg.norm(p1 - p0))
+    The samples follow a smooth curve through the plan points, so the heading
+    turns gradually instead of jumping at every plan vertex.
+    """
 
+    centers, dirs, stations = smooth_centerline(path_np, along_step)
     samples: list[dict] = []
-    for ii, (p0, p1) in enumerate(zip(path_np[:-1], path_np[1:])):
-        seg = p1 - p0
-        L = np.linalg.norm(seg)
-        if L < 1e-6:
-            continue
-        dir2 = seg / L
-        nrm2 = np.array([-dir2[1], dir2[0]], dtype=float)
-        nsteps = max(2, int(L / along_step))
-        for k in range(nsteps):
-            frac = k / nsteps
-            c = p0 + dir2 * (L * frac)
-            s_val = s_path[ii] + L * frac
-            samples.append({"center": c, "nrm2": nrm2, "s": s_val, "dir2": dir2})
-    if path_np:
-        last = path_np[-1]
-        if len(path_np) >= 2:
-            prev = path_np[-2]
-            dir_last = last - prev
-            if np.linalg.norm(dir_last) > 1e-6:
-                dir_last /= np.linalg.norm(dir_last)
-        else:
-            dir_last = np.array([0.0, 1.0], dtype=float)
-        nrm_last = np.array([-dir_last[1], dir_last[0]], dtype=float)
-        samples.append({"center": last, "nrm2": nrm_last, "s": s_path[-1], "dir2": dir_last})
+    for c, d, s_val in zip(centers, dirs, stations):
+        samples.append(
+            {
+                "center": c,
+                "nrm2": np.array([-d[1], d[0]], dtype=float),
+                "s": float(s_val),
+                "dir2": d,
+            }
+        )
     return samples
 
 
@@ -241,12 +229,14 @@ def _grade_terrain(
     road_height: float,
     max_edge_drop: float,
     along_step: float,
-    smooth_span: float,
+    lanes: int = 2,
+    max_grade: Optional[float] = None,
+    steep_sections: Optional[Sequence[dict]] = None,
 ) -> None:
     """Cut and fill the heightmap so the ground meets the road.
 
     The road's centreline elevation is designed from the natural ground
-    (smoothed along the road, plus ``road_height``).  The heightmap is then
+    (grade-limited and rounded, plus ``road_height``).  The heightmap is then
     reshaped around it: close to the road the ground is set ``road_height``
     below the centreline, and further out it eases back to the natural ground
     at no more than ``GRADE_MAX_SLOPE``.  Hills beside the road are cut back
@@ -273,7 +263,22 @@ def _grade_terrain(
         ],
         dtype=float,
     )
-    surface = _smooth_along(ground, s_values, along_step, smooth_span) + road_height
+    design = design_profile(
+        ground,
+        s_values,
+        lanes,
+        rng=path_rng(path_np, 7002),
+        max_grade=max_grade,
+        steep_sections=steep_sections,
+    )
+    surface = design["profile"] + road_height
+    record = {
+        "key": _path_key(path_np),
+        "s": s_values,
+        "surface": surface,
+        "max_grade": design["max_grade"],
+        "steep_sections": design["steep_sections"],
+    }
 
     # Ground level beside the road, relative to the centreline surface.  Keep
     # it below the lowest deck edge so the heightmap never pokes through.
@@ -291,7 +296,7 @@ def _grade_terrain(
     dist, idx = cKDTree(centers).query(points, distance_upper_bound=reach)
     near = np.isfinite(dist)
     if not near.any():
-        terrain.road_design = {"key": _path_key(path_np), "s": s_values, "surface": surface}
+        terrain.road_design = record
         return
 
     heights = terrain.heights.ravel().copy()
@@ -306,7 +311,7 @@ def _grade_terrain(
     weight = 1.0 - t * t * (3.0 - 2.0 * t)
     heights[near] = natural + weight * delta
     terrain.heights = heights.reshape(terrain.heights.shape)
-    terrain.road_design = {"key": _path_key(path_np), "s": s_values, "surface": surface}
+    terrain.road_design = record
 
 
 def _collect_profile(
@@ -430,7 +435,7 @@ def _collect_profile(
 class RoadSurface:
     """Collision helper that evaluates the procedural road surface."""
 
-    def __init__(self, terrain, profile: dict):
+    def __init__(self, terrain, profile: dict, features: Optional[Sequence[dict]] = None):
         self.terrain = terrain
         self.profile = profile
         self.sample_info = profile.get("sample_info", [])
@@ -499,17 +504,6 @@ class RoadSurface:
             s_values = np.empty(0, dtype=float)
         self._centers = centers
         self._s_values = s_values
-        self._last_sample: Optional[dict] = None
-        self._reuse_radius2 = (self.search_radius * 0.6) ** 2
-        grid: dict[tuple[int, int], list[int]] = {}
-        if len(centers):
-            for idx, info in enumerate(self.sample_info):
-                cx, cz = info["center"]
-                ix = int(math.floor(cx / self._cell_size))
-                iz = int(math.floor(cz / self._cell_size))
-                grid.setdefault((ix, iz), []).append(idx)
-        self._grid = grid
-
         def base_height(px: float, pz: float) -> float:
             return float(self.terrain._height_from_grid(px, pz))
 
@@ -531,152 +525,457 @@ class RoadSurface:
                 heights.append(float(h))
             info["heights"] = np.array(heights, dtype=float)
 
-    def _height_from_sample(self, info: dict, offset: float) -> Optional[float]:
-        offsets = self.offsets
-        heights = info.get("heights")
-        if heights is None or len(offsets) == 0:
+        # Flat arrays for the per-wheel lookup (plain lists index fastest).
+        count = len(self.sample_info)
+        self._count = count
+        self._cx = centers[:, 0].tolist() if count else []
+        self._cz = centers[:, 1].tolist() if count else []
+        self._tx = [float(info["dir2"][0]) for info in self.sample_info]
+        self._tz = [float(info["dir2"][1]) for info in self.sample_info]
+        self._s = s_values.tolist()
+        surface = np.array([float(info["center_surface"]) for info in self.sample_info], dtype=float)
+        self._y = surface.tolist()
+        self._dy = np.gradient(surface, s_values).tolist() if count >= 2 else [0.0] * count
+        self._tan = [
+            math.tan(float(info.get("cross_pitch", self.cross_pitch))) for info in self.sample_info
+        ]
+        self._bank = self.cross_pitch_mode == "bank"
+        self._offset_list = self.offsets.tolist()
+        # Cross-section heights relative to the centreline, per sample.
+        self._rel = [
+            (info["heights"] - float(info["center_surface"])).tolist() for info in self.sample_info
+        ]
+        self._tree = cKDTree(centers) if count else None
+        self._last_index = -1
+        self._walk_radius2 = 8.0 * 8.0
+
+        self.features: list[dict] = [dict(f) for f in (features or [])]
+        self._bins: dict[int, list[tuple]] = {}
+        reach = cfg.TYRE_ENVELOPE_REACH + 0.1
+        for feature in self.features:
+            half_len = 0.5 * float(feature["length"])
+            half_wid = 0.5 * float(feature["width"])
+            if half_len <= 1e-6 or half_wid <= 1e-6:
+                continue
+            entry = (
+                float(feature["s"]),
+                float(feature["offset"]),
+                1.0 / half_len,
+                1.0 / half_wid,
+                float(feature["height"]),
+                min(max(float(feature.get("edge", 1.0)), 1e-3), 1.0),
+                min(max(float(feature.get("rough", 0.0)), 0.0), 0.9),
+                float(feature.get("phase", 0.0)),
+            )
+            lo = int(math.floor((entry[0] - half_len - reach) / cfg.FEATURE_BIN))
+            hi = int(math.floor((entry[0] + half_len + reach) / cfg.FEATURE_BIN))
+            for key in range(lo, hi + 1):
+                self._bins.setdefault(key, []).append(entry)
+
+    # -- geometry -----------------------------------------------------------
+
+    def _nearest(self, x: float, z: float) -> tuple[int, float]:
+        """Index of the closest centreline sample and its squared distance."""
+
+        cx, cz = self._cx, self._cz
+        i = self._last_index
+        d = 0.0
+        if i >= 0:
+            dx = x - cx[i]
+            dz = z - cz[i]
+            d = dx * dx + dz * dz
+            if d > self._walk_radius2:
+                i = -1
+        if i < 0:
+            dist, idx = self._tree.query((x, z))
+            i = int(idx)
+            d = float(dist) * float(dist)
+        last = self._count - 1
+        while i < last:
+            dx = x - cx[i + 1]
+            dz = z - cz[i + 1]
+            d1 = dx * dx + dz * dz
+            if d1 >= d:
+                break
+            i += 1
+            d = d1
+        while i > 0:
+            dx = x - cx[i - 1]
+            dz = z - cz[i - 1]
+            d1 = dx * dx + dz * dz
+            if d1 >= d:
+                break
+            i -= 1
+            d = d1
+        self._last_index = i
+        return i, d
+
+    def _project(self, x: float, z: float):
+        """Project a point onto the centreline.
+
+        Returns ``(j, t, offset, ux, uz)``: the point lies ``t`` of the way
+        from sample ``j`` to ``j + 1``, ``offset`` metres left of the
+        centreline, where the road points along ``(ux, uz)``.  The direction
+        is blended between samples, so station and offset change smoothly as a
+        wheel rolls from one sample to the next.
+        """
+
+        if self._count < 2:
             return None
+        i, d2 = self._nearest(x, z)
+        if d2 > self._query_radius2:
+            return None
+        cx, cz, tx, tz = self._cx, self._cz, self._tx, self._tz
+        j = i
+        if (x - cx[i]) * tx[i] + (z - cz[i]) * tz[i] < 0.0:
+            j = i - 1
+        if j < 0:
+            j = 0
+        elif j > self._count - 2:
+            j = self._count - 2
+        px = x - cx[j]
+        pz = z - cz[j]
+        seg_x = cx[j + 1] - cx[j]
+        seg_z = cz[j + 1] - cz[j]
+        turn_x = tx[j + 1] - tx[j]
+        turn_z = tz[j + 1] - tz[j]
+        # Solve (p - C(t)) . T(t) = 0 with C and T blended along the segment.
+        a = px * tx[j] + pz * tz[j]
+        b = px * turn_x + pz * turn_z - (seg_x * tx[j] + seg_z * tz[j])
+        c = -(seg_x * turn_x + seg_z * turn_z)
+        if b > -1e-9:
+            t = 0.5
+        else:
+            t = -a / b
+            slope = b + 2.0 * c * t
+            if slope < -1e-9:
+                t -= (a + (b + c * t) * t) / slope
+        if t < 0.0:
+            t = 0.0
+        elif t > 1.0:
+            t = 1.0
+        ux = tx[j] + turn_x * t
+        uz = tz[j] + turn_z * t
+        inv = 1.0 / (math.hypot(ux, uz) or 1.0)
+        ux *= inv
+        uz *= inv
+        offset = (z - cz[j] - seg_z * t) * ux - (x - cx[j] - seg_x * t) * uz
+        return j, t, offset, ux, uz
+
+    def _rel_at(self, index: int, offset: float) -> float:
+        """Cross-section height at ``offset``, relative to the centreline."""
+
+        heights = self._rel[index]
+        if offset <= self._offset_min:
+            return heights[0]
+        if offset >= self._offset_max:
+            return heights[-1]
         if self._uniform_offsets:
-            if offset <= self._offset_min:
-                return float(heights[0])
-            if offset >= self._offset_max:
-                return float(heights[-1])
-            t = (offset - self._offset_min) * self._offset_inv_step
-            idx = int(math.floor(t))
-            if idx >= len(heights) - 1:
-                return float(heights[-1])
-            frac = t - idx
-            h0 = heights[idx]
-            h1 = heights[idx + 1]
-            return float(h0 + (h1 - h0) * frac)
+            pos = (offset - self._offset_min) * self._offset_inv_step
+            k = int(pos)
+            if k >= len(heights) - 1:
+                return heights[-1]
+            return heights[k] + (heights[k + 1] - heights[k]) * (pos - k)
+        offsets = self._offset_list
+        k = bisect_right(offsets, offset) - 1
+        if k >= len(heights) - 1:
+            return heights[-1]
+        span = offsets[k + 1] - offsets[k]
+        if span < 1e-9:
+            return heights[k]
+        return heights[k] + (heights[k + 1] - heights[k]) * ((offset - offsets[k]) / span)
 
-        if offset <= offsets[0]:
-            return float(heights[0])
-        if offset >= offsets[-1]:
-            return float(heights[-1])
-        idx = int(np.searchsorted(offsets, offset))
-        if idx <= 0:
-            return float(heights[0])
-        if idx >= len(offsets):
-            return float(heights[-1])
-        left_off = offsets[idx - 1]
-        right_off = offsets[idx]
-        span = right_off - left_off
-        if abs(span) < 1e-9:
-            return float(heights[idx])
-        t = (offset - left_off) / span
-        left_h = heights[idx - 1]
-        right_h = heights[idx]
-        road_h = left_h + (right_h - left_h) * t
-        return float(road_h)
+    def _surface(self, j: int, t: float, offset: float) -> float:
+        """Smooth road height (no potholes or bumps) at a projected point."""
 
-    def _candidate_indices(self, x: float, z: float) -> list[int]:
-        if not self._grid:
-            return []
-        cell_size = self._cell_size
-        ix = int(math.floor(x / cell_size))
-        iz = int(math.floor(z / cell_size))
-        candidates: list[int] = []
-        for dx in (-1, 0, 1):
-            for dz in (-1, 0, 1):
-                bucket = self._grid.get((ix + dx, iz + dz))
-                if bucket:
-                    candidates.extend(bucket)
-        return candidates
+        s = self._s
+        y = self._y
+        dy = self._dy
+        span = s[j + 1] - s[j]
+        t2 = t * t
+        t3 = t2 * t
+        # Cubic along the road: height and grade are both continuous.
+        base = (
+            (2.0 * t3 - 3.0 * t2 + 1.0) * y[j]
+            + (t3 - 2.0 * t2 + t) * span * dy[j]
+            + (3.0 * t2 - 2.0 * t3) * y[j + 1]
+            + (t3 - t2) * span * dy[j + 1]
+        )
+        if -self.half_road <= offset <= self.half_road:
+            tan = self._tan[j] + (self._tan[j + 1] - self._tan[j]) * t
+            cross = tan * offset if self._bank else -tan * abs(offset)
+            return base + cross + cfg.ROAD_EPS
+        low = self._rel_at(j, offset)
+        return base + low + (self._rel_at(j + 1, offset) - low) * t
 
-    def height_at(self, x: float, z: float) -> Optional[float]:
-        if not self.sample_info:
-            return None
+    @staticmethod
+    def _feature_height(s: float, offset: float, entries) -> float:
+        total = 0.0
+        for f_s, f_off, inv_len, inv_wid, height, edge, rough, phase in entries:
+            u = (s - f_s) * inv_len
+            if u >= 1.0 or u <= -1.0:
+                continue
+            v = (offset - f_off) * inv_wid
+            r2 = u * u + v * v
+            if r2 >= 1.0:
+                continue
+            r = math.sqrt(r2)
+            if rough > 0.0 and r > 1e-6:
+                # A ragged rim: the outline pulls in unevenly around the hole.
+                ang = math.atan2(v, u)
+                r *= 1.0 + rough * (
+                    0.5
+                    + 0.25 * math.sin(2.0 * ang + phase)
+                    + 0.15 * math.sin(3.0 * ang + 2.3 * phase)
+                    + 0.10 * math.sin(5.0 * ang + 4.1 * phase)
+                )
+                if r >= 1.0:
+                    continue
+            q = (1.0 - r) / edge
+            total += height if q >= 1.0 else height * q * q * (3.0 - 2.0 * q)
+        return total
+
+    def feature_heights(self, s: np.ndarray, offset: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Array form of the feature height, for building the mesh.
+
+        Returns ``(height, depth)`` where ``depth`` is 0 on untouched road and
+        1 at the full depth (or height) of a feature.
+        """
+
+        s = np.asarray(s, dtype=float)
+        offset = np.asarray(offset, dtype=float)
+        total = np.zeros(s.shape, dtype=float)
+        depth = np.zeros(s.shape, dtype=float)
+        if not self._bins or s.size == 0:
+            return total, depth
+        lo = int(math.floor(float(s.min()) / cfg.FEATURE_BIN))
+        hi = int(math.floor(float(s.max()) / cfg.FEATURE_BIN))
+        entries = {e for key in range(lo, hi + 1) for e in self._bins.get(key, ())}
+        for f_s, f_off, inv_len, inv_wid, height, edge, rough, phase in sorted(entries):
+            u = (s - f_s) * inv_len
+            v = (offset - f_off) * inv_wid
+            r = np.sqrt(u * u + v * v)
+            if rough > 0.0:
+                ang = np.arctan2(v, u)
+                r = r * (
+                    1.0
+                    + rough
+                    * (
+                        0.5
+                        + 0.25 * np.sin(2.0 * ang + phase)
+                        + 0.15 * np.sin(3.0 * ang + 2.3 * phase)
+                        + 0.10 * np.sin(5.0 * ang + 4.1 * phase)
+                    )
+                )
+            q = np.clip((1.0 - r) / edge, 0.0, 1.0)
+            q = np.where(np.abs(u) < 1.0, q, 0.0)
+            w = q * q * (3.0 - 2.0 * q)
+            total += height * w
+            depth = np.maximum(depth, w)
+        fade = np.clip(1.0 - (np.abs(offset) - self.half_road) / 0.5, 0.0, 1.0)
+        return total * fade, depth * fade
+
+    def _feature_fade(self, offset: float) -> float:
+        """Features cover the lanes and fade out across the first of the shoulder."""
+
+        over = abs(offset) - self.half_road
+        if over <= 0.0:
+            return 1.0
+        return max(0.0, 1.0 - over / 0.5)
+
+    def _on_road(self, x: float, z: float) -> bool:
         terrain = self.terrain
-        if x < 0.0 or x > terrain.width or z < 0.0 or z > terrain.height:
-            return None
-
+        if not self._count or x < 0.0 or x > terrain.width or z < 0.0 or z > terrain.height:
+            return False
         ix = min(max(int(x / terrain.cell_size_x), 0), terrain.res_x - 1)
         iz = min(max(int(z / terrain.cell_size_z), 0), terrain.res_z - 1)
-        road_mask = self._road_mask_any
-        if not road_mask[ix, iz]:
+        return bool(self._road_mask_any[ix, iz])
+
+    # -- queries ------------------------------------------------------------
+
+    def locate(self, x: float, z: float) -> Optional[tuple[float, float]]:
+        """Road coordinates of a point: ``(station, offset left of centre)``."""
+
+        hit = self._project(x, z)
+        if hit is None:
             return None
+        j, t, offset, _, _ = hit
+        return self._s[j] + (self._s[j + 1] - self._s[j]) * t, offset
 
-        best: Optional[dict] = None
-        best_dist2 = self._query_radius2
-        if self._last_sample is not None:
-            dx_last = x - self._last_sample["center"][0]
-            dz_last = z - self._last_sample["center"][1]
-            dist2_last = dx_last * dx_last + dz_last * dz_last
-            if dist2_last <= self._reuse_radius2:
-                best = self._last_sample
-                best_dist2 = dist2_last
+    def point_at(self, s: float, offset: float, include_features: bool = False):
+        """World ``(x, y, z)`` of a point given in road coordinates."""
 
-        for idx in self._candidate_indices(x, z):
-            info = self.sample_info[idx]
-            dx = x - info["center"][0]
-            dz = z - info["center"][1]
-            dist2 = dx * dx + dz * dz
-            if dist2 < best_dist2:
-                best = info
-                best_dist2 = dist2
-
-        if best is None:
+        if self._count < 2:
             return None
+        j = min(max(bisect_right(self._s, s) - 1, 0), self._count - 2)
+        span = self._s[j + 1] - self._s[j]
+        t = min(max((s - self._s[j]) / span, 0.0), 1.0) if span > 1e-9 else 0.0
+        ux = self._tx[j] + (self._tx[j + 1] - self._tx[j]) * t
+        uz = self._tz[j] + (self._tz[j + 1] - self._tz[j]) * t
+        inv = 1.0 / (math.hypot(ux, uz) or 1.0)
+        x = self._cx[j] + (self._cx[j + 1] - self._cx[j]) * t - uz * inv * offset
+        z = self._cz[j] + (self._cz[j + 1] - self._cz[j]) * t + ux * inv * offset
+        y = self._surface(j, t, offset)
+        if include_features:
+            entries = self._bins.get(int(math.floor(s / cfg.FEATURE_BIN)))
+            if entries:
+                y += self._feature_fade(offset) * self._feature_height(s, offset, entries)
+        return x, y, z
 
-        dx = x - best["center"][0]
-        dz = z - best["center"][1]
-        offset = dx * best["nrm2"][0] + dz * best["nrm2"][1]
+    def height_at(self, x: float, z: float, include_features: bool = True) -> Optional[float]:
+        if not self._on_road(x, z):
+            return None
+        hit = self._project(x, z)
+        if hit is None:
+            return None
+        j, t, offset, _, _ = hit
         if self._outer_extent > 0.0 and abs(offset) > self._outer_limit:
             return None
+        height = self._surface(j, t, offset)
+        if include_features and self._bins:
+            s = self._s[j] + (self._s[j + 1] - self._s[j]) * t
+            entries = self._bins.get(int(math.floor(s / cfg.FEATURE_BIN)))
+            if entries:
+                height += self._feature_fade(offset) * self._feature_height(s, offset, entries)
+        return height
 
-        road_h = self._height_from_sample(best, offset)
-        if road_h is None or not math.isfinite(road_h):
+    def contact_height(
+        self, x: float, z: float, vx: float, vz: float, radius: float
+    ) -> Optional[float]:
+        """Height a rolling tyre of ``radius`` rests at over this point.
+
+        On smooth road this is the surface height.  Near a pothole or bump the
+        tyre is treated as a circle rolling along ``(vx, vz)``: it bridges
+        holes shorter than its own footprint and meets a raised edge before
+        the axle is over it.
+        """
+
+        if not self._on_road(x, z):
             return None
-
-        s_values = self._s_values
-        info_list = self.sample_info
-        if s_values.size >= 2:
-            along = dx * best["dir2"][0] + dz * best["dir2"][1]
-            s_query = float(best["s"]) + along
-            idx_hi = int(np.searchsorted(s_values, s_query, side="right"))
-            idx_lo = idx_hi - 1
-            if idx_hi <= 0:
-                idx_lo = idx_hi = 0
-            elif idx_hi >= len(s_values):
-                idx_hi = idx_lo = len(s_values) - 1
-            elif idx_lo < 0:
-                idx_lo = 0
-
-            info_lo = info_list[idx_lo]
-            info_hi = info_list[idx_hi]
-
-            if info_lo is not info_hi:
-                off_lo = (
-                    (x - info_lo["center"][0]) * info_lo["nrm2"][0]
-                    + (z - info_lo["center"][1]) * info_lo["nrm2"][1]
+        hit = self._project(x, z)
+        if hit is None:
+            return None
+        j, t, offset, ux, uz = hit
+        if self._outer_extent > 0.0 and abs(offset) > self._outer_limit:
+            return None
+        height = self._surface(j, t, offset)
+        if not self._bins:
+            return height
+        s = self._s[j] + (self._s[j + 1] - self._s[j]) * t
+        entries = self._bins.get(int(math.floor(s / cfg.FEATURE_BIN)))
+        if not entries:
+            return height
+        speed = math.hypot(vx, vz)
+        if speed > 0.5:
+            along = (vx * ux + vz * uz) / speed
+            across = (vz * ux - vx * uz) / speed
+        else:
+            along, across = 1.0, 0.0
+        best = self._feature_fade(offset) * self._feature_height(s, offset, entries)
+        r2 = radius * radius
+        d = 0.05
+        while d <= cfg.TYRE_ENVELOPE_REACH + 1e-9 and d < radius:
+            lift = radius - math.sqrt(r2 - d * d)
+            for sign in (-1.0, 1.0):
+                o_k = offset + sign * d * across
+                value = (
+                    self._feature_fade(o_k)
+                    * self._feature_height(s + sign * d * along, o_k, entries)
+                    - lift
                 )
-                off_hi = (
-                    (x - info_hi["center"][0]) * info_hi["nrm2"][0]
-                    + (z - info_hi["center"][1]) * info_hi["nrm2"][1]
-                )
-
-                if (
-                    self._outer_extent <= 0.0
-                    or (abs(off_lo) <= self._outer_limit and abs(off_hi) <= self._outer_limit)
-                ):
-                    h_lo = self._height_from_sample(info_lo, off_lo)
-                    h_hi = self._height_from_sample(info_hi, off_hi)
-                    if h_lo is not None and h_hi is not None:
-                        span = s_values[idx_hi] - s_values[idx_lo]
-                        if span > 1e-6:
-                            t = (s_query - s_values[idx_lo]) / span
-                            t = min(max(t, 0.0), 1.0)
-                            road_h = float(h_lo + (h_hi - h_lo) * t)
-                        else:
-                            road_h = float((h_lo + h_hi) * 0.5)
-            else:
-                road_h = float(road_h)
-
-        self._last_sample = best
-        return float(road_h)
+                if value > best:
+                    best = value
+            d += 0.05
+        return height + best
 
 
+def _relief_cells(surface, features, stations: np.ndarray, offsets: np.ndarray) -> dict:
+    """Deck cells that a pothole or bump touches, with the mesh spacing each needs.
+
+    Cells are keyed ``(ring index, offset index)``.  Sharp-edged holes get a
+    finer grid than gentle swells.
+    """
+
+    cells: dict[tuple[int, int], float] = {}
+    if len(stations) < 2 or len(offsets) < 2:
+        return cells
+    reach = surface.half_road + 0.5
+    for feature in features:
+        half_len = 0.5 * float(feature["length"])
+        half_wid = 0.5 * float(feature["width"])
+        if half_len <= 1e-6 or half_wid <= 1e-6:
+            continue
+        s0, o0 = float(feature["s"]), float(feature["offset"])
+        wall = float(feature.get("edge", 1.0)) * min(half_len, half_wid)
+        spacing = min(max(0.5 * wall, cfg.RELIEF_CELL_MIN), cfg.RELIEF_CELL_MAX)
+        o_lo, o_hi = max(o0 - half_wid, -reach), min(o0 + half_wid, reach)
+        i_lo = max(int(np.searchsorted(stations, s0 - half_len, side="right")) - 1, 0)
+        i_hi = min(int(np.searchsorted(stations, s0 + half_len, side="left")), len(stations) - 1)
+        j_lo = max(int(np.searchsorted(offsets, o_lo, side="right")) - 1, 0)
+        j_hi = min(int(np.searchsorted(offsets, o_hi, side="left")), len(offsets) - 1)
+        for i in range(i_lo, i_hi):
+            for j in range(j_lo, j_hi):
+                key = (i, j)
+                cells[key] = min(cells.get(key, spacing), spacing)
+    return cells
+
+
+def _relief_cell_vertices(
+    surface, corners, s_range, o_range, dir0, dir1, spacing: float, base_col
+) -> np.ndarray:
+    """Finely meshed copy of one deck cell with the features pressed into it.
+
+    Returns vertices as ``x y z r g b a nx ny nz``.  Along the cell's border the
+    features are zero, so it lines up with the plain deck around it.  The
+    normal carries only the tilt the feature adds, so untouched road still
+    lights exactly like the rest of the deck.
+    """
+
+    a, b, c, d = (np.asarray(p, dtype=float) for p in corners)
+    s0, s1 = s_range
+    o0, o1 = o_range
+    nu = max(1, int(math.ceil((s1 - s0) / spacing)))
+    nv = max(1, int(math.ceil((o1 - o0) / spacing)))
+    u = np.linspace(0.0, 1.0, nu + 1)[:, None, None]
+    v = np.linspace(0.0, 1.0, nv + 1)[None, :, None]
+    pos = (1 - u) * (1 - v) * a + (1 - u) * v * b + u * (1 - v) * c + u * v * d
+    s_grid = np.broadcast_to(s0 + (s1 - s0) * u[..., 0], (nu + 1, nv + 1))
+    o_grid = np.broadcast_to(o0 + (o1 - o0) * v[..., 0], (nu + 1, nv + 1))
+    height, depth = surface.feature_heights(s_grid, o_grid)
+    pos = pos.copy()
+    pos[..., 1] += height
+
+    # Slope of the feature alone, along and across the road.
+    d_s = np.gradient(height, axis=0) / max((s1 - s0) / nu, 1e-6)
+    d_o = np.gradient(height, axis=1) / max((o1 - o0) / nv, 1e-6)
+    along = dir0[None, :] + (dir1 - dir0)[None, :] * u[..., 0]  # (nu+1, 2)
+    along = along / np.maximum(np.linalg.norm(along, axis=1, keepdims=True), 1e-9)
+    tx = along[:, 0][:, None]
+    tz = along[:, 1][:, None]
+    normal = np.stack([-d_s * tx + d_o * tz, np.ones_like(height), -d_s * tz - d_o * tx], axis=-1)
+    normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
+
+    # A hole shows the darker, dirtier base under the asphalt; a raised patch
+    # is only slightly off the road colour.
+    base = np.asarray(base_col[:3], dtype=float)
+    # The broken edge is already dark a centimetre down, so the walls read as
+    # exposed base rather than as bright asphalt.
+    hole = np.clip(-height / cfg.POTHOLE_TINT_DEPTH, 0.0, 1.0)
+    swell = np.where(height > 0.0, depth, 0.0)
+    tint = np.array(cfg.POTHOLE_FLOOR_TINT, dtype=float)
+    rgb = base[None, None, :] * (1.0 - hole[..., None] * (1.0 - tint[None, None, :]))
+    rgb = rgb * (1.0 - cfg.BUMP_PATCH_SHADE * swell[..., None])
+    alpha = np.full(height.shape + (1,), float(base_col[3]) if len(base_col) > 3 else 1.0)
+    grid = np.concatenate([pos, rgb, alpha, normal], axis=-1)
+
+    p00, p01 = grid[:-1, :-1], grid[:-1, 1:]
+    p10, p11 = grid[1:, :-1], grid[1:, 1:]
+    tris = np.stack([p00, p01, p10, p10, p01, p11], axis=2)
+    return tris.reshape(-1, 10)
+
+
+# ---------------------------------------------------------------------------
+# Public API
 # ---------------------------------------------------------------------------
 # Public API
 
@@ -696,6 +995,7 @@ def build_road_vertices(
     road_color=cfg.ROAD_COL,
     skirt_color=None,
     drive_line: Optional[List[Tuple[float, float]]] = None,
+    surface_features: Optional[Sequence[dict]] = None,
     **_: dict,
 ) -> dict[str, np.ndarray]:
     if ditch_width is None:
@@ -847,11 +1147,41 @@ def build_road_vertices(
         shoulder_col.extend([1.0] * (4 - len(shoulder_col)))
     deck_limit = half_road + shoulder + 1e-6
 
+    feature_surface = getattr(terrain, "road_surface", None) if surface_features else None
+    ring_stations = np.array([float(info["s"]) for info in sample_info], dtype=float)
+    relief_cells = (
+        _relief_cells(feature_surface, surface_features, ring_stations, np.array(offsets, dtype=float))
+        if feature_surface is not None
+        else {}
+    )
+    relief_parts: list[np.ndarray] = []
+
     for i in range(len(rings) - 1):
         r0, r1 = rings[i], rings[i + 1]
         for j in range(len(r0) - 1):
             off_a = abs(offsets[j])
             off_b = abs(offsets[j + 1])
+            spacing = relief_cells.get((i, j))
+            if spacing is not None:
+                if off_a <= half_road + 1e-6 and off_b <= half_road + 1e-6:
+                    cell_col = road_col
+                elif off_a <= deck_limit or off_b <= deck_limit:
+                    cell_col = shoulder_col
+                else:
+                    cell_col = skirt_col
+                relief_parts.append(
+                    _relief_cell_vertices(
+                        feature_surface,
+                        (r0[j], r0[j + 1], r1[j], r1[j + 1]),
+                        (ring_stations[i], ring_stations[i + 1]),
+                        (offsets[j], offsets[j + 1]),
+                        np.asarray(sample_info[i]["dir2"], dtype=float),
+                        np.asarray(sample_info[i + 1]["dir2"], dtype=float),
+                        spacing,
+                        cell_col,
+                    )
+                )
+                continue
             if off_a <= deck_limit or off_b <= deck_limit:
                 in_lane = (
                     off_a <= half_road + 1e-6 and off_b <= half_road + 1e-6
@@ -918,6 +1248,19 @@ def build_road_vertices(
             return float(h0 + (h1 - h0) * frac)
         return float(np.interp(offset, offsets_np, heights_arr))
 
+    # Paint follows the surface, so lines ride over bumps and into dips.
+    line_relief = None
+    if feature_surface is not None and len(ring_stations):
+        line_relief = {}
+        for off, _, _ in lines_list:
+            pair = np.array([off - line_half, off + line_half], dtype=float)
+            lift, _ = feature_surface.feature_heights(
+                np.repeat(ring_stations[:, None], 2, axis=1),
+                np.repeat(pair[None, :], len(ring_stations), axis=0),
+            )
+            for idx in range(len(ring_stations)):
+                line_relief[(off, idx)] = lift[idx]
+
     line_vertices: list[float] = []
     driveline_vertices: list[float] = []
     for off, col, dotted in lines_list:
@@ -934,6 +1277,9 @@ def build_road_vertices(
             right_off = off + line_half
             left_y = _sample_cached_height(idx, left_off)
             right_y = _sample_cached_height(idx, right_off)
+            if line_relief is not None:
+                left_y += float(line_relief[(off, idx)][0])
+                right_y += float(line_relief[(off, idx)][1])
             a = [
                 c[0] + nrm2[0] * left_off,
                 _line_height(left_y, left_off),
@@ -1008,6 +1354,12 @@ def build_road_vertices(
         "skirt": _to_array(skirt_vertices),
         "lines": _to_array(line_vertices),
         "driveline": _to_array(driveline_vertices),
+        # Deck cells with potholes and bumps pressed in: x y z, rgba, normal.
+        "relief": (
+            np.concatenate(relief_parts).astype("f4").ravel()
+            if relief_parts
+            else np.zeros(0, dtype="f4")
+        ),
     }
 
 
@@ -1170,7 +1522,9 @@ def apply_plan(terrain, path: List[Tuple[float, float]], params: dict, rng: Opti
         road_height,
         math.tan(max_pitch) * half_road,
         along_step,
-        smooth_span,
+        lanes=int(lanes),
+        max_grade=params.get("max_grade"),
+        steep_sections=params.get("steep_sections"),
     )
 
     profile = _collect_profile(
@@ -1200,4 +1554,4 @@ def apply_plan(terrain, path: List[Tuple[float, float]], params: dict, rng: Opti
             iz = min(max(int(z / terrain.cell_size_z), 0), terrain.res_z - 1)
             terrain.road_friction[ix, iz] = road_friction
 
-    terrain.road_surface = RoadSurface(terrain, profile)
+    terrain.road_surface = RoadSurface(terrain, profile, params.get("surface_features"))

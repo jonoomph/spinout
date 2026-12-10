@@ -273,23 +273,35 @@ class Terrain:
         h1 = h01 * (1 - fx) + h11 * fx
         return h0 * (1 - fz) + h1 * fz
 
-    def get_height(self, x, z, include_roads: bool = True):
+    def get_height(self, x, z, include_roads: bool = True, include_features: bool = True):
+        """Ground height.  ``include_features`` adds potholes and bumps."""
         base = self._height_from_grid(x, z)
         if not include_roads:
             return base
         road_surface = getattr(self, "road_surface", None)
         if road_surface is not None:
-            road_h = road_surface.height_at(x, z)
+            road_h = road_surface.height_at(x, z, include_features)
             if road_h is not None:
                 return float(road_h)
         return base
+
+    def get_contact_height(self, x, z, vx, vz, radius):
+        """Height a tyre of ``radius`` rolling along ``(vx, vz)`` rests at."""
+        road_surface = getattr(self, "road_surface", None)
+        if road_surface is not None:
+            road_h = road_surface.contact_height(x, z, vx, vz, radius)
+            if road_h is not None:
+                return float(road_h)
+        return self._height_from_grid(x, z)
 
     def get_normal(self, x, z):
         dx = 0.1
         if x < dx or x > self.width - dx or z < dx or z > self.height - dx:
             return np.array([0.0, 1.0, 0.0])
-        dyx = self.get_height(x + dx, z) - self.get_height(x - dx, z)
-        dyz = self.get_height(x, z + dx) - self.get_height(x, z - dx)
+        # The slope of the road itself: a pothole changes how far a wheel
+        # drops, not which way the road pushes back.
+        dyx = self.get_height(x + dx, z, True, False) - self.get_height(x - dx, z, True, False)
+        dyz = self.get_height(x, z + dx, True, False) - self.get_height(x, z - dx, True, False)
         normal = np.array([-dyx / (2 * dx), 1, -dyz / (2 * dx)])
         norm = np.linalg.norm(normal)
         if norm == 0 or not np.isfinite(norm):
@@ -637,7 +649,8 @@ class Car:
             wheel.is_grounded = False
             wheel.compression = 0.0
             return 0
-        ground_h = self.terrain.get_height(pos[0], pos[2])
+        vel = self.body.vel
+        ground_h = self.terrain.get_contact_height(pos[0], pos[2], vel[0], vel[2], wheel.radius)
         raw_comp = ground_h + wheel.radius - pos[1]
         wheel.is_grounded = raw_comp > 0 and not self.is_upside_down
         compression = (

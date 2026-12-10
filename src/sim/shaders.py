@@ -3,12 +3,14 @@ vertex_shader = '''
 #version 330
 in vec3  in_vert;
 in vec4  in_color;
+in vec3  in_normal;   // optional: meshes without it are lit as flat ground
 uniform mat4 mvp;
 uniform vec3 cam_pos;
 uniform float point_size;
 out vec4  color;
 out float dist;
 out vec3  v_pos;
+out vec3  v_normal;
 
 void main() {
     gl_Position = mvp * vec4(in_vert, 1.0);
@@ -16,6 +18,7 @@ void main() {
     color = in_color;
     dist  = length(in_vert - cam_pos);
     v_pos = in_vert;
+    v_normal = in_normal;
 }
 '''
 
@@ -24,6 +27,7 @@ fragment_shader = '''
 in vec4  color;
 in float dist;
 in vec3  v_pos;
+in vec3  v_normal;
 
 uniform float wetness;
 uniform float fog_density;
@@ -132,10 +136,20 @@ void main() {
     // slightly tilt the normal so spec highlights show even with flat geometry
     float micro_n = valueNoise(shine_uv * 2.7 + vec2(1.3, -0.8)) - 0.5;
     float micro_m = valueNoise(shine_uv * 3.1 + vec2(-0.6, 2.2)) - 0.5;
-    vec3 normal = normalize(vec3(micro_n * 0.08 * wet_mask, 1.0, micro_m * 0.08 * wet_mask));
+    // Meshes that carry a normal (potholes, bumps) are lit by their real
+    // slope; everything else is treated as flat, up-facing ground.
+    bool has_relief = dot(v_normal, v_normal) > 0.25;
+    vec3 geo_n = has_relief ? normalize(v_normal) : vec3(0.0, 1.0, 0.0);
+    vec3 normal = normalize(geo_n + vec3(micro_n * 0.08 * wet_mask, 0.0, micro_m * 0.08 * wet_mask));
     vec3 view_dir = normalize(cam_pos - v_pos);
     vec3 L = normalize(light_dir);
     float ndotl = clamp(dot(normal, L), 0.0, 1.0);
+    if (has_relief) {
+        // Same brightness as flat road where the surface is level, brighter
+        // on slopes that face the sun and darker on those that face away.
+        float flat_l = clamp(L.y, 0.0, 1.0);
+        ndotl = clamp(flat_l + (dot(geo_n, L) - L.y) * 1.4, 0.0, 1.3);
+    }
 
     float spec_power = mix(22.0, 120.0, shininess);
     float spec_boost = wet_mask * shininess;
@@ -164,6 +178,13 @@ void main() {
             float spot = max(dot(Lh, Hdir), 0.0);
             float att = pow(max(0.0, 1.0 - distL / headlight_range), 2.0);
             float face = max(abs(dot(vec3(0.0, 1.0, 0.0), Hdir)), 0.25);
+            if (has_relief) {
+                // The far wall of a hole faces the lamps and catches the
+                // beam; the near wall faces away and falls into shadow.
+                float toward = dot(geo_n, -Lh);
+                float level = max(-Lh.y, 0.04);
+                face *= clamp(1.0 + (toward - level) * 1.6, 0.0, 2.0);
+            }
             hl += spot * att * face;
         }
     }

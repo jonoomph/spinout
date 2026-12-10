@@ -87,6 +87,16 @@ GRADE_BLEND_MIN = 10.0   # m, shortest transition back to natural ground
 GRADE_BLEND_MAX = 45.0   # m, longest transition
 GRADE_MIN_BED = 0.02     # m the graded ground stays below the lowest deck edge
 
+# Vertical alignment by road class: the normal grade limit, how far crests and
+# dips are rounded (m), and how often a road keeps one steep natural hill.
+VERTICAL_ALIGNMENT = {
+    "rural": {"max_grade": 0.10, "smooth": 14.0, "steep_chance": 0.35, "steep_grade": (0.14, 0.24)},
+    "arterial": {"max_grade": 0.07, "smooth": 20.0, "steep_chance": 0.20, "steep_grade": (0.10, 0.16)},
+    "highway": {"max_grade": 0.05, "smooth": 28.0, "steep_chance": 0.08, "steep_grade": (0.07, 0.10)},
+}
+STEEP_SECTION_LENGTH = (90.0, 260.0)  # m
+STEEP_SECTION_RAMP = 40.0             # m over which the grade limit eases in and out
+
 # Cross-section shaping for floating roads
 CURB_HEIGHT = 0.18  # m drop from deck into the shoulder
 SHOULDER_SIGMA_K = 6.0  # logistic steepness for curb drop
@@ -134,6 +144,34 @@ NOISE_FREQ_MIN = 0.01
 NOISE_FREQ_MAX = 0.03
 BUMP_MAX = 0.05  # m
 HOLE_MAX = 0.05  # m depth (negative)
+
+# Potholes and bumps are placed as individual features on a smooth road.
+# ``bump_amp`` and ``hole_amp`` (0..BUMP_MAX / 0..HOLE_MAX) set how worn a road
+# is; the counts below are per kilometre for a fully worn road of each class.
+FEATURE_DENSITY = {
+    # class: (potholes, bumps, cross-road ridges and dips)
+    "rural": (26.0, 12.0, 3.0),
+    "arterial": (12.0, 6.0, 2.0),
+    "highway": (5.0, 3.0, 1.5),
+}
+FEATURE_ROAD_TYPE_SCALE = {"asphalt": 1.0, "concrete": 0.6, "gravel": 1.8}
+FEATURE_WEAR_MIN = 0.12        # roads less worn than this are left clean
+FEATURE_CLEAR_START = 40.0     # m of clean road where the car starts
+POTHOLE_SIZE = (0.25, 0.9)     # m across
+POTHOLE_DEPTH = (0.025, 0.09)  # m
+POTHOLE_CLUSTER_CHANCE = 0.3
+BUMP_LENGTH = (1.0, 4.0)       # m along the road
+BUMP_WIDTH = (0.8, 2.5)        # m across
+BUMP_HEIGHT = (0.015, 0.05)    # m
+RIDGE_LENGTH = (0.5, 1.4)      # m along the road, spanning every lane
+RIDGE_HEIGHT = (0.015, 0.04)   # m, raised or sunken
+RELIEF_CELL_MIN = 0.05         # m, finest mesh spacing inside a pothole
+RELIEF_CELL_MAX = 0.18         # m, spacing over gentle bumps
+POTHOLE_FLOOR_TINT = (0.40, 0.36, 0.31)  # road colour multiplier inside a hole
+POTHOLE_TINT_DEPTH = 0.012     # m below the road at which the tint is complete
+BUMP_PATCH_SHADE = 0.12        # how much darker a raised patch is at its crest
+FEATURE_BIN = 4.0              # m, station bucket used to find nearby features
+TYRE_ENVELOPE_REACH = 0.25     # m ahead/behind the axle a tyre can bridge
 
 # Spline smoothing for resampling (in dense points units)
 PATH_SMOOTH_SIGMA_MIN = 1.0
@@ -586,6 +624,117 @@ def _generate_drive_line(
     return drive_line
 
 
+def generate_surface_features(
+    path,
+    lanes: int,
+    lane_width: float,
+    road_type: str,
+    bump_amp: float,
+    hole_amp: float,
+) -> List[dict]:
+    """Place potholes, bumps and cross-road ridges along the road.
+
+    Each feature is an ellipse on the road surface: ``s`` (m along the road),
+    ``offset`` (m left of the centreline), ``length`` and ``width`` (m),
+    ``height`` (m, negative for holes) and ``edge`` (the share of the radius
+    over which it blends into the road: small is a sharp-edged hole, 1 is a
+    smooth swell).  The layout depends only on the road, so the same seed
+    always gives the same potholes.
+    """
+
+    from .alignment import path_rng, road_class_for_lanes
+
+    path_arr = np.asarray(path, dtype=float)
+    if len(path_arr) < 2:
+        return []
+    total = float(np.sum(np.linalg.norm(np.diff(path_arr, axis=0), axis=1)))
+    usable = total - 2.0 * FEATURE_CLEAR_START
+    if usable <= 0.0:
+        return []
+
+    rng = path_rng(path_arr, 7001)
+    holes_km, bumps_km, ridges_km = FEATURE_DENSITY[road_class_for_lanes(lanes)]
+    type_scale = FEATURE_ROAD_TYPE_SCALE.get(road_type, 1.0)
+    hole_wear = hole_amp / HOLE_MAX if HOLE_MAX > 0 else 0.0
+    bump_wear = bump_amp / BUMP_MAX if BUMP_MAX > 0 else 0.0
+    half_road = 0.5 * lane_width * lanes
+    km = usable / 1000.0
+
+    def count(per_km: float, wear: float) -> int:
+        if wear < FEATURE_WEAR_MIN:
+            return 0
+        return int(rng.poisson(per_km * type_scale * wear * km))
+
+    def station() -> float:
+        return float(rng.uniform(FEATURE_CLEAR_START, total - FEATURE_CLEAR_START))
+
+    def wheel_track_offset() -> float:
+        # Wear concentrates where tyres run: either side of a lane centre.
+        lane = int(rng.integers(0, lanes))
+        lane_center = -half_road + (lane + 0.5) * lane_width
+        side = -1.0 if rng.random() < 0.5 else 1.0
+        return float(lane_center + side * 0.27 * lane_width + rng.normal(0.0, 0.2))
+
+    features: List[dict] = []
+
+    def add_pothole(s: float, offset: float) -> None:
+        size = float(rng.uniform(*POTHOLE_SIZE))
+        t = (size - POTHOLE_SIZE[0]) / (POTHOLE_SIZE[1] - POTHOLE_SIZE[0])
+        depth = POTHOLE_DEPTH[0] + (POTHOLE_DEPTH[1] - POTHOLE_DEPTH[0]) * float(
+            np.clip(0.6 * t + 0.4 * rng.random(), 0.0, 1.0)
+        )
+        limit = max(half_road - 0.5 * size, 0.0)
+        features.append({
+            "kind": "pothole",
+            "s": float(s),
+            "offset": float(np.clip(offset, -limit, limit)),
+            "length": size * float(rng.uniform(1.0, 1.5)),
+            "width": size,
+            "height": -depth,
+            "edge": float(rng.uniform(0.2, 0.4)),
+            # Ragged outline: how far the rim pulls in, and where around it.
+            "rough": float(rng.uniform(0.15, 0.45)),
+            "phase": float(rng.uniform(0.0, 2.0 * math.pi)),
+        })
+
+    for _ in range(count(holes_km, hole_wear)):
+        s, offset = station(), wheel_track_offset()
+        add_pothole(s, offset)
+        if rng.random() < POTHOLE_CLUSTER_CHANCE:
+            for _ in range(int(rng.integers(1, 4))):
+                add_pothole(s + float(rng.normal(0.0, 2.5)), offset + float(rng.normal(0.0, 0.5)))
+
+    for _ in range(count(bumps_km, bump_wear)):
+        width = float(rng.uniform(*BUMP_WIDTH))
+        limit = max(half_road - 0.5 * width, 0.0)
+        features.append({
+            "kind": "bump",
+            "s": station(),
+            "offset": float(np.clip(wheel_track_offset(), -limit, limit)),
+            "length": float(rng.uniform(*BUMP_LENGTH)),
+            "width": width,
+            "height": float(rng.uniform(*BUMP_HEIGHT)),
+            "edge": 1.0,
+        })
+
+    for _ in range(count(ridges_km, max(bump_wear, hole_wear))):
+        sign = 1.0 if rng.random() < 0.5 else -1.0
+        features.append({
+            "kind": "ridge",
+            "s": station(),
+            "offset": 0.0,
+            "length": float(rng.uniform(*RIDGE_LENGTH)),
+            # Far wider than the road, so it is the same height in every lane.
+            "width": 12.0 * half_road,
+            "height": sign * float(rng.uniform(*RIDGE_HEIGHT)),
+            "edge": 1.0,
+        })
+
+    features = [f for f in features if FEATURE_CLEAR_START <= f["s"] <= total - FEATURE_CLEAR_START]
+    features.sort(key=lambda f: f["s"])
+    return features
+
+
 def generate_plan(
     terrain,
     rng: Optional[np.random.Generator] = None,
@@ -631,6 +780,9 @@ def generate_plan(
         bump_amp *= 0.25  # holey, few bumps
 
     path = _generate_bottom_to_top(terrain, rng, lanes, lane_width, shoulder)
+    surface_features = generate_surface_features(
+        path, lanes, lane_width, road_type, bump_amp, hole_amp
+    )
 
     # Determine speed limits and drive line before returning
     speed_limits = _compute_speed_limits(path, terrain, road_friction)
@@ -664,6 +816,11 @@ def generate_plan(
     print(f"  Ditch width: {ditch_width:.2f} m")
     print(f"  Ditch depth: {ditch_depth:.2f} m")
     print(f"  Minimum curve radius: {min_rad:.2f} m")
+    kinds = [f["kind"] for f in surface_features]
+    print(
+        f"  Surface: {kinds.count('pothole')} potholes, {kinds.count('bump')} bumps, "
+        f"{kinds.count('ridge')} ridges/dips"
+    )
     print(f"  Number of road points: {len(path)}")
     print(f"  Sinuosity: {sinuosity:.2f}")
     print(f"  Terrain height range: {h_min:.2f} to {h_max:.2f} m")
@@ -681,6 +838,7 @@ def generate_plan(
         "bump_amp": bump_amp,
         "hole_amp": hole_amp,
         "noise_f": noise_f,
+        "surface_features": surface_features,
         "road_friction": road_friction,
         "road_color": road_color,
         "skirt_color": skirt_color,

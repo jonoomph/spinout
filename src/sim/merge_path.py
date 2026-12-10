@@ -19,6 +19,9 @@ class MergeLimits:
         steep angle and has to straighten up in a short distance [m/s^2]
       max_start_bend: cap on how far the car's current turn rate may bend the
         start of the path, as a multiple of the offset
+      max_curvature: tightest bend the line may ask for, whatever the speed
+        [1/m]; a slow car can corner gently but cannot turn on the spot
+      max_distance: longest manoeuvre the curvature limit may stretch to [m]
       replan_error: while a controller is following the driving line, start a
         fresh merge when the car is this far from it [m]
     """
@@ -31,6 +34,8 @@ class MergeLimits:
     replan_error: float = 1.5
     max_turn_accel: float = 4.0
     max_start_bend: float = 3.0
+    max_curvature: float = 0.07
+    max_distance: float = 150.0
 
 
 class MergePath:
@@ -78,28 +83,46 @@ class MergePath:
             # available grip.
             straighten = speed * speed * abs(slope) / max(limits.max_turn_accel, 1e-6)
             length = min(length, max(2.5 * height / abs(slope), straighten, limits.min_distance))
-        self.length = length
+        start_curvature = curvature
+        while True:
+            self.length = length
+            # Start with the turn the car is already making, but not so much of
+            # it that the line balloons away from the car (e.g. while sliding).
+            d = self.length
+            curvature = start_curvature
+            bend = 0.5 * curvature * d * d
+            bend_limit = limits.max_start_bend * (height + 0.5)
+            if abs(bend) > bend_limit:
+                curvature *= bend_limit / abs(bend)
 
-        # Start with the turn the car is already making, but not so much of it
-        # that the line balloons away from the car (e.g. while it is sliding).
-        d = self.length
-        bend = 0.5 * curvature * d * d
-        bend_limit = limits.max_start_bend * (height + 0.5)
-        if abs(bend) > bend_limit:
-            curvature *= bend_limit / abs(bend)
+            # Quintic in u = d / length with the end pinned to (0, 0, 0).
+            a0 = offset
+            a1 = slope * d
+            a2 = 0.5 * curvature * d * d
+            self._coeffs = (
+                a0,
+                a1,
+                a2,
+                -10.0 * a0 - 6.0 * a1 - 3.0 * a2,
+                15.0 * a0 + 8.0 * a1 + 3.0 * a2,
+                -6.0 * a0 - 3.0 * a1 - a2,
+            )
+            # A short merge sized for low speed can still be too tight to
+            # steer; stretch it until the car can actually follow it.
+            if length >= limits.max_distance or self._peak_curvature() <= limits.max_curvature:
+                break
+            length = min(length * 1.25, limits.max_distance)
 
-        # Quintic in u = d / length with the end pinned to (0, 0, 0).
-        a0 = offset
-        a1 = slope * d
-        a2 = 0.5 * curvature * d * d
-        self._coeffs = (
-            a0,
-            a1,
-            a2,
-            -10.0 * a0 - 6.0 * a1 - 3.0 * a2,
-            15.0 * a0 + 8.0 * a1 + 3.0 * a2,
-            -6.0 * a0 - 3.0 * a1 - a2,
-        )
+    def _peak_curvature(self) -> float:
+        """Tightest bend the merge adds to the road line, past its first metres.
+
+        The very start is skipped: it carries the turn the car is already
+        making, which is the car's doing rather than something the line asks.
+        """
+        peak = 0.0
+        for k in range(2, 21):
+            peak = max(peak, abs(self.sample(self.length * k / 20.0)[2]))
+        return peak
 
     def sample(self, distance: float) -> tuple[float, float, float]:
         """Return ``(offset, slope, curvature)`` at ``distance`` along the merge.

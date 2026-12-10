@@ -966,6 +966,14 @@ class Environment:
             road_layers.get("deck", np.zeros(0, dtype="f4")),
             self.render_ctx.road_noise,
         )
+        relief = road_layers.get("relief", np.zeros(0, dtype="f4"))
+        if relief.size:
+            # Potholes and bumps: real geometry with normals, lit by sun and headlights.
+            vbo = self.render_ctx.ctx.buffer(relief.tobytes())
+            vao = self.render_ctx.ctx.vertex_array(
+                self.render_ctx.prog, [(vbo, "3f 4f 3f", "in_vert", "in_color", "in_normal")]
+            )
+            self.road_layers["relief"] = (vao, vbo, self.render_ctx.road_noise)
         _store_layer("lines", road_layers.get("lines", np.zeros(0, dtype="f4")), 0.0)
         _store_layer("driveline", road_layers.get("driveline", np.zeros(0, dtype="f4")), 0.0)
 
@@ -1172,7 +1180,7 @@ class Environment:
         # Road layers lie only millimetres above the terrain (and each other),
         # closer than the depth buffer can resolve at distance.  Bias each layer
         # toward the camera, in stacking order, so they never z-fight.
-        for depth_rank, name in enumerate(("skirt", "deck", "lines"), start=1):
+        for name, depth_rank in (("skirt", 1), ("deck", 2), ("relief", 2), ("lines", 3)):
             layer = self.road_layers.get(name)
             if not layer:
                 continue

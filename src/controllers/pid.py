@@ -310,9 +310,18 @@ class PIDSteeringController(BaseController):
         path_lat = self._path_lat_accel(telemetry)
         lat_meas = -v_ego * telemetry.state.yaw_rate
 
+        # Below ``_LOW_SPEED_REF`` everything except the path's own curvature
+        # is scaled down with speed.  A steer command is the requested lateral
+        # acceleration divided by ``steer_gain``, which shrinks with speed
+        # squared: following a curve needs the same wheel angle at any speed,
+        # but a fixed request (such as holding the car against the road's
+        # crown) would otherwise put the wheels on full lock at a standstill.
+        # Rolling backwards counts as stopped.
+        slow = min(1.0, max(v_ego, 0.0) / _LOW_SPEED_REF)
+
         base = self._feedforward_lat_accel(telemetry)
         roll_ff_base = self._feedforward_roll_lat_accel(telemetry)
-        ff = g.k_ff * base + g.k_roll_ff * roll_ff_base
+        ff = g.k_ff * base + g.k_roll_ff * slow * slow * roll_ff_base
 
         # Error to the driving line.  The rate is known from the heading error,
         # so there is no need to differentiate the (sampled, noisy) error.  In
@@ -335,7 +344,6 @@ class PIDSteeringController(BaseController):
         # that would mean swinging the wheel lock to lock for a few centimetres
         # of error, so below ``_LOW_SPEED_REF`` close the error over a fixed
         # distance instead (the response slows down with the car).
-        slow = min(1.0, v_abs / _LOW_SPEED_REF)
         p_term = -g.kp * slow * slow * e
         d_term = -g.kd * slow * rate
 
@@ -365,6 +373,10 @@ class PIDSteeringController(BaseController):
 
         gain = model.steer_gain(v_ego)
         raw = lat_cmd / gain if gain > 1e-6 else 0.0
+        if v_ego < 0.0:
+            # Rolling backwards the steering works the other way round; ease
+            # off to straight wheels rather than fight it.
+            raw *= max(0.0, 1.0 + v_ego)
         steer = max(-self.steer_limit, min(self.steer_limit, raw))
 
         self._last_base_target_lat = base
