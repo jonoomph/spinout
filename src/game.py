@@ -15,6 +15,7 @@ from src.controllers.pid import PIDSteeringController
 from src.sim.control_api import DriverCommand
 from src.sim.controls import (
     get_controls,
+    has_joystick,
     STEER_MAX,
     ACCEL_MAX,
     BRAKE_MAX,
@@ -35,6 +36,9 @@ def main() -> None:
 
     # Show the animated splash screen while the environment initialises.
     env, obs = splash.run(screen, env_cfg=DEFAULT_GAME_ENV_CFG)
+
+    # A wheel or stick reports its real position; a keyboard ramps from zero.
+    env.manual_override_absolute = has_joystick()
 
     controller = PIDSteeringController()
     controller.attach(env)

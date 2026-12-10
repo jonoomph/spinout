@@ -82,6 +82,12 @@ def _init_joystick():
         _is_wheel = any(n in name for n in wheel_names)
 
 
+def has_joystick() -> bool:
+    """True when a wheel or gamepad (an absolute steering device) is in use."""
+    _init_joystick()
+    return _joystick is not None
+
+
 def get_controls(keys):
     """Return the current control state as discrete step values.
 

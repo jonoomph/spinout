@@ -303,6 +303,48 @@ def test_merge_path_respects_comfort_limits(offset_m: float, speed_mps: float):
     assert np.max(np.abs(jerks)) <= limits.max_lat_jerk * 1.02
 
 
+@pytest.mark.parametrize(
+    "offset_m, slope, curvature, speed_mps",
+    [
+        (10.0, -0.36, 0.0, 15.0),    # 10 m off, already heading back at 20 degrees
+        (10.0, -0.36, -0.03, 15.0),  # the same while sliding (large turn rate)
+        (-10.0, 0.36, 0.05, 20.0),
+        (3.0, -0.5, 0.0, 10.0),
+        (10.0, -1.0, 0.1, 12.0),     # heading back at 45 degrees
+    ],
+)
+def test_merge_path_does_not_swing_across_the_road(offset_m, slope, curvature, speed_mps):
+    """A car far off the road and heading back gets a direct line, not a giant S."""
+    path = MergePath(offset=offset_m, slope=slope, curvature=curvature, speed=speed_mps)
+
+    offsets = np.array([path.sample(float(d))[0] for d in np.linspace(0.0, path.length, 400)])
+    toward_start = offsets * np.sign(offset_m)
+
+    assert toward_start.min() > -0.5, "driving line crossed far onto the other side of the road"
+    assert toward_start.max() <= abs(offset_m) + 0.5, "driving line ballooned away from the road"
+    assert path.length < 100.0
+
+
+def test_merge_path_heading_away_stays_bounded():
+    """Heading away from the road while turning, the line still comes back without ballooning."""
+    path = MergePath(offset=10.0, slope=0.2, curvature=0.03, speed=15.0)
+
+    offsets = np.array([path.sample(float(d))[0] for d in np.linspace(0.0, path.length, 400)])
+
+    assert offsets.min() > -0.5
+    assert offsets.max() < 16.0
+
+
+def test_pid_steering_stays_gentle_at_walking_pace():
+    """A few centimetres of error at 1 m/s must not swing the wheel toward full lock."""
+    controller = PIDSteeringController()
+    controller.enable()
+
+    command = controller.step(_snapshot(lateral_error=0.1, v_ego=1.0), DriverCommand())
+
+    assert abs(command.steer) < 0.1
+
+
 def _offset_env(offset_m: float, speed_mps: float = 12.0) -> Environment:
     env = Environment({"flat": True, "dt": 0.02, "substeps": 1}, mode="train")
     env.reset()
@@ -351,6 +393,49 @@ def test_driving_line_is_held_and_leads_back_to_the_road_once_engaged():
     env.attach_controller(None)
     assert worst_tracking < 0.15, f"PID strayed {worst_tracking:.2f} m from the driving line"
     assert abs(target.road_lateral_error) < 0.05
+
+
+def test_driver_steering_overrides_controller_until_released():
+    """Steering input takes over from the PID; releasing it hands control back."""
+    env = _offset_env(offset_m=0.0)
+    controller = PIDSteeringController()
+    env.attach_controller(controller)
+    controller.enable()
+
+    for _ in range(25):
+        _, _, _, _, info = env.step(DriverCommand(throttle=0.2))
+    assert abs(info["driver_command"]["steer"]) < 0.02
+
+    # Driver steers left for a second: their input is what reaches the car.
+    for _ in range(50):
+        _, _, _, _, info = env.step(DriverCommand(steer=0.1, throttle=0.2))
+        assert info["driver_command"]["steer"] == pytest.approx(0.1, abs=0.02)
+        assert env._manual_override_active  # type: ignore[attr-defined]
+    pushed = env._telemetry.target.road_lateral_error  # type: ignore[attr-defined]
+    assert pushed > 0.3, "the override did not move the car"
+
+    # Released: the PID takes over again and brings the car back to the line.
+    for _ in range(int(8.0 / env.dt)):
+        env.step(DriverCommand(throttle=0.2))
+    assert not env._manual_override_active  # type: ignore[attr-defined]
+    assert abs(env._telemetry.target.road_lateral_error) < 0.1  # type: ignore[attr-defined]
+    env.attach_controller(None)
+
+
+def test_absolute_steering_device_overrides_with_its_own_position():
+    """A wheel or stick is used as is, not added to the controller's steering."""
+    env = _offset_env(offset_m=2.0)
+    env.manual_override_absolute = True
+    controller = PIDSteeringController()
+    env.attach_controller(controller)
+    controller.enable()
+    for _ in range(40):
+        env.step(DriverCommand(throttle=0.2))
+
+    _, _, _, _, info = env.step(DriverCommand(steer=-0.3, throttle=0.2))
+
+    assert info["driver_command"]["steer"] == pytest.approx(-0.3)
+    env.attach_controller(None)
 
 
 def test_environment_reports_centripetal_lat_accel():

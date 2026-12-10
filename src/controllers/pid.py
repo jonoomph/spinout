@@ -32,6 +32,8 @@ _TIRE_MU: float = 1.2
 _MAX_GRIP_USAGE: float = 0.95
 # Below this speed steering cannot produce a meaningful lateral acceleration.
 _MIN_STEER_SPEED: float = 0.5
+# Below this speed the feedback closes the error per metre, not per second.
+_LOW_SPEED_REF: float = 5.0
 
 
 @dataclass(frozen=True)
@@ -329,8 +331,13 @@ class PIDSteeringController(BaseController):
         rate = de_dt if self._prev_de_dt is None else 0.5 * (de_dt + self._prev_de_dt)
         self._prev_de_dt = de_dt
 
-        p_term = -g.kp * e
-        d_term = -g.kd * rate
+        # The gains set how fast the error closes in time.  At walking pace
+        # that would mean swinging the wheel lock to lock for a few centimetres
+        # of error, so below ``_LOW_SPEED_REF`` close the error over a fixed
+        # distance instead (the response slows down with the car).
+        slow = min(1.0, v_abs / _LOW_SPEED_REF)
+        p_term = -g.kp * slow * slow * e
+        d_term = -g.kd * slow * rate
 
         # Integrate only near the path (so a transient does not wind up) and
         # keep the stored state bounded by the term limit.
@@ -340,7 +347,7 @@ class PIDSteeringController(BaseController):
                 self._integral = max(-i_max, min(i_max, self._integral + e * dt))
         else:
             self._integral = 0.0
-        i_term = -g.ki * self._integral
+        i_term = -g.ki * slow * slow * self._integral
 
         correction = p_term + i_term + d_term
         correction = max(-g.max_feedback_accel, min(g.max_feedback_accel, correction))

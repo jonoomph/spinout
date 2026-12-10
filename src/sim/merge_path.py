@@ -15,6 +15,10 @@ class MergeLimits:
       min_seconds: shortest manoeuvre, however small the offset [s]
       max_slope: steepest angle to the road line, as lateral/forward distance
       min_distance: shortest manoeuvre length [m]
+      max_turn_accel: lateral acceleration allowed when the car arrives at a
+        steep angle and has to straighten up in a short distance [m/s^2]
+      max_start_bend: cap on how far the car's current turn rate may bend the
+        start of the path, as a multiple of the offset
       replan_error: while a controller is following the driving line, start a
         fresh merge when the car is this far from it [m]
     """
@@ -25,6 +29,8 @@ class MergeLimits:
     max_slope: float = 0.14
     min_distance: float = 10.0
     replan_error: float = 1.5
+    max_turn_accel: float = 4.0
+    max_start_bend: float = 3.0
 
 
 class MergePath:
@@ -50,22 +56,39 @@ class MergePath:
     ) -> None:
         limits = limits or MergeLimits()
         height = abs(offset)
-        lateral_speed = abs(slope) * speed
+        inbound = offset * slope < 0.0  # already heading toward the road line
+        # Heading away, the car first has to cancel its lateral speed.
+        outbound_speed = 0.0 if inbound else abs(slope) * speed
         seconds = max(
             limits.min_seconds,
             math.sqrt(5.77 * height / max(limits.max_lat_accel, 1e-6)),
             (60.0 * height / max(limits.max_lat_jerk, 1e-6)) ** (1.0 / 3.0),
-            # Enough time to cancel the lateral speed the car already has.
-            2.0 * lateral_speed / max(limits.max_lat_accel, 1e-6),
+            2.0 * outbound_speed / max(limits.max_lat_accel, 1e-6),
         )
-        self.length = max(
+        length = max(
             limits.min_distance,
             speed * seconds,
             1.875 * height / max(limits.max_slope, 1e-6),
         )
+        if inbound:
+            # A car already closing on the line meets it sooner than the
+            # comfort length.  Beyond 2.5 * height / slope the quintic would
+            # swing across the line and come back from the far side, so cap the
+            # length there, but leave room to turn parallel within the
+            # available grip.
+            straighten = speed * speed * abs(slope) / max(limits.max_turn_accel, 1e-6)
+            length = min(length, max(2.5 * height / abs(slope), straighten, limits.min_distance))
+        self.length = length
+
+        # Start with the turn the car is already making, but not so much of it
+        # that the line balloons away from the car (e.g. while it is sliding).
+        d = self.length
+        bend = 0.5 * curvature * d * d
+        bend_limit = limits.max_start_bend * (height + 0.5)
+        if abs(bend) > bend_limit:
+            curvature *= bend_limit / abs(bend)
 
         # Quintic in u = d / length with the end pinned to (0, 0, 0).
-        d = self.length
         a0 = offset
         a1 = slope * d
         a2 = 0.5 * curvature * d * d

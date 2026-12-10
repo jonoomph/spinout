@@ -171,23 +171,28 @@ class PlannerPreviewer:
             return 0.0, 0.0, 0.0
         return self._merge.sample(s_value - self._merge_start_s)
 
-    def driving_line_points(self, s_from: float, s_to: float, step: float = 1.0) -> List[Tuple[float, float, float, float]]:
-        """Sample the driving line as ``(x, z, normal_x, normal_z)`` between two stations.
+    def driving_line_points(
+        self, s_from: float, s_to: float, step: float = 1.0
+    ) -> List[Tuple[float, float, float, float, float]]:
+        """Sample the driving line as ``(x, z, normal_x, normal_z, offset)`` between two stations.
 
         ``normal`` points to the left of the road line; the merge offset has
-        already been applied to ``x``/``z``.
+        already been applied to ``x``/``z``.  ``offset`` is how far that point
+        of the driving line is from the road line.
         """
         if self.s.size < 2:
             return []
         lo = max(float(self.s[0]), s_from)
         hi = min(float(self.s[-1]), s_to)
-        points: List[Tuple[float, float, float, float]] = []
+        points: List[Tuple[float, float, float, float, float]] = []
         s_value = lo
         while s_value <= hi:
             point, tangent, _ = self._sample_path(s_value)
             nx, nz = -float(tangent[1]), float(tangent[0])
             offset = self.merge_at(s_value)[0]
-            points.append((float(point[0]) + nx * offset, float(point[1]) + nz * offset, nx, nz))
+            points.append(
+                (float(point[0]) + nx * offset, float(point[1]) + nz * offset, nx, nz, float(offset))
+            )
             s_value += step
         return points
 

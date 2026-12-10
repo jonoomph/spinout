@@ -85,6 +85,28 @@ DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 # Simple Gym-style environment ------------------------------------------------
 
 
+# Driving line colour by distance from the road line [m]: on target is green,
+# then it fades through yellow and orange to red the further off it is.
+_DRIVING_LINE_COLORS = (
+    (0.25, (0.0, 1.0, 0.0)),
+    (1.0, (1.0, 0.92, 0.0)),
+    (2.5, (1.0, 0.5, 0.0)),
+    (5.0, (1.0, 0.05, 0.05)),
+)
+
+
+def _driving_line_color(offset: float) -> Tuple[float, float, float, float]:
+    distance = abs(offset)
+    stops = _DRIVING_LINE_COLORS
+    if distance <= stops[0][0]:
+        return (*stops[0][1], 1.0)
+    for (d0, c0), (d1, c1) in zip(stops[:-1], stops[1:]):
+        if distance <= d1:
+            t = (distance - d0) / (d1 - d0)
+            return (*(a + (b - a) * t for a, b in zip(c0, c1)), 1.0)
+    return (*stops[-1][1], 1.0)
+
+
 # The OpenGL window created by ``Environment.init_renderer`` and its flags.
 _GL_WINDOW = None
 
@@ -192,6 +214,14 @@ class Environment:
         self._last_driver_command = DriverCommand()
         self._controller_hud = ("No Controller", "Manual Steer")
         self._controller_enabled_last_step = False
+        self._controller_following_last_step = False
+        self._manual_override_active = False
+        self._override_base_steer = 0.0
+        # Steering input takes over from an enabled controller until released.
+        self.manual_override = bool(self.cfg.get("manual_override", True))
+        self.manual_override_deadband = float(self.cfg.get("manual_override_deadband", 1e-3))
+        # True for wheels/sticks (absolute position); False for a keyboard.
+        self.manual_override_absolute = bool(self.cfg.get("manual_override_absolute", False))
         self._render_accum = 0.0
         self._realtime_anchor: Optional[float] = None
         self._last_realtime_steps_dropped = 0
@@ -243,6 +273,7 @@ class Environment:
             controller.attach(self)
             controller.reset()
         self._controller_enabled_last_step = bool(controller and controller.enabled)
+        self._controller_following_last_step = self._controller_enabled_last_step
         self._controller_hud = self._resolve_hud_labels()
 
     def _update_controller_period(self) -> None:
@@ -261,6 +292,8 @@ class Environment:
             controller_name = (
                 f"{module}.py controller" if module else self._controller.__class__.__name__
             )
+            if getattr(self, "_manual_override_active", False):
+                return controller_name, "Manual Override"
             if module == "pid":
                 steer_label = "PID Steer"
             else:
@@ -858,16 +891,24 @@ class Environment:
         if len(points) < 2:
             return np.zeros(0, dtype="f4")
         half = 0.5 * DRIVE_LINE_WIDTH
-        green = (0.0, 1.0, 0.0, 1.0)
         edges = []
-        for x, z, nx, nz in points:
+        for x, z, nx, nz, offset in points:
             y = float(self.terrain.get_height(x, z)) + DRIVE_LINE_HEIGHT
-            edges.append(((x + nx * half, y, z + nz * half), (x - nx * half, y, z - nz * half)))
+            edges.append(
+                (
+                    (x + nx * half, y, z + nz * half),
+                    (x - nx * half, y, z - nz * half),
+                    _driving_line_color(offset),
+                )
+            )
         verts: list[float] = []
-        for (left0, right0), (left1, right1) in zip(edges[:-1], edges[1:]):
-            for corner in (left0, right0, left1, left1, right0, right1):
+        for (left0, right0, col0), (left1, right1, col1) in zip(edges[:-1], edges[1:]):
+            for corner, color in (
+                (left0, col0), (right0, col0), (left1, col1),
+                (left1, col1), (right0, col0), (right1, col1),
+            ):
                 verts.extend(corner)
-                verts.extend(green)
+                verts.extend(color)
         return np.array(verts, dtype="f4")
 
     def _render_driving_line(self, mvp) -> None:
@@ -1239,6 +1280,7 @@ class Environment:
             self._update_controller_period()
             self._controller.reset()
         self._controller_enabled_last_step = bool(self._controller and self._controller.enabled)
+        self._controller_following_last_step = self._controller_enabled_last_step
         self._controller_hud = self._resolve_hud_labels()
         return self._get_obs()
 
@@ -1282,21 +1324,31 @@ class Environment:
 
         controller_preview = None
         controller_enabled = self._controller is not None and self._controller.enabled
+        # The driver takes over by steering: while there is steering input the
+        # controller stands by, and it picks up again when the input is released.
+        overriding = (
+            controller_enabled
+            and self.manual_override
+            and abs(manual_cmd.steer) > self.manual_override_deadband
+        )
+        following = controller_enabled and not overriding
+        resuming = following and not self._controller_following_last_step
         if controller_enabled:
             controller_preview = self._controller.preview_rate_hz
-            if not self._controller_enabled_last_step:
-                self._controller_last_command = None
-                self._controller_timer = 0.0
+        if resuming:
+            if self._controller_enabled_last_step:
+                self._controller.reset()  # coming back from a manual override
+            self._controller_last_command = None
+            self._controller_timer = 0.0
         # Driving line: while nobody is following it, it is re-drawn from under
-        # the car every step; once a controller engages it is held in place.
+        # the car every step; once a controller is following it is held in place.
         state_now = self._compute_state(self._prev_velocity)
-        engaging = controller_enabled and not self._controller_enabled_last_step
         self._planner.update_merge(
             self.car.body.pos,
             state_now.yaw,
             state_now.speed,
             -state_now.v_ego * state_now.yaw_rate,
-            hold=controller_enabled and not engaging,
+            hold=following and not resuming,
         )
         telemetry_before = self._build_snapshot(
             self._prev_velocity,
@@ -1304,7 +1356,7 @@ class Environment:
         )
 
         applied_cmd = manual_cmd
-        if controller_enabled:
+        if following:
             period = self._controller_period or self.dt
             self._controller_timer += self.dt
             needs_update = (
@@ -1321,10 +1373,26 @@ class Environment:
                 self._controller_timer = 0.0
             else:
                 applied_cmd = self._controller_last_command or manual_cmd
+            self._override_base_steer = float(applied_cmd.steer)
+        elif overriding:
+            # A keyboard ramps its steering up from zero, so add it to what the
+            # controller was holding at takeover (no jump mid-corner).  A wheel
+            # or stick reports where the driver actually has it, so use it as is.
+            base = 0.0 if self.manual_override_absolute else self._override_base_steer
+            applied_cmd = DriverCommand(
+                steer=base + manual_cmd.steer,
+                throttle=manual_cmd.throttle,
+                brake=manual_cmd.brake,
+            ).clipped()
+            self._controller_last_command = None
+            self._controller_timer = 0.0
         else:
             self._controller_last_command = None
             self._controller_timer = 0.0
+            self._override_base_steer = 0.0
 
+        self._manual_override_active = overriding
+        self._controller_following_last_step = following
         self._last_driver_command = applied_cmd
         self._controller_hud = self._resolve_hud_labels()
         self._controller_enabled_last_step = controller_enabled
