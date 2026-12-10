@@ -24,7 +24,13 @@ from itertools import product
 import numpy as np
 
 from .physics import Terrain, Car
-from .roads.plan import generate_plan, get_safe_start_position_and_rot
+from .roads.plan import (
+    DRIVE_LINE_HEIGHT,
+    DRIVE_LINE_STEP,
+    DRIVE_LINE_WIDTH,
+    generate_plan,
+    get_safe_start_position_and_rot,
+)
 from .roads.build import apply_plan, build_road_vertices, build_speed_sign_vertices
 from .colors import (
     ROAD_ASPHALT_COLOR,
@@ -827,6 +833,56 @@ class Environment:
             move /= norm
             self.free_cam_pos += move * self.free_cam_speed * self.dt
 
+    _DRIVING_LINE_NOSE_M = 1.0  # front overhang past the front axle
+    _DRIVING_LINE_AHEAD_M = 150.0
+
+    def _driving_line_vertices(self) -> np.ndarray:
+        """Triangle strip (as position + colour vertices) for the live driving line."""
+        if self.car is None or self.terrain is None:
+            return np.zeros(0, dtype="f4")
+        projection = self._planner._last_projection
+        if projection is None:
+            return np.zeros(0, dtype="f4")
+        s_now = float(projection[0])
+        # Start at the front bumper so the line leads the car.
+        nose = 0.5 * float(getattr(self.car, "wheelbase_m", 2.7)) + self._DRIVING_LINE_NOSE_M
+        points = self._planner.driving_line_points(
+            s_now + nose,
+            s_now + self._DRIVING_LINE_AHEAD_M,
+            DRIVE_LINE_STEP,
+        )
+        if len(points) < 2:
+            return np.zeros(0, dtype="f4")
+        half = 0.5 * DRIVE_LINE_WIDTH
+        green = (0.0, 1.0, 0.0, 1.0)
+        edges = []
+        for x, z, nx, nz in points:
+            y = float(self.terrain.get_height(x, z)) + DRIVE_LINE_HEIGHT
+            edges.append(((x + nx * half, y, z + nz * half), (x - nx * half, y, z - nz * half)))
+        verts: list[float] = []
+        for (left0, right0), (left1, right1) in zip(edges[:-1], edges[1:]):
+            for corner in (left0, right0, left1, left1, right0, right1):
+                verts.extend(corner)
+                verts.extend(green)
+        return np.array(verts, dtype="f4")
+
+    def _render_driving_line(self, mvp) -> None:
+        verts = self._driving_line_vertices()
+        if verts.size == 0:
+            return
+        rc = self.render_ctx
+        capacity = int(
+            self._DRIVING_LINE_AHEAD_M / DRIVE_LINE_STEP + 2
+        ) * 6 * 7 * 4
+        if getattr(rc, "driving_line_vao", None) is None:
+            rc.driving_line_vbo = rc.ctx.buffer(reserve=capacity, dynamic=True)
+            rc.driving_line_vao = rc.ctx.vertex_array(
+                rc.prog, rc.driving_line_vbo, "in_vert", "in_color"
+            )
+        data = verts.tobytes()[:capacity]
+        rc.driving_line_vbo.write(data)
+        rc.render_terrain(rc.driving_line_vao, mvp, 0.0, vertices=len(data) // (7 * 4))
+
     def _release_road_layers(self) -> None:
         if not getattr(self, "road_layers", None):
             return
@@ -1052,12 +1108,21 @@ class Environment:
         self.render_ctx.set_headlights(left, right, beam_dir, intensity=1.6, range_m=28.0)
 
         self.render_ctx.render_terrain(self.t_vao, mvp, self.render_ctx.road_noise)
-        for name in ("skirt", "deck", "lines", "driveline"):
+        # Road layers lie only millimetres above the terrain (and each other),
+        # closer than the depth buffer can resolve at distance.  Bias each layer
+        # toward the camera, in stacking order, so they never z-fight.
+        for depth_rank, name in enumerate(("skirt", "deck", "lines"), start=1):
             layer = self.road_layers.get(name)
             if not layer:
                 continue
             vao, _vbo, noise = layer
+            self.render_ctx.ctx.polygon_offset = (-1.0 * depth_rank, -2.0 * depth_rank)
             self.render_ctx.render_terrain(vao, mvp, noise)
+        # The green guide is the live driving line: it starts under the car and
+        # blends back onto the road line.
+        self.render_ctx.ctx.polygon_offset = (-4.0, -8.0)
+        self._render_driving_line(mvp)
+        self.render_ctx.ctx.polygon_offset = (0.0, 0.0)
         skid_vertices = self.skidmarks.get_vertices()
         if skid_vertices.size:
             self.render_ctx.render_skid_marks(skid_vertices, mvp)
@@ -1202,6 +1267,17 @@ class Environment:
             if not self._controller_enabled_last_step:
                 self._controller_last_command = None
                 self._controller_timer = 0.0
+        # Driving line: while nobody is following it, it is re-drawn from under
+        # the car every step; once a controller engages it is held in place.
+        state_now = self._compute_state(self._prev_velocity)
+        engaging = controller_enabled and not self._controller_enabled_last_step
+        self._planner.update_merge(
+            self.car.body.pos,
+            state_now.yaw,
+            state_now.speed,
+            -state_now.v_ego * state_now.yaw_rate,
+            hold=controller_enabled and not engaging,
+        )
         telemetry_before = self._build_snapshot(
             self._prev_velocity,
             preview_hz=controller_preview,

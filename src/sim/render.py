@@ -1109,7 +1109,7 @@ class RenderContext:
         self.headlight_intensity = float(intensity)
         self.headlight_range = float(range_m)
 
-    def render_terrain(self, terrain_vao, mvp, noise_scale=0.0, terrain_mode=None):
+    def render_terrain(self, terrain_vao, mvp, noise_scale=0.0, terrain_mode=None, vertices=-1):
         self._current_mvp = mvp
         self.ctx.line_width = 1.0
         prog = terrain_vao.program
@@ -1121,7 +1121,7 @@ class RenderContext:
             prog['terrain_mode'].value = self.terrain_mode if terrain_mode is None else terrain_mode
         if 'light_dir' in prog:
             prog['light_dir'].value = tuple(self.light_dir)
-        terrain_vao.render(moderngl.TRIANGLES)
+        terrain_vao.render(moderngl.TRIANGLES, vertices=vertices)
 
     def render_lit_mesh(self, vao, mvp, noise_scale=0.0, terrain_mode=0):
         prog = vao.program

@@ -125,7 +125,15 @@ class VehicleState:
 
 @dataclass
 class PlannerTarget:
-    """Immediate planner target for the controller to track."""
+    """Immediate planner target for the controller to track.
+
+    ``lateral_error`` and ``heading_error`` are measured against the *driving
+    line*: the road line plus a smooth merge that starts under the car and
+    blends back onto the road line.  A controller tracks the driving line.
+    ``road_lateral_error`` and ``road_heading_error`` are measured against the
+    road line itself (where the car ultimately should be).  ``lat_accel`` (and
+    the ``lat_accel`` preview) describe the driving line.
+    """
 
     speed: float = 0.0
     lat_accel: float = 0.0
@@ -133,6 +141,8 @@ class PlannerTarget:
     roll_lataccel: float = 0.0
     lateral_error: float = 0.0
     heading_error: float = 0.0
+    road_lateral_error: float = 0.0
+    road_heading_error: float = 0.0
 
     def as_dict(self) -> Dict[str, float]:
         return {
@@ -142,6 +152,8 @@ class PlannerTarget:
             "roll_lataccel": self.roll_lataccel,
             "lateral_error": self.lateral_error,
             "heading_error": self.heading_error,
+            "road_lateral_error": self.road_lateral_error,
+            "road_heading_error": self.road_heading_error,
         }
 
 

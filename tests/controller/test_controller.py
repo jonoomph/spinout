@@ -16,6 +16,7 @@ from src.sim.control_api import (
     VehicleState,
 )
 from src.sim.environment import Environment
+from src.sim.merge_path import MergeLimits, MergePath
 from src.sim.planner import PlannerPreviewer
 from src.sim.roads.build import apply_plan
 from tests.helpers import configure_flat_drive_line, ensure_drive_line_layer
@@ -157,7 +158,7 @@ def test_pid_reacts_to_lateral_error():
 def test_pid_tracks_future_lat_accel_heading():
     snapshot = TelemetrySnapshot(
         state=VehicleState(v_ego=12.0, lat_velocity=0.0, lat_accel=0.0),
-        target=PlannerTarget(lat_accel=3.0, lateral_error=0.0, heading_error=0.1),
+        target=PlannerTarget(speed=12.0, lat_accel=3.0, lateral_error=0.0, heading_error=0.02),
         future=FuturePreview(lat_accel=(3.0,), roll_lataccel=(0.0,), speed=(12.0,), long_accel=(0.0,), dt=0.1),
     )
     controller = PIDSteeringController()
@@ -166,58 +167,77 @@ def test_pid_tracks_future_lat_accel_heading():
     assert command.steer > 0.0
 
 
+# The isolated-term tests below disable the inner lateral-acceleration loop
+# (k_lat=0) so the steer command is exactly ``term / steer_gain``.  Terms are in
+# m/s^2; ``steer_gain`` converts them to steer-command units at the test speed.
+
+
 def test_pid_p_term_isolated():
     controller = PIDSteeringController(
-        gains=PIDGains(kp=0.2, ki=0.0, kd=0.0, k_ff=0.0),
+        gains=PIDGains(kp=0.2, ki=0.0, kd=0.0, k_ff=0.0, k_lat=0.0),
     )
     controller.enable()
 
     command = controller.step(_snapshot(lateral_error=1.5), DriverCommand())
 
-    assert command.steer == pytest.approx(-0.3)
     assert controller._last_p_term == pytest.approx(-0.3)  # type: ignore[attr-defined]
     assert controller._last_i_term == pytest.approx(0.0)   # type: ignore[attr-defined]
     assert controller._last_d_term == pytest.approx(0.0)   # type: ignore[attr-defined]
     assert controller._last_ff == pytest.approx(0.0)       # type: ignore[attr-defined]
+    assert command.steer == pytest.approx(-0.3 / controller.steer_gain(15.0))
 
 
 def test_pid_i_term_accumulates_isolated():
     controller = PIDSteeringController(
-        gains=PIDGains(kp=0.0, ki=1.0, kd=0.0, k_ff=0.0, integral_limit=10.0),
+        gains=PIDGains(kp=0.0, ki=1.0, kd=0.0, k_ff=0.0, k_lat=0.0, integral_limit=10.0),
     )
     controller.enable()
 
     snapshot = _snapshot(lateral_error=0.5)
+    gain = controller.steer_gain(15.0)
     first = controller.step(snapshot, DriverCommand())
     second = controller.step(snapshot, DriverCommand())
 
-    assert first.steer == pytest.approx(-0.05)
-    assert second.steer == pytest.approx(-0.10)
+    assert first.steer == pytest.approx(-0.05 / gain)
+    assert second.steer == pytest.approx(-0.10 / gain)
     assert controller._last_p_term == pytest.approx(0.0)    # type: ignore[attr-defined]
     assert controller._last_i_term == pytest.approx(-0.10)  # type: ignore[attr-defined]
     assert controller._last_d_term == pytest.approx(0.0)    # type: ignore[attr-defined]
     assert controller._last_ff == pytest.approx(0.0)        # type: ignore[attr-defined]
 
 
-def test_pid_d_term_responds_to_error_rate_isolated():
+def test_pid_i_term_does_not_wind_up_far_from_path():
     controller = PIDSteeringController(
-        gains=PIDGains(kp=0.0, ki=0.0, kd=0.05, k_ff=0.0),
+        gains=PIDGains(kp=0.0, ki=1.0, kd=0.0, k_ff=0.0, k_lat=0.0, integral_zone=0.5),
     )
     controller.enable()
 
-    controller.step(_snapshot(lateral_error=0.0), DriverCommand())
-    command = controller.step(_snapshot(lateral_error=1.0), DriverCommand())
+    for _ in range(20):
+        controller.step(_snapshot(lateral_error=3.0), DriverCommand())
 
-    assert command.steer == pytest.approx(-0.5)
-    assert controller._last_p_term == pytest.approx(0.0)    # type: ignore[attr-defined]
-    assert controller._last_i_term == pytest.approx(0.0)    # type: ignore[attr-defined]
-    assert controller._last_d_term == pytest.approx(-0.5)   # type: ignore[attr-defined]
-    assert controller._last_ff == pytest.approx(0.0)        # type: ignore[attr-defined]
+    assert controller._last_i_term == pytest.approx(0.0)  # type: ignore[attr-defined]
+
+
+def test_pid_d_term_uses_heading_error_rate_isolated():
+    """The D term is the true error rate ``v * sin(heading_error)``, available on the first step."""
+    controller = PIDSteeringController(
+        gains=PIDGains(kp=0.0, ki=0.0, kd=0.5, k_ff=0.0, k_lat=0.0),
+    )
+    controller.enable()
+
+    command = controller.step(_snapshot(v_ego=15.0, heading_error=0.1), DriverCommand())
+
+    expected = -0.5 * 15.0 * math.sin(0.1)
+    assert controller._last_p_term == pytest.approx(0.0)       # type: ignore[attr-defined]
+    assert controller._last_i_term == pytest.approx(0.0)       # type: ignore[attr-defined]
+    assert controller._last_d_term == pytest.approx(expected)  # type: ignore[attr-defined]
+    assert controller._last_ff == pytest.approx(0.0)           # type: ignore[attr-defined]
+    assert command.steer == pytest.approx(expected / controller.steer_gain(15.0))
 
 
 def test_pid_feedforward_uses_future_curvature_isolated():
     controller = PIDSteeringController(
-        gains=PIDGains(kp=0.0, ki=0.0, kd=0.0, k_ff=0.2),
+        gains=PIDGains(kp=0.0, ki=0.0, kd=0.0, k_ff=0.2, k_lat=0.0),
     )
     controller.enable()
 
@@ -226,11 +246,111 @@ def test_pid_feedforward_uses_future_curvature_isolated():
         DriverCommand(),
     )
 
-    assert command.steer == pytest.approx(0.4)
     assert controller._last_p_term == pytest.approx(0.0)    # type: ignore[attr-defined]
     assert controller._last_i_term == pytest.approx(0.0)    # type: ignore[attr-defined]
     assert controller._last_d_term == pytest.approx(0.0)    # type: ignore[attr-defined]
     assert controller._last_ff == pytest.approx(0.4)        # type: ignore[attr-defined]
+    assert command.steer == pytest.approx(0.4 / controller.steer_gain(20.0))
+
+
+def test_pid_feedforward_rescales_plan_speed_to_actual_speed():
+    """Curvature feedforward follows the car's speed, not the plan's speed limit."""
+    controller = PIDSteeringController(
+        gains=PIDGains(kp=0.0, ki=0.0, kd=0.0, k_ff=1.0, k_lat=0.0),
+    )
+    controller.enable()
+
+    # Plan assumes 20 m/s (lat accel 2.0 -> curvature 0.005); the car does 10 m/s.
+    snapshot = _snapshot(v_ego=20.0, future_lat_accel=(2.0, 2.0, 2.0, 2.0))
+    snapshot.state.v_ego = 10.0
+    controller.step(snapshot, DriverCommand())
+
+    assert controller._last_ff == pytest.approx(0.005 * 10.0 * 10.0)  # type: ignore[attr-defined]
+
+
+def test_pid_steer_for_same_error_shrinks_with_speed():
+    """Gains are in lateral-accel units, so the steer command is scheduled by speed."""
+    steers = []
+    for v_ego in (5.0, 15.0, 30.0):
+        controller = PIDSteeringController()
+        controller.enable()
+        steers.append(abs(controller.step(_snapshot(v_ego=v_ego, lateral_error=0.2), DriverCommand()).steer))
+
+    assert steers[0] > steers[1] > steers[2] > 0.0
+
+
+def test_merge_path_joins_car_state_to_line_smoothly():
+    """The S-curve starts at the car's offset/slope/curvature and lands flat on the line."""
+    path = MergePath(offset=2.0, slope=0.05, curvature=0.002, speed=15.0)
+
+    assert path.sample(0.0) == pytest.approx((2.0, 0.05, 0.002))
+    assert path.sample(path.length * 0.999999) == pytest.approx((0.0, 0.0, 0.0), abs=1e-4)
+    assert path.sample(path.length + 1.0) == (0.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize("offset_m", [0.5, 2.0, 4.0])
+@pytest.mark.parametrize("speed_mps", [5.0, 15.0, 30.0])
+def test_merge_path_respects_comfort_limits(offset_m: float, speed_mps: float):
+    """Sampled lateral acceleration and jerk of the S-curve stay within the limits."""
+    limits = MergeLimits()
+    path = MergePath(offset=offset_m, slope=0.0, curvature=0.0, speed=speed_mps, limits=limits)
+
+    distances = np.linspace(0.0, path.length, 2001)
+    accels = [speed_mps * speed_mps * path.sample(float(d))[2] for d in distances]
+    jerks = np.diff(accels) / ((distances[1] - distances[0]) / speed_mps)
+
+    assert np.max(np.abs(accels)) <= limits.max_lat_accel * 1.01
+    assert np.max(np.abs(jerks)) <= limits.max_lat_jerk * 1.02
+
+
+def _offset_env(offset_m: float, speed_mps: float = 12.0) -> Environment:
+    env = Environment({"flat": True, "dt": 0.02, "substeps": 1}, mode="train")
+    env.reset()
+    center_x = configure_flat_drive_line(env)
+    assert env.car is not None
+    env.car.body.pos[0] = center_x + offset_m
+    env.car.body.pos[2] = 100.0
+    env.car.body.vel[:] = (0.0, 0.0, speed_mps)
+    for wheel in env.car.wheels:
+        wheel.ang_vel = speed_mps / wheel.radius
+    env._prev_velocity = env.car.body.vel.copy()  # type: ignore[attr-defined]
+    env._refresh_initial_telemetry()  # type: ignore[attr-defined]
+    return env
+
+
+def test_driving_line_starts_under_the_car_while_driving_manually():
+    """With nobody following it, the driving line is re-drawn from under the car every step."""
+    env = _offset_env(offset_m=3.0)
+
+    for _ in range(25):
+        env.step(DriverCommand(steer=0.05, throttle=0.2))
+        target = env._telemetry.target  # type: ignore[attr-defined]
+        assert abs(target.lateral_error) < 0.05
+        assert abs(target.road_lateral_error) > 2.5
+
+
+def test_driving_line_is_held_and_leads_back_to_the_road_once_engaged():
+    """Engaging freezes the line: no steering step, and following it reaches the road line."""
+    env = _offset_env(offset_m=2.0)
+    controller = PIDSteeringController()
+    env.attach_controller(controller)
+    controller.enable()
+
+    _, _, _, _, info = env.step(DriverCommand(throttle=0.2))
+    target = env._telemetry.target  # type: ignore[attr-defined]
+    assert abs(info["driver_command"]["steer"]) < 0.05
+    assert abs(target.lateral_error) < 0.05
+    assert target.road_lateral_error == pytest.approx(-2.0, abs=0.05)
+
+    worst_tracking = 0.0
+    for _ in range(int(8.0 / env.dt)):
+        env.step(DriverCommand(throttle=0.2))
+        target = env._telemetry.target  # type: ignore[attr-defined]
+        worst_tracking = max(worst_tracking, abs(target.lateral_error))
+
+    env.attach_controller(None)
+    assert worst_tracking < 0.15, f"PID strayed {worst_tracking:.2f} m from the driving line"
+    assert abs(target.road_lateral_error) < 0.05
 
 
 def test_environment_reports_centripetal_lat_accel():
@@ -405,7 +525,11 @@ def _run_pid_centering_trial(offset_m: float, target_speed_mph: float = 25.0) ->
     )
 
     mode = "eval" if VISUALIZE else "train"
-    env = Environment({"flat": True, "dt": 0.02, "substeps": 1, "sun_time_hours": 12.0}, mode=mode)
+    cfg = {"flat": True, "dt": 0.02, "substeps": 1, "sun_time_hours": 12.0}
+    if VISUALIZE:
+        # One sim step per call so the step counter below stays equal to sim time.
+        cfg["max_realtime_steps_per_frame"] = 1
+    env = Environment(cfg, mode=mode)
     env.reset()
     center_x = configure_flat_drive_line(env)
     if VISUALIZE:
@@ -420,7 +544,8 @@ def _run_pid_centering_trial(offset_m: float, target_speed_mph: float = 25.0) ->
     stable_time = 0.0
     stable_required = 10.0
     tolerance_m = 0.3  # ~1 ft band around the driving line
-    max_time = 60.0
+    max_overshoot_m = 0.1  # the approach must not swing past the line
+    max_time = 30.0
     steps = int(math.ceil(max_time / env.dt))
     crossed_line = False
     last_error = abs(offset_m)
@@ -466,6 +591,12 @@ def _run_pid_centering_trial(offset_m: float, target_speed_mph: float = 25.0) ->
         tele = env._build_snapshot(env._prev_velocity)  # type: ignore[attr-defined]
         if controller.enabled and not crossed_line and offset_m != 0.0:
             crossed_line = (lateral_error > 0) != (offset_m > 0)
+        if crossed_line and abs_error > max_overshoot_m:
+            env.attach_controller(None)
+            return False, (
+                f"offset={offset_m:.2f} m: overshot the driveline by {abs_error:.2f} m "
+                f"at t={step_idx * env.dt:.2f}s (limit {max_overshoot_m:.2f} m)"
+            )
         if crossed_line and abs_error > abs(offset_m) + 0.5:
             t_now = round(step_idx * env.dt, 2)
             tele = env._build_snapshot(env._prev_velocity)  # type: ignore[attr-defined]
@@ -474,7 +605,7 @@ def _run_pid_centering_trial(offset_m: float, target_speed_mph: float = 25.0) ->
                 f"steer={info['driver_command']['steer']:.3f}  "
                 f"lat_accel={tele.state.lat_accel:.2f}  "
                 f"lat_vel={tele.state.lat_velocity:.2f}  "
-                f"heading_err={tele.target.heading_error:.3f}"
+                f"heading_err={tele.target.road_heading_error:.3f}"
             )
             env.attach_controller(None)
             return False, (
@@ -499,18 +630,13 @@ def _run_pid_centering_trial(offset_m: float, target_speed_mph: float = 25.0) ->
     )
 
 
-def test_pid_recenters_from_lateral_offsets():
+@pytest.mark.parametrize("offset_m", [1.0, -1.0, 3.0, -3.0])  # ~3 ft and ~10 ft on both sides
+def test_pid_recenters_from_lateral_offsets(offset_m: float):
     """Ensure the PID controller can centre the car from both small and large offsets."""
 
-    offsets_m = (1.0, -1.0, 3.0, -3.0)  # ~3 ft and ~10 ft on both sides
-    failures = []
-    for offset in offsets_m:
-        ok, message = _run_pid_centering_trial(offset)
-        if not ok:
-            failures.append(message)
-
-    if failures:
-        pytest.fail("\n".join(failures))
+    ok, message = _run_pid_centering_trial(offset_m)
+    if not ok:
+        pytest.fail(message)
 
 
 # ── S-curve trial helpers ────────────────────────────────────────────────────
@@ -763,7 +889,7 @@ def _run_s_curve_trial(
         assert not truncated, "simulation truncated"
 
         tele = env._build_snapshot(env._prev_velocity)  # type: ignore[attr-defined]
-        lat_error = tele.target.lateral_error
+        lat_error = tele.target.road_lateral_error
         v_ego = max(float(tele.state.v_ego), 1e-6)
         target_x = float(np.interp(car_z, drive_line_z, drive_line_x))
         steer_cmd = float(info["driver_command"]["steer"])
@@ -778,8 +904,8 @@ def _run_s_curve_trial(
         trace["controller_updated"].append(float(abs(steer_cmd - prev_steer_cmd) > 1e-9))
         trace["throttle_cmd"].append(throttle_cmd)
         trace["brake_cmd"].append(brake_cmd)
-        trace["lateral_error_m"].append(float(tele.target.lateral_error))
-        trace["heading_error_rad"].append(float(tele.target.heading_error))
+        trace["lateral_error_m"].append(float(tele.target.road_lateral_error))
+        trace["heading_error_rad"].append(float(tele.target.road_heading_error))
         trace["effective_error_m"].append(float(controller._last_pid_error))  # type: ignore[attr-defined]
         trace["effective_error_rate_mps"].append(float(controller._last_de_dt))  # type: ignore[attr-defined]
         trace["integral_error_s"].append(float(controller._last_integral_state))  # type: ignore[attr-defined]
@@ -990,7 +1116,7 @@ def _run_road_roll_trial(
         assert not truncated, "simulation truncated"
 
         tele = env._build_snapshot(env._prev_velocity)  # type: ignore[attr-defined]
-        lat_error = float(tele.target.lateral_error)
+        lat_error = float(tele.target.road_lateral_error)
 
         if z_roll_start <= car_z <= z_roll_end:
             roll_max_error = max(roll_max_error, abs(lat_error))

@@ -9,6 +9,7 @@ from typing import Any, Iterable, List, Sequence, Tuple
 import numpy as np
 
 from .control_api import FuturePreview, PlannerTarget
+from .merge_path import MergeLimits, MergePath
 
 _MPH_TO_MPS = 0.44704
 
@@ -44,6 +45,9 @@ class PlannerPreviewer:
         self.plan_meta: dict[str, Any] = {}
         self._last_projection: Tuple[float, float, float] | None = None
         self._last_index: int | None = None
+        self.merge_limits = MergeLimits()
+        self._merge: MergePath | None = None
+        self._merge_start_s: float = 0.0
 
     def set_plan(
         self,
@@ -77,6 +81,7 @@ class PlannerPreviewer:
         self.plan_meta = dict(plan_meta or {})
         self._last_projection = None
         self._last_index = None
+        self._merge = None
 
     # ------------------------------------------------------------------
 
@@ -108,7 +113,8 @@ class PlannerPreviewer:
         cur_s = s_now
         for _ in range(steps):
             target_speed = self._speed_limit_at(cur_s)
-            kappa = self._curvature_at(cur_s)
+            # Curvature of the driving line: the road plus the merge back to it.
+            kappa = self._curvature_at(cur_s) + self.merge_at(cur_s)[2]
             lat = target_speed * target_speed * kappa
             lat_list.append(float(lat))
             roll_lat_list.append(float(self._road_roll_lataccel_at(cur_s)))
@@ -139,17 +145,107 @@ class PlannerPreviewer:
             proj = self._last_projection
             if proj is None:
                 proj = self._project(position)
-            _, lateral_error, path_heading = proj
-            heading_error = _wrap_angle(path_heading - heading)
+            s_now, road_error, path_heading = proj
+            road_heading_error = _wrap_angle(path_heading - heading)
+            # The driving line sits ``offset`` to the left of the road line and
+            # veers left of it by ``atan(slope)``.
+            offset, slope, _ = self.merge_at(s_now)
             return PlannerTarget(
                 speed=preview.speed[0],
                 lat_accel=preview.lat_accel[0] if preview.lat_accel else 0.0,
                 long_accel=preview.long_accel[0] if preview.long_accel else 0.0,
                 roll_lataccel=preview.roll_lataccel[0] if preview.roll_lataccel else 0.0,
-                lateral_error=lateral_error,
-                heading_error=heading_error,
+                lateral_error=road_error - offset,
+                heading_error=_wrap_angle(road_heading_error - math.atan(slope)),
+                road_lateral_error=road_error,
+                road_heading_error=road_heading_error,
             )
         return PlannerTarget()
+
+    # ------------------------------------------------------------------
+    # Driving line: road line + merge from the car back onto it
+
+    def merge_at(self, s_value: float) -> Tuple[float, float, float]:
+        """``(offset, slope, curvature)`` of the driving line relative to the road at ``s``."""
+        if self._merge is None:
+            return 0.0, 0.0, 0.0
+        return self._merge.sample(s_value - self._merge_start_s)
+
+    def driving_line_points(self, s_from: float, s_to: float, step: float = 1.0) -> List[Tuple[float, float, float, float]]:
+        """Sample the driving line as ``(x, z, normal_x, normal_z)`` between two stations.
+
+        ``normal`` points to the left of the road line; the merge offset has
+        already been applied to ``x``/``z``.
+        """
+        if self.s.size < 2:
+            return []
+        lo = max(float(self.s[0]), s_from)
+        hi = min(float(self.s[-1]), s_to)
+        points: List[Tuple[float, float, float, float]] = []
+        s_value = lo
+        while s_value <= hi:
+            point, tangent, _ = self._sample_path(s_value)
+            nx, nz = -float(tangent[1]), float(tangent[0])
+            offset = self.merge_at(s_value)[0]
+            points.append((float(point[0]) + nx * offset, float(point[1]) + nz * offset, nx, nz))
+            s_value += step
+        return points
+
+    def clear_merge(self) -> None:
+        self._merge = None
+
+    def plan_merge(
+        self,
+        position: Sequence[float],
+        heading: float,
+        speed: float,
+        lat_accel: float = 0.0,
+    ) -> None:
+        """Start the driving line under the car and blend it back to the road line.
+
+        ``lat_accel`` is the car's current (left-positive) lateral acceleration,
+        so the line also starts with the turn the car is already making.
+        """
+        if self.positions.shape[0] < 2:
+            self._merge = None
+            return
+        s_now, road_error, path_heading = self._project(position)
+        self._last_projection = (s_now, road_error, path_heading)
+        slope = curvature = 0.0
+        if speed > 0.5:
+            slope = math.tan(max(-1.2, min(1.2, _wrap_angle(path_heading - heading))))
+            curvature = lat_accel / (speed * speed) - self._curvature_at(s_now)
+        # Size the manoeuvre for the speed the car is heading to, so a merge
+        # planned while pulling away is not too sharp once it is up to speed.
+        sizing_speed = max(speed, 0.5 * self._speed_limit_at(s_now))
+        self._merge = MergePath(road_error, slope, curvature, sizing_speed, self.merge_limits)
+        self._merge_start_s = s_now
+
+    def update_merge(
+        self,
+        position: Sequence[float],
+        heading: float,
+        speed: float,
+        lat_accel: float = 0.0,
+        *,
+        hold: bool,
+    ) -> None:
+        """Keep the driving line current.
+
+        With ``hold`` false (nobody is following the line) it is re-drawn from
+        under the car every call.  With ``hold`` true the line stays put so a
+        controller can track it, and is only re-drawn if the car has strayed
+        more than ``merge_limits.replan_error`` from it.
+        """
+        if self.positions.shape[0] < 2:
+            self._merge = None
+            return
+        if hold:
+            s_now, road_error, _ = self._project(position)
+            self._last_projection = (s_now, road_error, _)
+            if abs(road_error - self.merge_at(s_now)[0]) <= self.merge_limits.replan_error:
+                return
+        self.plan_merge(position, heading, speed, lat_accel)
 
     def _road_roll_lataccel_at(self, s_value: float) -> float:
         cross_pitch = float(self.plan_meta.get("cross_pitch", 0.0))

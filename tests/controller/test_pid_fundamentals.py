@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import numpy as np
 import pytest
@@ -11,7 +12,10 @@ from src.controllers.pid import PIDSteeringController
 from src.sim.control_api import DriverCommand
 from src.sim.environment import Environment
 from src.sim.planner import PlannerPreviewer
-from tests.helpers import configure_flat_drive_line
+from tests.helpers import configure_flat_drive_line, ensure_drive_line_layer
+
+# Set VISUALIZE=1 to watch the centering tests in a window (run one test at a time).
+VISUALIZE = bool(int(os.environ.get("VISUALIZE", "0")))
 
 MPS_TO_MPH = 2.2369362920544
 _MPH_TO_MPS = 1.0 / MPS_TO_MPH
@@ -96,8 +100,26 @@ def _place_car_on_path(env: Environment, x: float, z: float, speed_mps: float, y
     env.car.body.rot.arr[:] = (math.cos(half), 0.0, math.sin(half), 0.0)
     env.car.body.vel = np.array([0.0, 0.0, speed_mps], dtype=float)
     env.car.body.angvel[:] = 0.0
+    # Spin the wheels up to road speed so the car does not start in a skid.
+    for wheel in env.car.wheels:
+        wheel.ang_vel = speed_mps / wheel.radius
     env._prev_velocity = env.car.body.vel.copy()  # type: ignore[attr-defined]
     env._refresh_initial_telemetry()  # type: ignore[attr-defined]
+
+
+def _make_centering_env(speed_mph: float = 35.0) -> tuple[Environment, float]:
+    """Flat environment with a straight driveline; opens a window when VISUALIZE=1."""
+    cfg = {"flat": True, "dt": 0.02, "substeps": 1, "sun_time_hours": 12.0}
+    if VISUALIZE:
+        # One sim step per call so loop counts stay equal to sim time.
+        cfg["max_realtime_steps_per_frame"] = 1
+    env = Environment(cfg, mode="eval" if VISUALIZE else "train")
+    env.reset()
+    center_x = configure_flat_drive_line(env, speed_mph=speed_mph)
+    if VISUALIZE:
+        env.init_renderer()
+        ensure_drive_line_layer(env)
+    return env, center_x
 
 
 def test_plant_gain():
@@ -159,6 +181,15 @@ def test_plant_gain():
         print(f"  steer={steer_cmd:.1f}  lat_accel={mean_la:.3f}  yaw_rate={mean_yr:.4f}  gain={gain:.2f}")
 
     gains_list = [gains_by_steer[s] for s in steer_values]
+
+    # The controller's steering model must predict the small-steer plant gain.
+    controller = PIDSteeringController()
+    controller.attach(env)
+    model_gain = controller.steer_gain(20.0 * _MPH_TO_MPS)
+    measured_gain = gains_by_steer[0.1][2]
+    assert model_gain == pytest.approx(measured_gain, rel=0.15), (
+        f"steering model gain {model_gain:.2f} vs measured {measured_gain:.2f} m/s²/steer-unit"
+    )
 
     for s, (la, yr, g) in zip(steer_values, gains_list):
         assert abs(la) > 0.05, f"steer={s}: expected |lat_accel| > 0.05, got {la:.3f}"
@@ -394,7 +425,7 @@ def test_pid_arc_tracking():
         if terminated:
             break
         tele = env._build_snapshot(env._prev_velocity)  # type: ignore[attr-defined]
-        lat_err = tele.target.lateral_error
+        lat_err = tele.target.road_lateral_error
         rows.append({
             "t": round(t, 4),
             "lateral_error": round(lat_err, 4),
@@ -418,18 +449,22 @@ def test_pid_arc_tracking():
 # Test 6: PID centering — convergence check
 # ---------------------------------------------------------------------------
 
-def test_pid_centering_no_oscillation():
-    """From 2 m offset, car converges toward the driveline within 15 s.
+def _crossings(errors: list[float], deadband_m: float = 0.02) -> int:
+    """Count sign changes of the lateral error, ignoring noise inside the deadband."""
+    significant = [e for e in errors if abs(e) > deadband_m]
+    return sum(1 for a, b in zip(significant[:-1], significant[1:]) if a * b < 0)
 
-    With the simplified (no-heading-preview) PID, some oscillation is expected
-    before settling.  The test validates:
-      - car is within 1.5 m at t=15 s (converging, not diverging)
-      - zero-crossings ≤ 5 in the first 15 s (oscillating but not runaway)
+
+def test_pid_centering_no_oscillation():
+    """From a 2 m offset and a standing start, the car settles on the line without overshoot.
+
+    Validates:
+      - the error never swings more than 5 cm past the driveline
+      - no oscillation (no error sign changes outside a 2 cm deadband)
+      - within 10 cm of the line by t=8 s and 2 cm by t=15 s
       - max lateral velocity < 2.0 m/s
     """
-    env = _make_flat_env()
-    env.reset()
-    center_x = configure_flat_drive_line(env)
+    env, center_x = _make_centering_env()
 
     assert env.car is not None and env.terrain is not None
     offset_m = 2.0
@@ -447,8 +482,6 @@ def test_pid_centering_no_oscillation():
     env.attach_controller(controller)
     controller.enable()
 
-    rows: list[dict] = []
-    t = 0.0
     errors: list[float] = []
     lat_vels: list[float] = []
     throttle_cmd = 0.0
@@ -460,31 +493,80 @@ def test_pid_centering_no_oscillation():
         throttle_cmd += 0.25 * (desired_t - throttle_cmd)
         env.step(DriverCommand(throttle=throttle_cmd, brake=brake))
         tele = env._build_snapshot(env._prev_velocity)  # type: ignore[attr-defined]
-        lat_err = tele.target.lateral_error
-        errors.append(lat_err)
+        errors.append(tele.target.road_lateral_error)
         lat_vels.append(abs(tele.state.lat_velocity))
-        rows.append({
-            "t": round(t, 4),
-            "lateral_error": round(lat_err, 4),
-            "lat_velocity": round(tele.state.lat_velocity, 4),
-        })
-        t += env.dt
 
     env.attach_controller(None)
-    settle_idx = int(15.0 / env.dt)
-    err_at_15 = abs(errors[settle_idx]) if settle_idx < len(errors) else abs(errors[-1])
-
-    errors_15 = errors[:settle_idx]
-    zero_crossings = sum(
-        1 for i in range(1, len(errors_15)) if errors_15[i - 1] * errors_15[i] < 0
+    # The car starts right of the line (negative error); overshoot is positive error.
+    overshoot = max(0.0, float(np.max(errors)))
+    crossings = _crossings(errors)
+    err_at_8 = abs(errors[int(8.0 / env.dt)])
+    err_at_15 = abs(errors[int(15.0 / env.dt)])
+    max_lat_vel = float(np.max(lat_vels))
+    print(
+        f"  centering: overshoot={overshoot:.3f}m  crossings={crossings}  "
+        f"err@8s={err_at_8:.3f}m  err@15s={err_at_15:.3f}m  max_lat_vel={max_lat_vel:.2f}m/s"
     )
 
-    max_lat_vel = float(np.max(lat_vels[:settle_idx]))
-    print(f"  centering: err@15s={err_at_15:.3f}m  ZC={zero_crossings}  max_lat_vel={max_lat_vel:.2f}m/s")
-
-    assert err_at_15 < 1.5, f"not converging at t=15s: error = {err_at_15:.3f}m (expected < 1.5m)"
-    assert zero_crossings <= 5, f"too many oscillations: {zero_crossings} zero-crossings (expected ≤ 5)"
+    assert overshoot < 0.05, f"overshot the driveline by {overshoot:.3f}m (expected < 0.05m)"
+    assert crossings == 0, f"oscillating: {crossings} crossings of the driveline (expected 0)"
+    assert err_at_8 < 0.10, f"too slow: error at t=8s = {err_at_8:.3f}m (expected < 0.10m)"
+    assert err_at_15 < 0.02, f"not settled at t=15s: error = {err_at_15:.3f}m (expected < 0.02m)"
     assert max_lat_vel < 2.0, f"lateral velocity too high: {max_lat_vel:.2f} m/s (expected < 2.0)"
+
+
+@pytest.mark.parametrize("speed_mph", [10.0, 25.0, 40.0, 60.0])
+def test_pid_centering_at_speed_no_oscillation(speed_mph: float):
+    """Engaging 2 m off the line while already at speed settles without ringing."""
+    env, center_x = _make_centering_env(speed_mph=speed_mph)
+
+    assert env.car is not None and env.terrain is not None
+    _place_car_on_path(env, center_x + 2.0, env.terrain.height * 0.1, speed_mps=speed_mph * _MPH_TO_MPS)
+
+    controller = PIDSteeringController()
+    env.attach_controller(controller)
+    controller.enable()
+
+    errors: list[float] = []
+    lat_accels: list[float] = []
+    steers: list[float] = []
+    throttle_cmd = 0.0
+    for _ in range(int(12.0 / env.dt)):
+        assert env.car is not None
+        now_mph = float(np.linalg.norm(env.car.body.vel)) * MPS_TO_MPH
+        desired_t, brake = _speed_throttle(now_mph, speed_mph, speed_mph + 5.0)
+        throttle_cmd += 0.25 * (desired_t - throttle_cmd)
+        _, _, terminated, _, info = env.step(DriverCommand(throttle=throttle_cmd, brake=brake))
+        assert not terminated, "car left the test terrain"
+        tele = env._telemetry  # type: ignore[attr-defined]
+        errors.append(tele.target.road_lateral_error)
+        lat_accels.append(tele.state.v_ego * tele.state.yaw_rate)
+        steers.append(float(info["driver_command"]["steer"]))
+
+    env.attach_controller(None)
+    overshoot = max(0.0, float(np.max(errors)))
+    crossings = _crossings(errors)
+    err_at_8 = abs(errors[int(8.0 / env.dt)])
+    final_err = abs(errors[-1])
+    steer_reversals = _crossings(steers, deadband_m=0.01)
+    # Ride comfort: peak lateral acceleration and jerk (0.1 s moving average).
+    smooth = np.convolve(lat_accels, np.ones(5) / 5.0, mode="same")
+    peak_g = float(np.max(np.abs(lat_accels))) / 9.81
+    peak_jerk = float(np.max(np.abs(np.gradient(smooth, env.dt)[5:-5])))
+    print(
+        f"  {speed_mph:.0f} mph: overshoot={overshoot:.3f}m  crossings={crossings}  "
+        f"err@8s={err_at_8:.3f}m  final={final_err:.3f}m  steer_reversals={steer_reversals}  "
+        f"peak={peak_g:.2f}g  jerk={peak_jerk:.1f}m/s³"
+    )
+
+    assert overshoot < 0.05, f"overshot the driveline by {overshoot:.3f}m (expected < 0.05m)"
+    assert crossings == 0, f"oscillating: {crossings} crossings of the driveline (expected 0)"
+    assert err_at_8 < 0.10, f"too slow: error at t=8s = {err_at_8:.3f}m (expected < 0.10m)"
+    assert final_err < 0.02, f"not settled: final error = {final_err:.3f}m (expected < 0.02m)"
+    # One turn toward the line and one turn back to straighten: no steering ringing.
+    assert steer_reversals <= 2, f"steering is ringing: {steer_reversals} reversals (expected <= 2)"
+    assert peak_g < 0.2, f"too harsh: peak lateral acceleration {peak_g:.2f} g (expected < 0.2 g)"
+    assert peak_jerk < 5.0, f"too jerky: peak lateral jerk {peak_jerk:.1f} m/s³ (expected < 5)"
 
 
 # ---------------------------------------------------------------------------
@@ -523,11 +605,11 @@ def test_heading_correction_converges():
         throttle_cmd += 0.25 * (desired_t - throttle_cmd)
         env.step(DriverCommand(throttle=throttle_cmd, brake=brake))
         tele = env._build_snapshot(env._prev_velocity)  # type: ignore[attr-defined]
-        lat_errors.append(tele.target.lateral_error)
+        lat_errors.append(tele.target.road_lateral_error)
         rows.append({
             "t": round(t, 4),
-            "lateral_error": round(tele.target.lateral_error, 4),
-            "heading_error": round(tele.target.heading_error, 4),
+            "lateral_error": round(tele.target.road_lateral_error, 4),
+            "heading_error": round(tele.target.road_heading_error, 4),
         })
         t += env.dt
 
