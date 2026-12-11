@@ -122,7 +122,7 @@ def render_hud(
 
     # small-text clusters
     mode_names = {0: "Wireframe", 1: "Textured"}
-    cam_names = {0: "Follow Far", 1: "Follow Near", 2: "Driver", 3: "Free Fly"}
+    cam_names = {0: "Follow Far", 1: "Follow Near", 2: "Windscreen", 3: "Free Fly"}
     line_h = font_small.get_height() + 3
 
     def _ipoint(pt):

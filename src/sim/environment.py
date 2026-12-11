@@ -693,8 +693,11 @@ class Environment:
         car_right = self.car.body.rot.rotate(np.array([1, 0, 0]))
         world_up = np.array([0.0, 1.0, 0.0])
         if mode == 2:
-            cam_offset = car_up_vec * 0.30 - car_dir * 0.18
-            cam_pos = self.car.body.pos + cam_offset
+            # Where the device's cameras are: top centre of the windscreen,
+            # looking out over the hood.
+            from .carmodel import mount_pose
+
+            cam_pos = mount_pose(self.car, "camera")[0]
             forward = car_dir / (np.linalg.norm(car_dir) + 1e-8)
             right = car_right / (np.linalg.norm(car_right) + 1e-8)
             up_vec = car_up_vec / (np.linalg.norm(car_up_vec) + 1e-8)
@@ -1390,6 +1393,8 @@ class Environment:
             if self.camera_mode == 3 and not self._free_camera_active:
                 self.free_cam_pos = np.array(cam_pos, dtype=float)
 
+        # From the windscreen the car is drawn without its glass, to see out.
+        self._inside_view = self.camera_mode == 2
         ranging = self._ranging_overlay() if self.show_ranging else None
         self._draw_scene(cam_pos, forward, right, up_vec, dt)
         if ranging is not None and len(ranging):
@@ -1439,7 +1444,7 @@ class Environment:
         """
         import numpy as np
         from .car import collect_car_vertices
-        from .carmodel import body_vertices, car_model, wheel_vertices
+        from .carmodel import GLASS, body_vertices, car_model, wheel_vertices
         from .utils import compute_mvp
 
         car_dir = self.car.body.rot.rotate(np.array([0, 0, 1]))
@@ -1507,8 +1512,11 @@ class Environment:
                                              sensors=sensors)
             if not wire:
                 model = car_model(self.car, sensors)
+                body = body_vertices(self.car, model)
+                if getattr(self, "_inside_view", False):
+                    body = body[~np.all(np.isclose(body[:, 6:10], GLASS), axis=1)]
                 self.render_ctx.render_car_solid(
-                    np.concatenate([body_vertices(self.car, model), wheel_vertices(self.car, model, self.wheel_spin)]),
+                    np.concatenate([body, wheel_vertices(self.car, model, self.wheel_spin)]),
                     mvp,
                 )
             self.render_ctx.render_car(car_lines, mvp)
