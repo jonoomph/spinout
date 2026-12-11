@@ -106,6 +106,15 @@ class VehicleState:
     pitch: float = 0.0
     position: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     velocity: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    # What a device fixed to the body would measure, in its own frame
+    # (x forward, y right, z down).  The accelerometer reads specific force
+    # [m/s^2]: (0, 0, -9.81) standing on level ground.  The gyroscope reads
+    # (roll, pitch, yaw) rates [rad/s]: right side dropping, nose rising and
+    # turning right are positive.
+    accelerometer: Tuple[float, float, float] = (0.0, 0.0, -9.81)
+    gyroscope: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    # Road-wheel steering angle [rad], positive to the left.
+    steering_angle: float = 0.0
 
     def as_dict(self) -> Dict[str, float]:
         """Return a JSON-friendly dictionary for observations/logging."""

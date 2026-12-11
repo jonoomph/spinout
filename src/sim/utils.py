@@ -3,7 +3,8 @@ import math
 import numpy as np
 
 
-def compute_mvp(width, height, camera_pos, camera_right, camera_forward, camera_up):
+def compute_mvp(width, height, camera_pos, camera_right, camera_forward, camera_up, fov_deg=60.0):
+    """Projection times view; ``fov_deg`` is the vertical field of view."""
     r = np.array(camera_right, dtype="f4")
     u = np.array(camera_up, dtype="f4")
     f = np.array(camera_forward, dtype="f4")
@@ -25,7 +26,7 @@ def compute_mvp(width, height, camera_pos, camera_right, camera_forward, camera_
     view[1, 3] = -np.dot(u, cam)
     view[2, 3] = np.dot(f, cam)
 
-    fov_rad = math.radians(60)
+    fov_rad = math.radians(fov_deg)
     aspect = width / height
     near, far = 0.1, 200.0
     proj = np.zeros((4,4), dtype='f4')

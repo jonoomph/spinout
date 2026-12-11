@@ -316,7 +316,19 @@ class Environment:
             lat_acc_right = 0.5 * (lat_acc_right + centripetal_right)
         lat_vel = -lat_vel_right
         lat_acc = -lat_acc_right
+        # Raw device readings.  The rates are taken from how the body's own
+        # axes are moving, so they mean the same whatever the handedness of
+        # the world's coordinates.
+        up = roll_axis
+        specific = accel - np.array([0.0, -9.81, 0.0])
+        spin = self.car.body.angvel
+        fwd_rate, right_rate = np.cross(spin, fwd), np.cross(spin, right)
+        fronts = [w.steer_angle for w in self.car.wheels if w.is_front]
         return VehicleState(
+            accelerometer=(float(np.dot(specific, fwd)), float(np.dot(specific, right)), -float(np.dot(specific, up))),
+            gyroscope=(-float(np.dot(right_rate, up)), float(np.dot(fwd_rate, up)), float(np.dot(fwd_rate, right))),
+            # The wheels' own angle is positive to the right.
+            steering_angle=-float(np.mean(fronts)) if fronts else 0.0,
             speed=speed,
             v_ego=v_ego,
             lat_velocity=lat_vel,
@@ -1360,9 +1372,28 @@ class Environment:
             if self.camera_mode == 3 and not self._free_camera_active:
                 self.free_cam_pos = np.array(cam_pos, dtype=float)
 
-        mvp = compute_mvp(self.width, self.height, cam_pos, right, forward, up_vec)
+        self._draw_scene(cam_pos, forward, right, up_vec, dt)
+        self._draw_hud()
+        pygame.display.flip()
+
+    def _draw_scene(self, cam_pos, forward, right, up_vec, dt: float, *, size=None, fov_deg: float = 60.0,
+                    onboard: bool = False) -> None:
+        """Draw the world from one camera into the bound framebuffer.
+
+        ``onboard`` is a camera fixed to the car: it sees the world as it is,
+        without the car's own body or the green guide line.
+        """
+        import numpy as np
+        from .car import collect_car_vertices
+        from .bbmodel import collect_car_model_vertices
+        from .utils import compute_mvp
+
+        car_dir = self.car.body.rot.rotate(np.array([0, 0, 1]))
+        car_up_vec = self.car.body.rot.rotate(np.array([0, 1, 0]))
+        width, height = size or (self.width, self.height)
+        mvp = compute_mvp(width, height, cam_pos, right, forward, up_vec, fov_deg=fov_deg)
         self.render_ctx.set_camera_pose(cam_pos, forward, right, up_vec)
-        self.render_ctx.set_mode(self.render_mode)
+        self.render_ctx.set_mode(1 if onboard else self.render_mode)
         self.render_ctx.clear()
         # Update headlight placement (rough car front offsets)
         car_right = self.car.body.rot.rotate(np.array([1, 0, 0]))
@@ -1397,8 +1428,9 @@ class Environment:
             self.render_ctx.render_terrain(vao, mvp, noise)
         # The green guide is the live driving line: it starts under the car and
         # blends back onto the road line.
-        self.render_ctx.ctx.polygon_offset = (-4.0, -8.0)
-        self._render_driving_line(mvp)
+        if not onboard:
+            self.render_ctx.ctx.polygon_offset = (-4.0, -8.0)
+            self._render_driving_line(mvp)
         self.render_ctx.ctx.polygon_offset = (0.0, 0.0)
         skid_vertices = self.skidmarks.get_vertices()
         if skid_vertices.size:
@@ -1413,14 +1445,20 @@ class Environment:
         if getattr(self, "building_vao", None) is not None:
             self.render_ctx.render_lit_mesh(self.building_vao, mvp, noise_scale=getattr(self, "building_noise", 0.0))
 
-        car_lines = collect_car_vertices(self.car, car_up_vec, car_dir, dt, self.wheel_spin)
-        if getattr(self, "use_bbmodel", False):
-            model_verts = collect_car_model_vertices(self.car, self.car_model_data)
-            self.render_ctx.render_car_model(model_verts, mvp)
-        else:
-            self.render_ctx.render_car(car_lines, mvp)
+        if not onboard:
+            car_lines = collect_car_vertices(self.car, car_up_vec, car_dir, dt, self.wheel_spin)
+            if getattr(self, "use_bbmodel", False):
+                model_verts = collect_car_model_vertices(self.car, self.car_model_data)
+                self.render_ctx.render_car_model(model_verts, mvp)
+            else:
+                self.render_ctx.render_car(car_lines, mvp)
         self.render_ctx.render_weather(mvp, dt)
 
+    def _draw_hud(self) -> None:
+        import numpy as np
+        from .hud import render_hud
+
+        car_dir = self.car.body.rot.rotate(np.array([0, 0, 1]))
         speed_mph = np.linalg.norm(self.car.body.vel) * 2.23694
         fps_r = self.clock.get_fps()
         fps_p = self._physics_rate_hz()
@@ -1478,7 +1516,40 @@ class Environment:
             plan_info=self._plan_hud(),
         )
         self.render_ctx.render_hud(self.hud_surf, dirty_rects)
-        pygame.display.flip()
+
+    def render_camera(self, position, forward, right, up, size=(1928, 1208), fov_deg: float = 40.0) -> np.ndarray:
+        """Picture of the world from a camera on the car, ``(height, width, 3)`` uint8 RGB.
+
+        ``fov_deg`` is the horizontal field of view.  The renderer must be
+        running (``mode="eval"`` and ``init_renderer``); the window's own
+        picture is not disturbed.
+        """
+        if getattr(self, "render_ctx", None) is None:
+            raise RuntimeError("render_camera needs the renderer: call init_renderer() first")
+        width, height = int(size[0]), int(size[1])
+        ctx = self.render_ctx.ctx
+        targets = self.__dict__.setdefault("_camera_targets", {})
+        if (width, height) not in targets:
+            targets[(width, height)] = ctx.framebuffer(
+                color_attachments=[ctx.texture((width, height), 3)],
+                depth_attachment=ctx.depth_renderbuffer((width, height)),
+            )
+        target = targets[(width, height)]
+        fov_y = math.degrees(2.0 * math.atan(math.tan(math.radians(fov_deg) / 2.0) * height / width))
+        view = self.render_ctx
+        keep = (view.width, view.height, view.projection, view.camera_pos.copy(), view.camera_forward.copy(),
+                view.camera_right.copy(), view.camera_up.copy(), view.mode)
+        try:
+            target.use()
+            view.set_view_size(width, height, fov_y)
+            self._draw_scene(position, forward, right, up, 0.0, size=(width, height), fov_deg=fov_y, onboard=True)
+            data = target.read(components=3, alignment=1)
+        finally:
+            view.width, view.height, view.projection = keep[0], keep[1], keep[2]
+            view.set_camera_pose(keep[3], keep[4], keep[5], keep[6])
+            view.set_mode(keep[7])
+            ctx.screen.use()
+        return np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3)[::-1].copy()
 
     # ------------------------------------------------------------------
     # API methods

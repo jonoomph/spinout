@@ -87,6 +87,12 @@ class Route:
     stops: List[dict] = field(default_factory=list)
     maneuvers: List[dict] = field(default_factory=list)
     legs: List[Tuple[int, int, float, float]] = field(default_factory=list)
+    # Painted lines and pavement edges beside each point, as world (x, y, z):
+    # ``lines[i]`` is left far, left near, right near, right far of the lane
+    # the line is in; ``edges[i]`` is the left and right edge of the lanes.
+    # NaN where there is none (across junctions, and beyond the outer lanes).
+    lines: np.ndarray = field(default_factory=lambda: np.zeros((0, 4, 3)))
+    edges: np.ndarray = field(default_factory=lambda: np.zeros((0, 2, 3)))
 
     @property
     def length(self) -> float:
@@ -132,6 +138,7 @@ class _Builder:
         self.height: List[np.ndarray] = []
         self.roll: List[np.ndarray] = []
         self.mph: List[np.ndarray] = []
+        self.markings: List[np.ndarray] = []
         self.marks: List[Tuple[int, int, dict]] = []   # (chunk, index in chunk, stop)
         self.maneuvers: List[Tuple[int, dict]] = []     # (chunk, maneuver)
         self.legs: List[Tuple[int, int, float, float]] = []
@@ -224,13 +231,41 @@ class _Builder:
             roll = -np.sign(off) * pitch
         starts, limits = edge_speed_limits(self.built, b, self.terrain)
         mph = limits[np.clip(np.searchsorted(starts, s_edge, side="right") - 1, 0, len(limits) - 1)]
-        chunk = self._add(pts, height, roll, mph)
+        chunk = self._add(pts, height, roll, mph, self._markings(b, d, s_edge, off, pitch, centre))
         if stop_dist is not None:
             self.marks.append((chunk, int(np.argmin(np.abs(dist - stop_dist))), stop))
         self.legs.append((b.edge.id, d, float(s_a), float(s_b)))
         return float(off[-1])
 
-    def _add(self, pts, height, roll, mph) -> int:
+    def _markings(self, b: BuiltEdge, d: int, s_edge, off, pitch, centre) -> np.ndarray:
+        """Lane lines and pavement edges beside a stretch of road, ``(n, 6, 3)``.
+
+        ``off`` is the driving line's offset left of travel.  The lane is the
+        one that offset is in; its lines, the next ones out, then the edges.
+        """
+        spec = b.edge.spec
+        width = spec.lane_width
+        half = 0.5 * spec.lanes * width
+        index = np.clip(np.floor((np.asarray(off) + half) / width), 0, spec.lanes - 1)
+        right = -half + index * width
+        left = right + width
+        columns = [left + width, left, right, right - width, np.full(len(right), half), np.full(len(right), -half)]
+        out = np.full((len(right), 6, 3), np.nan)
+        for k, column in enumerate(columns):
+            ok = (column <= half + 1e-6) & (column >= -half - 1e-6)
+            off_edge = d * column
+            pts = b.edge.points_at(s_edge, off_edge)
+            if spec.cross_pitch_mode == "bank":
+                y = centre + np.tan(pitch) * off_edge
+            else:
+                y = centre - np.tan(pitch) * np.abs(off_edge)
+            out[ok, k, 0], out[ok, k, 1], out[ok, k, 2] = pts[ok, 0], y[ok], pts[ok, 1]
+        return out
+
+    def _add(self, pts, height, roll, mph, markings=None) -> int:
+        self.markings.append(
+            np.full((len(pts), 6, 3), np.nan) if markings is None else np.asarray(markings, dtype=float)
+        )
         self.pts.append(np.asarray(pts, dtype=float))
         self.height.append(np.asarray(height, dtype=float))
         self.roll.append(np.asarray(roll, dtype=float))
@@ -279,6 +314,7 @@ class _Builder:
         keep[1:] = np.linalg.norm(np.diff(pts, axis=0), axis=1) > 0.05
         index = np.cumsum(keep) - 1  # new index of every old point
         pts, height, roll, mph = pts[keep], height[keep], roll[keep], mph[keep]
+        markings = np.concatenate(self.markings)[keep]
         # Roads are polylines, so a lane sampled from one turns a little at
         # some points and not at all at others.  Averaging each point with its
         # neighbours evens that out (and moves nothing by more than a few
@@ -300,7 +336,8 @@ class _Builder:
             maneuvers.append(item)
         stops.sort(key=lambda item: item["s"])
         return Route(points=pts, s=s, height=height, roll=roll, mph=mph, stops=stops,
-                     maneuvers=maneuvers, legs=self.legs)
+                     maneuvers=maneuvers, legs=self.legs,
+                     lines=markings[:, :4], edges=markings[:, 4:])
 
 
 def _stop_for(approach, junction: Junction) -> Optional[dict]:

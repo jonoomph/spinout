@@ -143,16 +143,7 @@ class RenderContext:
         self._sample_sun_state()
         self._init_fog_sheets()
         # Add this at the end of __init__ (after self._init_sky_mesh() and bef=====================ore self.update_view())
-        aspect = self.width / self.height if self.height else 1.0
-        fov = math.radians(60.0)
-        near, far = 0.1, 10000.0
-        tan_half_fov = math.tan(fov / 2.0)
-        self.projection = np.array([
-            [1.0 / (aspect * tan_half_fov), 0.0, 0.0, 0.0],
-            [0.0, 1.0 / tan_half_fov, 0.0, 0.0],
-            [0.0, 0.0, -(far + near) / (far - near), -1.0],
-            [0.0, 0.0, -(2.0 * far * near) / (far - near), 0.0],
-        ], dtype='f4').T  # transpose to column-major for OpenGL
+        self.set_view_size(self.width, self.height)
         self.update_view()  # initial view
 
     def _init_sky_mesh(self):
@@ -193,6 +184,19 @@ class RenderContext:
         self.view[:3, 3] = -np.dot(self.camera_right, self.camera_pos), -np.dot(self.camera_up, self.camera_pos), np.dot(self.camera_forward, self.camera_pos)
         self.view_rot = self.view.copy()
         self.view_rot[:3, 3] = 0.0
+
+    def set_view_size(self, width, height, fov_deg=60.0):
+        """Size of the picture being drawn and its vertical field of view (for the sky)."""
+        self.width, self.height = width, height
+        aspect = width / height if height else 1.0
+        near, far = 0.1, 10000.0
+        tan_half_fov = math.tan(math.radians(fov_deg) / 2.0)
+        self.projection = np.array([
+            [1.0 / (aspect * tan_half_fov), 0.0, 0.0, 0.0],
+            [0.0, 1.0 / tan_half_fov, 0.0, 0.0],
+            [0.0, 0.0, -(far + near) / (far - near), -1.0],
+            [0.0, 0.0, -(2.0 * far * near) / (far - near), 0.0],
+        ], dtype='f4').T  # transpose to column-major for OpenGL
 
     def set_projection(self, projection):
         self.projection = projection
