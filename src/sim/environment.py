@@ -235,6 +235,10 @@ class Environment:
         self.wind_system: Optional[WindSystem] = None
         self.wind_sample: Optional[WindSample] = None
         self.wind_vectors_enabled = False
+        # The turn-signal stalk: "", "left" or "right".  Q and E work it; like a
+        # real one it clicks off when the wheel comes back from the turn.
+        self.turn_signal = ""
+        self._signal_turned = False
 
     # ------------------------------------------------------------------
     # World generation helpers
@@ -1000,6 +1004,23 @@ class Environment:
         self._line_surface_cache = (positions, self.terrain, fn)
         return fn
 
+    def set_turn_signal(self, side: str) -> None:
+        """Move the turn-signal stalk: ``"left"``, ``"right"`` or ``""`` for off."""
+        if side not in ("", "left", "right"):
+            raise ValueError(f"turn signal is 'left', 'right' or '', not {side!r}")
+        self.turn_signal = side
+        self._signal_turned = False
+
+    def _cancel_turn_signal(self, steering_angle: float) -> None:
+        """Click the stalk off once the wheels have turned its way and come back."""
+        if not self.turn_signal:
+            return
+        toward = steering_angle if self.turn_signal == "left" else -steering_angle     # left is positive
+        if toward > 0.12:
+            self._signal_turned = True
+        elif self._signal_turned and toward < 0.03:
+            self.set_turn_signal("")
+
     def _plan_hud(self) -> Optional[str]:
         """One line for the HUD: the planned speed and what the plan is slowing for."""
         planner = self._planner
@@ -1034,6 +1055,8 @@ class Environment:
             if ahead:
                 label = {"left": "turn left", "right": "turn right", "exit": "take the exit", "merge": "merge"}
                 parts.append(f"next: {label.get(ahead[0]['kind'], ahead[0]['kind'])} in {ahead[0]['s'] - projection[0]:.0f} m")
+        if self.turn_signal:
+            parts.append(f"signal: {self.turn_signal}")
         return "  |  ".join(parts)
 
     _SIGN_DRAW_DISTANCE_M = 260.0
@@ -1736,6 +1759,7 @@ class Environment:
 
         self._telemetry = self._build_snapshot(velocity_before)
         self._prev_velocity = velocity_before
+        self._cancel_turn_signal(self._telemetry.state.steering_angle)
         obs = self._get_obs()
 
         step_cost = self.dt
@@ -1831,6 +1855,9 @@ class Environment:
                         self.wind_vectors_enabled = not self.wind_vectors_enabled
                         if self.car is not None:
                             self.car.show_wind_vectors = self.wind_vectors_enabled
+                    elif e.key in (pygame.K_q, pygame.K_e):
+                        side = "left" if e.key == pygame.K_q else "right"
+                        self.set_turn_signal("" if self.turn_signal == side else side)
                     elif e.key == pygame.K_r:
                         obs = self.reset()
                         self.init_renderer()

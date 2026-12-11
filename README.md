@@ -38,7 +38,7 @@ Forget the bloated dependencies and high-fidelity rendering of other simulatorsâ
   Two forward cameras, accelerometer, gyroscope, speed, and steering angle, with labels for the future path and lane lines, in openpilot's coordinate frame.
 
 - **openpilot in the driver's seat**  
-  comma's [openpilot](https://github.com/commaai/openpilot) driving model can steer and work the pedals from the simulated cameras, in the game or headless with a score sheet.
+  comma's [openpilot](https://github.com/commaai/openpilot) can drive the car as it drives a real Toyota Corolla: cameras, sensors, and CAN in; steering torque and acceleration back.
 
 - **Scenario variation out of the box**  
   Different road surfaces, terrain types, weather, wind, and time of day.
@@ -52,7 +52,7 @@ pip install -r requirements.txt
 python -m src.game
 ```
 
-Press `S` in the demo to toggle self-driving, or `O` to let openpilot's model drive (see [Driving with openpilot](#driving-with-openpilot)).
+Press `S` in the demo to toggle self-driving, or `O` to engage openpilot (see [Driving with openpilot](#driving-with-openpilot)).
 
 ## For Developers
 
@@ -81,9 +81,40 @@ python -m tools.record_drive --world town --seconds 60 --out debug/drive
 
 ## Driving with openpilot
 
-Spinout can hand the car to the driving model from comma's [openpilot](https://github.com/commaai/openpilot). The model runs in a side process under its own small Python environment, so Spinout itself needs nothing extra. Only the model is used, not the rest of openpilot.
+Spinout can hand the car to comma's [openpilot](https://github.com/commaai/openpilot), which runs in side processes under its own Python environment. Two ways:
 
-Set it up once (about 210 MB; needs [uv](https://docs.astral.sh/uv/)):
+- **The whole of openpilot**, in the game: it sees a 2020 Toyota Corolla and a comma device, and drives over simulated CAN, with its own screen.
+- **Its driving model alone**, headless, scored against the simulator's ground truth.
+
+### In the game
+
+| Key | |
+| --- | --- |
+| `O` | Cruise button. The first press starts openpilot and engages it when ready (about 10 s); after that it engages and disengages. |
+| Brake | Disengages. |
+| Accelerator, steering | Override while held. Give it some accelerator to pull away from a stop. |
+| `Q` / `E` | Left / right turn signal. |
+
+What Spinout plays for openpilot:
+
+- **Cameras:** road and wide, 20 Hz.
+- **Sensors:** accelerometer and gyroscope at 100 Hz, GPS at 10 Hz.
+- **Corolla CAN:** wheel speeds, steering, pedals, gear, cruise state, turn signal, and a radar with no cars on it.
+- **Back from openpilot:** steering torque and acceleration over CAN, turned into wheel angle and pedals by simple power-steering and pedal models.
+
+Good to know:
+
+- **No route.** openpilot is never given one. While it drives, Spinout signals and drops the cruise speed to 15 mph ahead of each turn, as a driver following directions would.
+- **Turn signal.** Above 20 mph it starts openpilot's own lane change (nudge the wheel to confirm). Below 20 mph it asks the model to turn at the junction; that rule is our one addition to openpilot (`turn_on_signal=False` removes it).
+- **Model engine.** openpilot's model process runs the network with onnxruntime, since its PC default is too slow for 20 Hz here. The rest of openpilot is unchanged.
+- **Expect rough driving.** Steering torque is capped as on the real Corolla (about 2 m/sÂ² of cornering), so it runs wide in tight bends. Turns are wide, it can end up in the wrong lane, and it mostly rolls through stop signs.
+- **Log:** `debug/openpilot/manager.log`.
+
+### Setup
+
+Needs [uv](https://docs.astral.sh/uv/). Tested against openpilot `4f3eb3f` (December 2026). Set `OPENPILOT_DIR` if the checkout is not at `~/apps/openpilot`.
+
+The model alone (about 210 MB):
 
 ```bash
 GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --filter=blob:none https://github.com/commaai/openpilot.git ~/apps/openpilot
@@ -97,20 +128,24 @@ oid=$(awk '/^oid/{sub("sha256:","",$2); print $2}' $model)
 curl -L -o $model https://huggingface.co/buckets/commaai/openpilot-lfs/resolve/sha256/$oid
 ```
 
-Set `OPENPILOT_DIR` if the checkout lives somewhere else. Tested against openpilot `4f3eb3f` (December 2026); a later model may lay out its inputs and outputs differently.
+The whole of openpilot, for the game (about 2 GB, same checkout):
 
-In the game, `O` engages and disengages openpilot. Steering or pressing a pedal overrides it while held. It will not pull away from a standstill by itself, so the accelerator is tapped for it after a few seconds.
+```bash
+git submodule update --init --depth 1
+.venv/bin/python lfs.py pull
+uv sync --frozen --inexact --all-extras
+uv pip install --python .venv/bin/python onnxruntime
+.venv/bin/scons -u -j8
+```
 
-To drive a route headless and score what the model saw and how the car drove against the simulator's ground truth:
+### The model alone
 
 ```bash
 python -m tools.openpilot_drive --world country --mode full --seconds 90
 python -m tools.openpilot_drive --world town --mode full --turn-desires
 ```
 
-`--mode` is `shadow` (openpilot only watches), `steer` (it steers, built-in pedals) or `full`. Each run writes a log, a summary and pictures of the model's view with its lane lines and path drawn over the true ones.
-
-What to expect: it finds the lane on these renders and holds it on open road. It has no route, so it only takes junction turns when told to (`--turn-desires`), it slows for stop signs more often than it stops, and it does not change lanes.
+`--mode` is `shadow` (openpilot only watches), `steer` (it steers, built-in pedals) or `full`. Each run writes a log, a summary, and pictures of the model's view with its lane lines and path drawn over the true ones.
 
 ## Roadmap
 

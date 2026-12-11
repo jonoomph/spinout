@@ -43,12 +43,13 @@ def _prefer_native_display() -> None:
 
 
 def _start_openpilot():
-    """The openpilot driver, or None (with the reason printed) if it is not installed."""
+    """Start openpilot and return the car's link to it, or None (with the reason
+    printed) if it is not installed."""
     try:
-        from src.openpilot_bridge import OpenpilotController
+        from src.openpilot_bridge import OpenpilotStack, OpenpilotStackController
 
-        return OpenpilotController(mode="full", wait=False)
-    except Exception as error:  # no checkout, no model file, ...
+        return OpenpilotStackController(OpenpilotStack(), follow_route=True)
+    except (ImportError, OSError) as error:
         print(f"openpilot is not available: {error}")
         return None
 
@@ -71,9 +72,13 @@ def main() -> None:
     # (slowing for bends, stopping at signs and signals).  The pedals still
     # override it while pressed.
     #
-    # O hands it to openpilot instead: comma's driving model steers and works
-    # the pedals from the car's two cameras (needs the openpilot checkout, see
-    # src/openpilot_bridge).  O again, or S, takes it back.
+    # O is the cruise button for openpilot (needs the openpilot checkout, see
+    # src/openpilot_bridge).  The first press starts the whole of openpilot,
+    # with its own window, and engages it once it is ready; after that O
+    # engages and disengages it, as does the brake.  It sees the car as a
+    # Toyota Corolla and steers and works the pedals over simulated CAN.
+    # Q and E are the turn signal; while openpilot drives it is also put on
+    # ahead of the route's turns, which is all openpilot learns of the route.
     builtin = PIDDriveController()
     openpilot = None
     controller = builtin
@@ -88,22 +93,26 @@ def main() -> None:
             if event.type == pygame.QUIT:
                 done = True
             elif event.type == pygame.KEYDOWN:
-                if event.key in (pygame.K_s, pygame.K_o):
-                    wanted = builtin
-                    if event.key == pygame.K_o:
-                        if openpilot is None:
-                            openpilot = _start_openpilot()
-                        wanted = openpilot or controller
-                    if wanted is controller:
+                if event.key == pygame.K_o:
+                    if openpilot is None:
+                        openpilot = _start_openpilot()
+                    if openpilot is not None:
+                        if controller is not openpilot:
+                            # The car stays connected to openpilot from here on;
+                            # until it engages, the driver drives.
+                            controller = openpilot
+                            env.attach_controller(controller)
+                            controller.enable()
+                        auto_steer_enabled = controller.press_cruise()
+                elif event.key == pygame.K_s:
+                    if controller is builtin:
                         auto_steer_enabled = controller.toggle()
                     else:
-                        # Switch drivers: the other one takes over, engaged.
-                        controller = wanted
+                        controller = builtin
                         env.attach_controller(controller)
                         controller.enable()
                         auto_steer_enabled = True
-                    status = "engaged" if auto_steer_enabled else "disengaged"
-                    print(f"{controller.name} {status}")
+                    print(f"{controller.name} {'engaged' if auto_steer_enabled else 'disengaged'}")
 
         keys = pygame.key.get_pressed()
         steer, accel, brake, _ = get_controls(keys)
@@ -123,7 +132,7 @@ def main() -> None:
                 controller.reset()
 
     if openpilot is not None:
-        openpilot.openpilot.close()
+        openpilot.stack.close()
     print("episode_cost:", info.get("episode_cost"))
     print("reason:", info.get("reason"))
     pygame.quit()
