@@ -42,6 +42,17 @@ def _prefer_native_display() -> None:
         os.environ["SDL_VIDEODRIVER"] = "wayland,x11"
 
 
+def _start_openpilot():
+    """The openpilot driver, or None (with the reason printed) if it is not installed."""
+    try:
+        from src.openpilot_bridge import OpenpilotController
+
+        return OpenpilotController(mode="full", wait=False)
+    except Exception as error:  # no checkout, no model file, ...
+        print(f"openpilot is not available: {error}")
+        return None
+
+
 def main() -> None:
     _prefer_native_display()
     pygame.init()
@@ -59,8 +70,13 @@ def main() -> None:
     # S hands the car over: the controller steers and follows the speed plan
     # (slowing for bends, stopping at signs and signals).  The pedals still
     # override it while pressed.
-    controller = PIDDriveController()
-    controller.attach(env)
+    #
+    # O hands it to openpilot instead: comma's driving model steers and works
+    # the pedals from the car's two cameras (needs the openpilot checkout, see
+    # src/openpilot_bridge).  O again, or S, takes it back.
+    builtin = PIDDriveController()
+    openpilot = None
+    controller = builtin
     env.attach_controller(controller)
     auto_steer_enabled = False
 
@@ -72,10 +88,22 @@ def main() -> None:
             if event.type == pygame.QUIT:
                 done = True
             elif event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_s:
-                    auto_steer_enabled = controller.toggle()
-                    status = "enabled" if auto_steer_enabled else "disabled"
-                    print(f"Auto-drive {status}")
+                if event.key in (pygame.K_s, pygame.K_o):
+                    wanted = builtin
+                    if event.key == pygame.K_o:
+                        if openpilot is None:
+                            openpilot = _start_openpilot()
+                        wanted = openpilot or controller
+                    if wanted is controller:
+                        auto_steer_enabled = controller.toggle()
+                    else:
+                        # Switch drivers: the other one takes over, engaged.
+                        controller = wanted
+                        env.attach_controller(controller)
+                        controller.enable()
+                        auto_steer_enabled = True
+                    status = "engaged" if auto_steer_enabled else "disengaged"
+                    print(f"{controller.name} {status}")
 
         keys = pygame.key.get_pressed()
         steer, accel, brake, _ = get_controls(keys)
@@ -94,6 +122,8 @@ def main() -> None:
             if auto_steer_enabled:
                 controller.reset()
 
+    if openpilot is not None:
+        openpilot.openpilot.close()
     print("episode_cost:", info.get("episode_cost"))
     print("reason:", info.get("reason"))
     pygame.quit()

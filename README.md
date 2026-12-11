@@ -49,7 +49,7 @@ pip install -r requirements.txt
 python -m src.game
 ```
 
-Press `S` in the demo to toggle self-driving.
+Press `S` in the demo to toggle self-driving, or `O` to let [openpilot](https://github.com/commaai/openpilot)'s model drive (needs a checkout at `~/apps/openpilot`; see `src/openpilot_bridge`).
 
 ## For Developers
 
