@@ -23,19 +23,22 @@ Forget the bloated dependencies and high-fidelity rendering of other simulators�
 ## What It Does
 
 - **Drivable 3D sim, built for control work**  
-  Fast vehicle dynamics, procedural terrain, generated roads, and lightweight OpenGL rendering.
+  Fast vehicle dynamics, procedural terrain, and lightweight OpenGL rendering.
+
+- **Generated road networks**  
+  Country roads, crossroads, highway interchanges with ramps, and town grids, with stop signs, traffic signals, speed limits, lane closures, buildings, and trees.
+
+- **A car that drives itself**  
+  The built-in controller steers along a planned driving line and follows a speed plan: it slows for bends, stops at signs and red lights, and pulls away gently.
 
 - **Planner-aware controller interface**  
-  Controllers receive vehicle state plus path targets and fixed-rate preview data for steering and speed logic.
+  Your own controller receives vehicle state plus path targets and a preview of the road ahead, and returns steer, throttle, and brake.
 
-- **Built-in baseline controller**  
-  Includes a PID steering controller that works in lateral-acceleration units, scheduled by speed from the car's steering geometry, with curvature and road-roll feedforward.
-
-- **Interactive and headless workflows**  
-  Run it as a visual demo, or use the Gym-style environment API for testing and training loops.
+- **comma-style device output**  
+  Two forward cameras, accelerometer, gyroscope, speed, and steering angle, with labels for the future path and lane lines, in openpilot's coordinate frame.
 
 - **Scenario variation out of the box**  
-  Different road surfaces, terrain types, weather modifiers, wind, buildings, and speed-limit signage.
+  Different road surfaces, terrain types, weather, wind, and time of day.
 
 ## Quick Start
 
@@ -46,14 +49,31 @@ pip install -r requirements.txt
 python -m src.game
 ```
 
-Press `S` in the demo to toggle the built-in auto-steer controller.
+Press `S` in the demo to toggle self-driving.
 
 ## For Developers
 
-Use the environment directly if you want to plug in your own controller or training loop. The simulator exposes normalized driver commands plus structured telemetry, planner targets, and preview horizons.
+Run the tests (headless):
 
 ```bash
 pytest -q
+```
+
+Read what a device on the windscreen would record:
+
+```python
+from src.sim.device import Device
+
+frame = Device(env).read()
+frame.road_image, frame.wide_image      # camera pictures
+frame.accelerometer, frame.gyroscope    # motion sensors
+frame.path, frame.lane_lines            # labels for training
+```
+
+Record a self-driven route to image frames plus an `.npz` of sensors and labels:
+
+```bash
+python -m tools.record_drive --world town --seconds 60 --out debug/drive
 ```
 
 ## Roadmap
@@ -64,10 +84,10 @@ The long-term goal: use Spinout to generate large amounts of simulated driving, 
 |---|---|---|
 | ✅ | **1. Simulator** | Fast vehicle physics, random terrain, curvy / hilly / banked roads, weather, wind, and several cars. |
 | ✅ | **2. Controller interface** | Controllers get vehicle state, path targets, and a preview of the road ahead; they return steer, throttle, and brake. |
-| 🟡 | **3. Baseline driver** | A PID controller that steers along the lane. *Steering works today; speed and braking are still manual.* |
+| ✅ | **3. Baseline driver** | A PID controller that steers along the lane and follows a speed plan, including stops at signs and signals. |
 | ⬜ | **4. Expert driver** | The hard, unsolved part: driving *well*, not just staying in the lane. Braking points, speed through corners, approach lines, engine braking vs. the brake pedal, stopping smoothly at a sign on a downhill, yielding to an aggressive driver. The PID only bootstraps this. |
-| ⬜ | **5. Richer worlds** | Intersections, traffic lights, stop signs, other traffic, cyclists, pedestrians, animals, and random static or moving obstacles. |
-| ⬜ | **6. Driving dataset** | Record huge numbers of expert drives across random roads, conditions, and cars: video, sensors, and controls. |
+| 🟡 | **5. Richer worlds** | Intersections, traffic lights, stop signs, other traffic, cyclists, pedestrians, animals, and random static or moving obstacles. *Junctions, signals, and signs work today; nothing else moves on the road yet.* |
+| 🟡 | **6. Driving dataset** | Record huge numbers of expert drives across random roads, conditions, and cars: video, sensors, and controls. *A recorder for camera frames, sensors, and labels exists; no dataset yet.* |
 | ⬜ | **7. Driving model** | Train a neural network that drives these random courses on its own, inside the simulator. |
 | ⬜ | **8. Sim-to-real video** | Close the gap between game-like renders and real camera footage, either with a more realistic renderer or by using AI video models to turn one simulated drive into many photo-real versions of the same road (different lighting, weather, surroundings). |
 | ⬜ | **9. Real-world fine-tuning** | Fine-tune on real comma drive logs so the model handles real video and real sensors. |
