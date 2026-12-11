@@ -50,6 +50,12 @@ class BodyStyle:
       pillars: where the roof pillars between the side windows stand, as
         shares of the way from ``t_ws`` to ``t_roof_end``
       bed: an open load bed behind the cab (drawn covered)
+      glazed_to: how far back the side windows run, as a share of the way
+        from ``t_ws`` to ``t_roof_end`` (under 1 for a panel van)
+      lamp_w, lamp_h: width of a headlight as a share of half the nose, and
+        its height [m] on a body 1.4 m tall
+      tail: tail lights as ``"wide"`` blocks, a full-width ``"bar"`` or
+        ``"tall"`` stacks at the corners
     """
 
     name: str
@@ -65,6 +71,10 @@ class BodyStyle:
     tumble: float = 0.16
     pillars: Tuple[float, ...] = (0.5,)
     bed: bool = False
+    glazed_to: float = 1.0
+    lamp_w: float = 0.48
+    lamp_h: float = 0.11
+    tail: str = "wide"
 
 
 STYLES: Dict[str, BodyStyle] = {
@@ -73,6 +83,15 @@ STYLES: Dict[str, BodyStyle] = {
     "suv": BodyStyle("suv", 0.56, 0.64, 0.23, 0.35, 0.90, 0.975, 0.66, 0.60, tumble=0.11, pillars=(0.36, 0.72)),
     "pickup": BodyStyle("pickup", 0.58, 0.65, 0.21, 0.31, 0.52, 0.545, 0.69, 0.69, front_overhang=0.5, tumble=0.10,
                         pillars=(0.52,), bed=True),
+    # Shapes for traffic (``src/sim/actors``); no car in ``data/cars.json`` uses them yet.
+    "hatchback": BodyStyle("hatchback", 0.54, 0.66, 0.27, 0.43, 0.86, 0.97, 0.68, 0.62, tumble=0.14, pillars=(0.45,)),
+    "wagon": BodyStyle("wagon", 0.52, 0.64, 0.25, 0.40, 0.90, 0.975, 0.68, 0.62, pillars=(0.38, 0.72)),
+    "crossover": BodyStyle("crossover", 0.56, 0.66, 0.25, 0.39, 0.84, 0.96, 0.68, 0.62, tumble=0.13,
+                           pillars=(0.42, 0.78)),
+    "minivan": BodyStyle("minivan", 0.52, 0.62, 0.16, 0.33, 0.93, 0.985, 0.62, 0.56, tumble=0.09,
+                         pillars=(0.30, 0.66), tail="tall"),
+    "van": BodyStyle("van", 0.50, 0.56, 0.12, 0.22, 0.975, 0.995, 0.62, 0.58, tumble=0.07, pillars=(),
+                     glazed_to=0.2, tail="tall"),
 }
 
 # Which shape each category of ``data/cars.json`` gets ("body_style" in a
@@ -176,6 +195,8 @@ def _paint(car) -> Tuple[float, float, float]:
 
 def _style(car) -> BodyStyle:
     name = getattr(car, "body_style", None) or CATEGORY_STYLE.get(getattr(car, "category", ""), "sedan")
+    if isinstance(name, BodyStyle):
+        return name
     return STYLES.get(name, STYLES["sedan"])
 
 
@@ -284,9 +305,10 @@ def build_car_model(car, sensors: Iterable[str] = ()) -> CarModel:
     roof_span = style.t_roof_end - style.t_ws
     pillar_half = 0.035 / length
     pillars = [style.t_ws + p * roof_span for p in style.pillars]
+    glass_end = min(side_to, style.t_ws + style.glazed_to * roof_span) if style.glazed_to < 1.0 else side_to
 
     stations: List[Tuple[float, int, object]] = []      # (t, order, inside)
-    key_ts = {p[0] for pts in (top_pts, belt_pts, plan_pts, floor_pts) for p in pts} | {side_from, side_to}
+    key_ts = {p[0] for pts in (top_pts, belt_pts, plan_pts, floor_pts) for p in pts} | {side_from, side_to, glass_end}
     for p in pillars:
         key_ts |= {p - pillar_half, p + pillar_half}
     edge_ts = []
@@ -316,7 +338,7 @@ def build_car_model(car, sensors: Iterable[str] = ()) -> CarModel:
         if side <= 2:
             return DARK
         if side == 5:
-            glazed = side_from < t < side_to and all(abs(t - p) > pillar_half for p in pillars)
+            glazed = side_from < t < glass_end and all(abs(t - p) > pillar_half for p in pillars)
             return GLASS if glazed else body
         if side == 6:
             if style.t_cowl < t < style.t_ws or style.t_roof_end < t < style.t_deck:
@@ -339,22 +361,30 @@ def build_car_model(car, sensors: Iterable[str] = ()) -> CarModel:
 
     # Lights, grille and plates: flat cards just proud of the nose and the tail.
     def card(z, x0, x1, y0, y1, colour, facing):
+        x0, x1 = min(x0, x1), max(x0, x1)       # either side of the car, wound the same way
         corners = [np.array([x0, y0, z]), np.array([x1, y0, z]), np.array([x1, y1, z]), np.array([x0, y1, z])]
         mesh.quad(*(corners if facing < 0 else corners[::-1]), colour)
 
     nose_w = half_width * plan_pts[0][1] - 0.04
     hood_y, nose_floor = y_at(style.hood_front), floor + floor_pts[0][1]
     z = nose_z + 0.006
-    light_top, light_low = hood_y - 0.09, hood_y - 0.09 - 0.11 * height / 1.4
+    light_top, light_low = hood_y - 0.09, hood_y - 0.09 - style.lamp_h * height / 1.4
+    lamp_in = 1.0 - style.lamp_w
     for sign in (-1.0, 1.0):
-        card(z, sign * 0.52 * nose_w, sign * nose_w, light_low, light_top, HEADLIGHT, 1.0)
-    card(z, -0.46 * nose_w, 0.46 * nose_w, light_low - 0.02, light_top, DARK, 1.0)
+        card(z, sign * lamp_in * nose_w, sign * nose_w, light_low, light_top, HEADLIGHT, 1.0)
+    card(z, -(lamp_in - 0.06) * nose_w, (lamp_in - 0.06) * nose_w, light_low - 0.02, light_top, DARK, 1.0)
     card(z, -0.7 * nose_w, 0.7 * nose_w, nose_floor + 0.05, nose_floor + 0.05 + 0.3 * (light_low - nose_floor), TRIM, 1.0)
     tail_w = half_width * plan_pts[-1][1] - 0.04
     tail_y = y_at(style.tail_h)
     z = tail_z - 0.006
-    for sign in (-1.0, 1.0):
-        card(z, sign * 0.55 * tail_w, sign * tail_w, tail_y - 0.24, tail_y - 0.10, TAILLIGHT, -1.0)
+    if style.tail == "tall":
+        for sign in (-1.0, 1.0):
+            card(z, sign * 0.80 * tail_w, sign * tail_w, tail_y - 0.50, tail_y - 0.06, TAILLIGHT, -1.0)
+    else:
+        for sign in (-1.0, 1.0):
+            card(z, sign * 0.55 * tail_w, sign * tail_w, tail_y - 0.24, tail_y - 0.10, TAILLIGHT, -1.0)
+        if style.tail == "bar":
+            card(z, -0.55 * tail_w, 0.55 * tail_w, tail_y - 0.19, tail_y - 0.15, TAILLIGHT, -1.0)
     card(z, -0.2 * tail_w, 0.2 * tail_w, tail_y - 0.42, tail_y - 0.30, PLATE, -1.0)
 
     # Door mirrors.

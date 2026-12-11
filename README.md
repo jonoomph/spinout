@@ -105,6 +105,32 @@ Each car in `data/cars.json` gets a simple body in one of four shapes, by its ca
 
 Heights follow the car: the camera is 1.35 m up in the Corolla and 1.83 m in the F-150. `car_model(car).mounts` in `src/sim/carmodel.py` has the positions; `DeviceConfig(mount_height=..., mount_forward=...)` overrides the camera's.
 
+## Traffic vehicles and people
+
+`src/sim/actors` makes the vehicles and people that will fill the roads. They are not in the game yet: this is the set of assets and the knobs that vary them. Everything comes from a seed, so the same seed always gives the same car, person or driver.
+
+```python
+from src.sim.actors import random_vehicle_spec, build_vehicle, random_driver
+from src.sim.actors import random_person_spec, build_person, pose_person
+
+spec = random_vehicle_spec(42)              # kind, size, mass, colour, extras, dirt
+model = build_vehicle(spec)                 # mesh with parts (paint, glass, lights) and wheel bones
+driver = random_driver(42, spec.kind)       # speed, following gap, how drunk or distracted
+
+person = build_person(random_person_spec(7))
+person.posed(pose_person(person, "walk", 0.3))      # also "run" and "stand"
+```
+
+- **Vehicles:** sedan, coupe, hatchback, wagon, crossover, SUV, minivan, pickup, van, step van, box truck (small to large), semi with a van, refrigerated, flatbed or tanker trailer, motorcycle (four types) and bicycle (four types).
+- **People:** children to elders, with their own height, build, clothes, hair, hats, bags and phones, and their own walk (stride, arm swing, bounce, stoop, limp, sway). Riders sit on bicycles and motorcycles and pedal.
+- **Behaviour:** each driver, walker and cyclist gets traits to drive a traffic model with. About 97% of drivers cruise within 10 mph of the limit; a few speed, crawl, roll through stop signs, run red lights, drift in their lane or look away.
+
+See them all on one page, with moving walk, run and pedalling cycles:
+
+```bash
+python -m tools.actor_review --out debug/actor_review.html
+```
+
 ## Radar and lidar
 
 Both measure the same world the cameras see, drawn once more by the graphics card as distances into a picture a few dozen pixels high. Like the cameras they need the renderer. Press `L` in the game to see their returns.
