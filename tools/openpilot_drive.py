@@ -145,7 +145,7 @@ def drive(world: str, seed: int, seconds: float, mode: str, out: Path, *, weathe
             })
             if picture_every > 0 and env.time >= next_picture:
                 next_picture = env.time + picture_every
-                _overlay(model, frame, X_IDXS, controller.device.config.mount_height).save(
+                _overlay(model, frame, X_IDXS, controller.device.mount_height).save(
                     out / f"view_{len(rows) - 1:06d}.png")
             if abs(telemetry.target.road_lateral_error) > LOST_METRES:
                 lost = True

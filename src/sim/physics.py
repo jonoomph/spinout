@@ -352,6 +352,11 @@ class Car:
         else:
             radius = radius_calc
         self.cg_height_m = car_data.get("cg_height_m", radius)
+        # What the body looks like (see carmodel.py); none of it changes the physics.
+        self.category = car_data.get("category", "")
+        self.model_name = car_data.get("model", "")
+        self.body_style = car_data.get("body_style")
+        self.paint = car_data.get("paint")
         suspension_travel = car_data.get("suspension_travel_m", 0.25)
         brake_info = car_data.get("brakes", {"base_torque_nm": 8000, "front_bias_pct": 65})
         self.brake_base_torque = brake_info.get("base_torque_nm", 8000)

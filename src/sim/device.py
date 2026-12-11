@@ -18,6 +18,7 @@ labels a driving model is trained to predict from it::
     frame.path             # where the car is going, next 10 s
     frame.lane_lines       # painted lines of the lane, next 192 m
     frame.road_edges       # edges of the pavement, next 192 m
+    frame.radar, frame.lidar   # with Device(env, radar=True, lidar=True); see ranging.py
 
 Everything spatial is in the **device frame**: x forward, y to the right,
 z down, origin at the device, in metres.  That is the frame openpilot uses
@@ -38,6 +39,7 @@ from typing import Optional, Tuple
 
 import numpy as np
 
+from .carmodel import car_model
 from .control_api import DriverCommand
 
 # The times and distances at which openpilot's driving model reports its
@@ -73,16 +75,18 @@ class CameraSpec:
 class DeviceConfig:
     """Where the device sits and what it carries.
 
-      mount_height: height of the device above the road [m]
-      mount_forward: how far ahead of the car's centre of gravity it sits [m]
+      mount_height: height of the device above the road [m], and
+      mount_forward: how far ahead of the car's centre of gravity it sits [m].
+        Left out, it sits where it would in this car: at the top centre of
+        the windscreen, behind the glass (see ``carmodel.py``)
       road_camera / wide_camera: the two forward cameras
       steer_ratio: steering-wheel angle per road-wheel angle
       accel_to_throttle / decel_to_brake: acceleration [m/s^2] that full
         throttle and full brake stand for when applying a commanded acceleration
     """
 
-    mount_height: float = 1.22
-    mount_forward: float = 0.0
+    mount_height: Optional[float] = None
+    mount_forward: Optional[float] = None
     road_camera: CameraSpec = CameraSpec(fov_deg=40.0)
     wide_camera: CameraSpec = CameraSpec(fov_deg=120.0)
     steer_ratio: float = 15.0
@@ -114,10 +118,19 @@ class DeviceFrame:
     path_speed: np.ndarray = field(default_factory=lambda: np.full(PLAN_POINTS, np.nan))
     lane_lines: np.ndarray = field(default_factory=lambda: np.full((4, PLAN_POINTS, 2), np.nan))
     road_edges: np.ndarray = field(default_factory=lambda: np.full((2, PLAN_POINTS, 2), np.nan))
+    # A ``RadarScan`` and a ``LidarScan`` (see ranging.py), where the device has them.
+    radar: Optional[object] = None
+    lidar: Optional[object] = None
 
     def arrays(self) -> dict:
         """The frame's numbers as plain arrays (no pictures), ready to save."""
+        ranging = {}
+        if self.radar is not None:
+            ranging["radar_tracks"] = self.radar.array()
+        if self.lidar is not None:
+            ranging["lidar_ranges"] = self.lidar.ranges
         return {
+            **ranging,
             "time": np.float64(self.time),
             "accelerometer": np.asarray(self.accelerometer, dtype=np.float32),
             "gyroscope": np.asarray(self.gyroscope, dtype=np.float32),
@@ -172,9 +185,19 @@ def sample_ahead(points: np.ndarray, at: np.ndarray = X_IDXS) -> np.ndarray:
 class Device:
     """A comma-style device fixed in the car of an :class:`Environment`."""
 
-    def __init__(self, env, config: Optional[DeviceConfig] = None) -> None:
+    def __init__(self, env, config: Optional[DeviceConfig] = None, radar=None, lidar=None) -> None:
+        """``radar`` and ``lidar`` add those to what the device reads: ``True``
+        for the usual one, or a ``RadarConfig`` / ``LidarConfig``."""
         self.env = env
         self.config = config or DeviceConfig()
+        self.radar = self.lidar = None
+        if radar or lidar:
+            from .ranging import Lidar, LidarConfig, Radar, RadarConfig
+
+            if radar:
+                self.radar = Radar(env, radar if isinstance(radar, RadarConfig) else None)
+            if lidar:
+                self.lidar = Lidar(env, lidar if isinstance(lidar, LidarConfig) else None)
 
     # -- where the device is ---------------------------------------------
 
@@ -184,17 +207,34 @@ class Device:
         forward = body.rot.rotate(np.array([0.0, 0.0, 1.0]))
         right = body.rot.rotate(np.array([1.0, 0.0, 0.0]))
         up = body.rot.rotate(np.array([0.0, 1.0, 0.0]))
-        rise = self.config.mount_height - float(getattr(self.env.car, "cg_height_m", 0.5))
-        position = np.asarray(body.pos, dtype=float) + up * rise + forward * self.config.mount_forward
+        mount = self._mount()
+        position = np.asarray(body.pos, dtype=float) + up * mount[1] + forward * mount[2]
         return position, forward, right, up
+
+    def _mount(self) -> np.ndarray:
+        """Where the device sits in the car's own frame (x right, y up, z forward)."""
+        car, cfg = self.env.car, self.config
+        mount = np.array(car_model(car).mounts["camera"], dtype=float)
+        if cfg.mount_height is not None:
+            mount[1] = cfg.mount_height - float(car.cg_height_m)
+        if cfg.mount_forward is not None:
+            mount[2] = cfg.mount_forward
+        return mount
+
+    @property
+    def mount_height(self) -> float:
+        """Height of the device above the road with the car at rest [m]."""
+        return float(self._mount()[1] + self.env.car.cg_height_m)
 
     # -- reading ---------------------------------------------------------
 
-    def read(self, images: bool = True, labels: bool = True, image_scale: float = 1.0) -> DeviceFrame:
+    def read(self, images: bool = True, labels: bool = True, image_scale: float = 1.0,
+             ranging: bool = True) -> DeviceFrame:
         """Everything at this instant.
 
         ``image_scale`` shrinks the pictures (0.25 gives 482 x 302) for
         recording a lot of driving cheaply; the cameras' view is unchanged.
+        ``ranging`` reads the radar and the lidar, where the device has them.
         """
         env = self.env
         state = env._telemetry.state
@@ -213,6 +253,10 @@ class Device:
         if images:
             frame.road_image = self.image(self.config.road_camera.scaled(image_scale))
             frame.wide_image = self.image(self.config.wide_camera.scaled(image_scale))
+        if ranging and self.radar is not None:
+            frame.radar = self.radar.read()
+        if ranging and self.lidar is not None:
+            frame.lidar = self.lidar.read()
         if labels:
             frame.path, frame.path_speed = self.future_path()
             frame.lane_lines, frame.road_edges = self.lane_lines()
@@ -250,9 +294,9 @@ class Device:
         if route is not None:
             height = np.interp(s_then, route.s, route.height)
         else:
-            height = np.full(PLAN_POINTS, position[1] - self.config.mount_height)
+            height = np.full(PLAN_POINTS, position[1] - self.mount_height)
         # The device rides at its mounting height above the road all the way.
-        world = np.column_stack([line[:, 0], height + self.config.mount_height, line[:, 1]])
+        world = np.column_stack([line[:, 0], height + self.mount_height, line[:, 1]])
         path = to_device_frame(world, position, forward, right, up)
         return path, np.asarray(v_then, dtype=float)
 

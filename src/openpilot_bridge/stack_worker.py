@@ -7,7 +7,8 @@ and of the comma device that the simulator stands in for:
   cameras       the two road cameras, as full-size frames
   sensors       accelerometer, gyroscope, GPS
   the car       a 2020 Toyota Corolla on the CAN bus: wheel speeds, steering
-                angle and torque, pedals, gear, cruise control state
+                angle and torque, pedals, gear, cruise control state, and
+                its radar's tracks
   the panda     the box between openpilot and the car's CAN bus
 
 and reads back what openpilot sends to the car, off the CAN bus as the car
@@ -90,6 +91,7 @@ class Hardware:
         dbc = DBC[CAR][Bus.pt]
         self.packer = CANPacker(dbc)
         self.radar_packer = CANPacker(DBC[CAR][Bus.radar])
+        self.radar_uids: dict = {}      # the object each radar track last held
         # What openpilot sends to the car.
         self.commands = CANParser(dbc, [("STEERING_LKA", 100), ("ACC_CONTROL", 33)], 0)
         self.sendcan = messaging.sub_sock("sendcan", conflate=False, timeout=0)
@@ -155,18 +157,31 @@ class Hardware:
             make("PRE_COLLISION", 2, {}),
             make("LKAS_HUD", 2, {}),
         ]
-        return msgs + self.radar_messages()
+        return msgs + self.radar_messages(s)
 
-    def radar_messages(self) -> list:
-        """The Corolla's radar, on its own bus: 16 tracks 20 times a second, none
-        of them holding a car, since the simulator's roads have no traffic yet."""
+    def radar_messages(self, s: dict) -> list:
+        """The Corolla's radar, on its own bus: 16 tracks 20 times a second.
+
+        ``s["radar_tracks"]`` holds what the simulator's radar sees ahead, as
+        ``(uid, long_dist, lat_dist, rel_speed)`` for each track, with a uid of 0
+        for an empty one.
+        """
         make = self.radar_packer.make_can_msg
         msgs = []
         if self.ticks % 5 == 0:
+            seen = list(s.get("radar_tracks", ()))[:16]
+            counter = self.ticks // 5 % 256
             for track in range(16):
-                msgs.append(make(0x180 + track, 1, {"LONG_DIST": 300.0, "LAT_DIST": 0.0, "REL_SPEED": 0.0,
-                                                    "NEW_TRACK": 0, "VALID": 0, "COUNTER": self.ticks // 5 % 256}))
-                msgs.append(make(0x190 + track, 1, {"REL_ACCEL": 0, "SCORE": 0, "COUNTER": self.ticks // 5 % 256}))
+                uid, dist, lat, speed = seen[track] if track < len(seen) else (0, 300.0, 0.0, 0.0)
+                valid = int(uid != 0 and dist < 250.0)
+                # A slot that now holds a different object starts a new track.
+                new = int(valid and self.radar_uids.get(track) != uid)
+                self.radar_uids[track] = uid
+                msgs.append(make(0x180 + track, 1, {
+                    "LONG_DIST": float(np.clip(dist, 0.0, 300.0)), "LAT_DIST": float(np.clip(lat, -50.0, 50.0)),
+                    "REL_SPEED": float(np.clip(speed, -100.0, 100.0)), "NEW_TRACK": new, "VALID": valid,
+                    "COUNTER": counter}))
+                msgs.append(make(0x190 + track, 1, {"REL_ACCEL": 0, "SCORE": 100 * valid, "COUNTER": counter}))
         if self.ticks % 10 == 0:
             msgs.append(make("STATUS_MSG", 1, {"RADAR_STATUS": 1, "RADAR_PRE_FAULT": 0}))
         return msgs

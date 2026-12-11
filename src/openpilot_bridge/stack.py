@@ -9,6 +9,7 @@ screen) and makes the simulator the car and the comma device around it:
     two cameras, 20 frames a second   ->    modeld, the screen
     accelerometer, gyroscope, GPS     ->    locationd, calibration
     Toyota Corolla CAN messages       ->    card (the car interface)
+    the Corolla's radar, also on CAN  ->    radard (the car ahead)
     steering torque, acceleration     <-    CAN messages for the car
 
 openpilot is told it is in a 2020 Toyota Corolla (the simulator's default
@@ -46,6 +47,7 @@ from src.controllers.controller import BaseController
 from src.controllers.longitudinal import PedalModel
 from src.sim.control_api import DriverCommand, TelemetrySnapshot
 from src.sim.device import CameraSpec, Device, DeviceConfig
+from src.sim.ranging import Radar
 
 WORKER = Path(__file__).with_name("stack_worker.py")
 MODELD = Path(__file__).with_name("stack_modeld.py")
@@ -189,11 +191,13 @@ class OpenpilotStackController(BaseController):
       camera_scale: size of the camera pictures drawn, as a share of
         1928 x 1208 (one over a whole number); openpilot gets them enlarged
         to full size
+      radar: play the car's radar from what stands ahead in the world
+        (see src/sim/ranging.py); without it the radar reports an empty road
     """
 
     def __init__(self, stack: OpenpilotStack, *, set_speed: float = 45.0 * _MPH, camera_scale: float = 0.5,
                  steer_response: float = 0.15, follow_route: bool = False, signal_distance: float = 30.0,
-                 signal_seconds: float = 4.0, turn_speed: float = 15.0 * _MPH) -> None:
+                 signal_seconds: float = 4.0, turn_speed: float = 15.0 * _MPH, radar: bool = True) -> None:
         super().__init__("openpilot", control_rate_hz=1000.0)      # on every step of the simulator
         self.stack = stack
         self.set_speed = set_speed
@@ -213,6 +217,10 @@ class OpenpilotStackController(BaseController):
         self._pedals: Optional[PedalModel] = None
         self._time = 0.0              # simulator time of the last step
         self._frames_time = -1.0      # and of the last camera pictures
+        self.use_radar = radar
+        self.radar: Optional[Radar] = None
+        self._radar_time = -1.0       # and of the last radar scan
+        self._radar_tracks: list = []
         self._was_active = False
         self._alert = ""
 
@@ -226,6 +234,8 @@ class OpenpilotStackController(BaseController):
             self._override = self._env.manual_override
         self._env.manual_override = False
         self._pedals = None
+        self.radar = Radar(self._env) if self.use_radar and getattr(self._env, "render_ctx", None) else None
+        self._radar_tracks = []
 
     def on_detach(self) -> None:
         self.cruise_active = self._wanted = False
@@ -237,6 +247,7 @@ class OpenpilotStackController(BaseController):
         self._trim = 0.0
         self._time = 0.0
         self._frames_time = -1.0
+        self._radar_time = -1.0
 
     def press_cruise(self) -> bool:
         """The cruise control button: engage openpilot, or disengage it.
@@ -341,6 +352,11 @@ class OpenpilotStackController(BaseController):
             self._trim = 0.0
             throttle, brake_out = manual.throttle, manual.brake
 
+        if self.radar is not None and not 0.0 <= now - self._radar_time < self.radar.period - 1e-6:
+            self._radar_time = now
+            # One entry per radar track, in its slot; uid 0 marks an empty one.
+            self._radar_tracks = [(t.uid if t.valid else 0, float(t.long_dist), float(t.lat_dist), float(t.rel_speed))
+                                  for t in self.radar.read().tracks]
         frame = self.device.read(images=False, labels=False)
         wheel_deg = math.degrees(state.steering_angle) * STEER_RATIO
         north = float(frame.position[2])
@@ -356,6 +372,7 @@ class OpenpilotStackController(BaseController):
             "gyroscope": [float(g) for g in frame.gyroscope],
             "position_ne": [north, float(frame.position[0])], "altitude": float(frame.position[1]),
             "bearing_deg": float(frame.bearing_deg),
+            "radar_tracks": self._radar_tracks,
         })
         self._last_wheel = wheel_deg
         if not 0.0 <= now - self._frames_time < 0.05 - 1e-6:      # the cameras take 20 pictures a second

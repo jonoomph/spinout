@@ -9,7 +9,8 @@ writes, at 20 frames a second:
     OUT/frames.npz            one row per frame: time, accelerometer, gyroscope,
                               velocity, position, bearing_deg, speed,
                               steering_angle_deg, path, path_speed, lane_lines,
-                              road_edges
+                              road_edges; with --radar and --lidar also
+                              radar_tracks and lidar_ranges
     OUT/meta.json             camera matrices and the label grids
 
 The car drives itself along the route.  No window is opened.  See
@@ -27,7 +28,7 @@ import numpy as np
 
 
 def record(world: str, seed: int, seconds: float, out: Path, scale: float = 0.25, fps: float = 20.0,
-           weather: str | None = None, quality: int = 90) -> int:
+           weather: str | None = None, quality: int = 90, radar: bool = False, lidar: bool = False) -> int:
     """Drive and record; returns the number of frames written."""
     os.environ.setdefault("SDL_VIDEODRIVER", "offscreen")
     os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
@@ -52,7 +53,7 @@ def record(world: str, seed: int, seconds: float, out: Path, scale: float = 0.25
     controller.attach(env)
     env.attach_controller(controller)
     controller.enable()
-    device = Device(env)
+    device = Device(env, radar=radar, lidar=lidar)
 
     out = Path(out)
     (out / "road").mkdir(parents=True, exist_ok=True)
@@ -73,7 +74,7 @@ def record(world: str, seed: int, seconds: float, out: Path, scale: float = 0.25
     meta = {
         "world": world, "seed": seed, "fps": fps, "frames": len(rows),
         "frame": "x forward, y right, z down, metres, origin at the device",
-        "mount_height_m": device.config.mount_height,
+        "mount_height_m": device.mount_height,
         "steer_ratio": device.config.steer_ratio,
         "road_camera": {"width": road.width, "height": road.height, "fov_deg": road.fov_deg,
                         "intrinsics": road.intrinsics.tolist()},
@@ -84,6 +85,12 @@ def record(world: str, seed: int, seconds: float, out: Path, scale: float = 0.25
         "lane_lines": ["left far", "left near", "right near", "right far"],
         "road_edges": ["left", "right"],
     }
+    if device.radar is not None:
+        meta["radar_tracks"] = ["valid", "long_dist", "lat_dist", "rel_speed", "new", "kind"]
+    if device.lidar is not None:
+        meta["lidar"] = {"azimuth_deg": device.lidar.azimuth_deg.tolist(),
+                         "elevation_deg": device.lidar.elevation_deg.tolist(),
+                         "max_range": device.lidar.config.max_range}
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     return len(rows)
 
@@ -97,8 +104,11 @@ def main() -> None:
     parser.add_argument("--scale", type=float, default=0.25, help="picture size as a share of 1928x1208")
     parser.add_argument("--fps", type=float, default=20.0)
     parser.add_argument("--weather", default=None)
+    parser.add_argument("--radar", action="store_true", help="also record the radar's tracks")
+    parser.add_argument("--lidar", action="store_true", help="also record the lidar's ranges")
     args = parser.parse_args()
-    frames = record(args.world, args.seed, args.seconds, args.out, args.scale, args.fps, args.weather)
+    frames = record(args.world, args.seed, args.seconds, args.out, args.scale, args.fps, args.weather,
+                    radar=args.radar, lidar=args.lidar)
     print(f"Wrote {frames} frames to {args.out}")
 
 

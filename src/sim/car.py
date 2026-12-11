@@ -8,6 +8,7 @@ from .colors import (
     AMBIENT_WIND_COLOR,
 )
 from .constants import AIR_DENSITY
+from .carmodel import car_model, wire_vertices
 
 
 def _wheel_points(offset_pos, axle_dir, v1, v2, angle, radius, num):
@@ -24,7 +25,13 @@ def _wheel_points(offset_pos, axle_dir, v1, v2, angle, radius, num):
     return list(pts)
 
 
-def collect_car_vertices(car, car_up, car_dir, dt, wheel_spin_accum):
+def collect_car_vertices(car, car_up, car_dir, dt, wheel_spin_accum, wire=True, sensors=()):
+    """Line segments for the car: ``(main, shocks)`` as flat x y z r g b a lists.
+
+    With ``wire`` the body, tyres and shocks are drawn as lines; without it
+    only the wind arrows are (the solid car is drawn from ``carmodel``).
+    Either way the wheels' spin in ``wheel_spin_accum`` moves on by ``dt``.
+    """
     main_vertices = []  # Car body, tires, wind lines
     shock_vertices = []  # Shocks for thicker rendering
 
@@ -43,16 +50,8 @@ def collect_car_vertices(car, car_up, car_dir, dt, wheel_spin_accum):
         np.array([-half_width, -half_height + car.body_offset, -half_length]),
     ]
     world_corners = [car.body.pos + car.body.rot.rotate(c) for c in corners_rel]
-    edges = [
-        (0, 1), (0, 2), (0, 4), (1, 3), (1, 5), (2, 3), (2, 6),
-        (3, 7), (4, 5), (4, 6), (5, 7), (6, 7)
-    ]
-    car_color = list(CAR_BODY_COLOR)
-    for a, b in edges:
-        pa = world_corners[a]
-        pb = world_corners[b]
-        main_vertices.extend(list(pa) + car_color)
-        main_vertices.extend(list(pb) + car_color)
+    if wire:
+        main_vertices.extend(wire_vertices(car, car_model(car, sensors), CAR_BODY_COLOR).ravel().tolist())
 
     # Wheels
     for idx, wheel in enumerate(car.wheels):
@@ -77,6 +76,10 @@ def collect_car_vertices(car, car_up, car_dir, dt, wheel_spin_accum):
             ]
         else:
             tire_color = list(WHEEL_DEFAULT_COLOR)
+
+        if not wire:
+            wheel_spin_accum[idx] -= wheel.ang_vel * dt
+            continue
 
         local_steer = wheel.steer_angle
         local_axle = np.array([math.cos(local_steer), 0, -math.sin(local_steer)])

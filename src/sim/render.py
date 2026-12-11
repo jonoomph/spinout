@@ -124,9 +124,6 @@ class RenderContext:
         self.shock_vao = None
         self.model_vbo = None
         self.model_vao = None
-        self.model_edge_vbo = None
-        self.model_edge_vao = None
-        self.car_model_tex = None
         self.skid_vbo = None
         self.skid_vao = None
 
@@ -1252,65 +1249,31 @@ class RenderContext:
             shock_count = int(shock_array.size // 7)
             self.shock_vao.render(moderngl.LINES, vertices=shock_count)
 
-    def render_car_model(self, vertices, mvp):
-        """Draw either wireframe or textured model using explicit VAO layouts."""
-        tri_vertices, edge_vertices = vertices
-        was_wire = self.ctx.wireframe
-
-        if was_wire:
-            if not edge_vertices:
-                return
-            edge_array = np.asarray(edge_vertices, 'f4')
-            edge_array = edge_array.reshape(-1, 7)
-            edge_array[:, 3:7] = 1.0
-            edge_array = edge_array.ravel()
-            data = edge_array.tobytes()
-            if self.model_edge_vbo is None or len(data) > self.model_edge_vbo.size:
-                if self.model_edge_vbo:
-                    self.model_edge_vbo.release()
-                self.model_edge_vbo = self.ctx.buffer(data)
-                # 3 floats pos + 4 floats color
-                self.model_edge_vao = self.ctx.vertex_array(
-                    self.prog,
-                    [(self.model_edge_vbo, '3f 4f', 'in_vert', 'in_color')],
-                )
-            else:
-                self.model_edge_vbo.write(data, 0)
-            self.prog['mvp'].write(mvp.T.tobytes())
-            self._apply_common_uniforms(self.prog)
-            if 'ambient_k' in self.prog:
-                self.prog['ambient_k'].value = 1.0
-            if 'light_color' in self.prog:
-                self.prog['light_color'].value = (1.0, 1.0, 1.0)
-            if 'light_dir' in self.prog:
-                self.prog['light_dir'].value = (0.0, 1.0, 0.0)
-            self.ctx.line_width = 1.0
-            self.model_edge_vao.render(moderngl.LINES)
+    def render_car_solid(self, vertices, mvp):
+        """Draw a car's painted body and wheels: ``(n, 10)`` x y z, normal, r g b a."""
+        if vertices is None or not len(vertices):
             return
-
-        if not tri_vertices:
-            return
-        data = np.asarray(tri_vertices, 'f4').tobytes()
+        data = np.ascontiguousarray(vertices, dtype='f4').tobytes()
         if self.model_vbo is None or len(data) > self.model_vbo.size:
             if self.model_vbo:
                 self.model_vbo.release()
-            self.model_vbo = self.ctx.buffer(data)
-            # 3 floats pos + 2 floats UV
+            self.model_vbo = self.ctx.buffer(data, dynamic=True)
             self.model_vao = self.ctx.vertex_array(
-                self.prog_tex,
-                [(self.model_vbo, '3f 2f', 'in_vert', 'in_tex')],
+                self.prog_lit,
+                [(self.model_vbo, '3f 3f 4f', 'in_vert', 'in_normal', 'in_color')],
             )
         else:
             self.model_vbo.write(data, 0)
-
-        self.prog_tex['mvp'].write(mvp.T.tobytes())
-        self._apply_common_uniforms(self.prog_tex)
-        if self.car_model_tex:
-            self.car_model_tex.use(0)
-            self.prog_tex['tex'] = 0
+        was_wire = self.ctx.wireframe
         self.ctx.wireframe = False
         try:
-            self.model_vao.render(moderngl.TRIANGLES)
+            self.prog_lit['mvp'].write(mvp.T.tobytes())
+            self._apply_common_uniforms(self.prog_lit)
+            if 'noise_scale' in self.prog_lit:
+                self.prog_lit['noise_scale'].value = 0.0
+            if 'terrain_mode' in self.prog_lit:
+                self.prog_lit['terrain_mode'].value = 0
+            self.model_vao.render(moderngl.TRIANGLES, vertices=len(data) // 40)
         finally:
             self.ctx.wireframe = was_wire
 

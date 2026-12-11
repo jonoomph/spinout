@@ -37,6 +37,12 @@ Forget the bloated dependencies and high-fidelity rendering of other simulatorsâ
 - **comma-style device output**  
   Two forward cameras, accelerometer, gyroscope, speed, and steering angle, with labels for the future path and lane lines, in openpilot's coordinate frame.
 
+- **Radar and lidar**  
+  A forward radar that reports tracks as a car's does, and an optional spinning lidar, both cheap enough to run in real time.
+
+- **Simple car bodies**  
+  Sedan, coupe, SUV and pickup shapes sized from each car's own dimensions, as wire or painted, with the camera, radar and lidar mounted where they would be.
+
 - **openpilot in the driver's seat**  
   comma's [openpilot](https://github.com/commaai/openpilot) can drive the car as it drives a real Toyota Corolla: cameras, sensors, and CAN in; steering torque and acceleration back.
 
@@ -73,11 +79,57 @@ frame.accelerometer, frame.gyroscope    # motion sensors
 frame.path, frame.lane_lines            # labels for training
 ```
 
+Add radar and lidar (see [Radar and lidar](#radar-and-lidar)):
+
+```python
+frame = Device(env, radar=True, lidar=True).read()
+frame.radar.tracks                      # up to 16 objects ahead
+frame.lidar.ranges                      # (16, 360) metres
+```
+
 Record a self-driven route to image frames plus an `.npz` of sensors and labels:
 
 ```bash
-python -m tools.record_drive --world town --seconds 60 --out debug/drive
+python -m tools.record_drive --world town --seconds 60 --out debug/drive --radar --lidar
 ```
+
+## Cars and sensor mounts
+
+Each car in `data/cars.json` gets a simple body in one of four shapes, by its category: sedan, coupe, SUV or pickup. It is drawn as wire, or painted with `B` (always as wire in wireframe mode, `F1`). The physics still uses the car's outer box.
+
+| Sensor | Where it sits |
+| --- | --- |
+| Camera (the device) | Top centre of the windscreen, behind the glass |
+| Radar | Front edge of the hood, on the centre line |
+| Lidar | Centre of the roof, on top |
+
+Heights follow the car: the camera is 1.35 m up in the Corolla and 1.83 m in the F-150. `car_model(car).mounts` in `src/sim/carmodel.py` has the positions; `DeviceConfig(mount_height=..., mount_forward=...)` overrides the camera's.
+
+## Radar and lidar
+
+Both measure the same world the cameras see, drawn once more by the graphics card as distances into a picture a few dozen pixels high. Like the cameras they need the renderer. Press `L` in the game to see their returns.
+
+```python
+from src.sim.ranging import Lidar, LidarConfig, Radar
+
+Radar(env).read().tracks                # long_dist, lat_dist, rel_speed per object
+Lidar(env, LidarConfig(channels=32, azimuths=720)).read().points()
+```
+
+- **Radar:** 60 degrees wide, 200 m, 20 Hz, up to 16 tracks that keep their slot from scan to scan. It ignores the road and anything met at a glancing angle.
+- **Lidar:** 16 beams between -15 and +15 degrees, one reading per degree right round, 100 m, 10 Hz. Each return says what it came off (ground, structure, building, sign).
+- **No traffic yet.** What they see is buildings, bridges, trees, lamps, cones, signs and signals, so every radar track is standing still.
+
+Cost on a laptop's built-in graphics (AMD Radeon 780M), town world, from `python -m tools.sensor_bench`:
+
+| Sensor | One reading | Share of real time |
+| --- | --- | --- |
+| Road camera, 964 x 604 (for comparison) | 5.8 ms | 11.6% at 20 Hz |
+| Radar, 120 x 10 beams (default) | 1.9 ms | 3.9% at 20 Hz |
+| Lidar, 16 x 360 (default) | 3.7 ms | 3.7% at 10 Hz |
+| Lidar, 32 x 720 | 7.2 ms | 7.2% at 10 Hz |
+| Lidar, 64 x 1440 | 21.7 ms | 21.7% at 10 Hz |
+| Lidar, 128 x 2048 | 61.9 ms | 61.9% at 10 Hz |
 
 ## Driving with openpilot
 
@@ -99,7 +151,7 @@ What Spinout plays for openpilot:
 
 - **Cameras:** road and wide, 20 Hz.
 - **Sensors:** accelerometer and gyroscope at 100 Hz, GPS at 10 Hz.
-- **Corolla CAN:** wheel speeds, steering, pedals, gear, cruise state, turn signal, and a radar with no cars on it.
+- **Corolla CAN:** wheel speeds, steering, pedals, gear, cruise state, turn signal, and the radar's tracks of what stands ahead (there is no traffic yet, so no car to follow).
 - **Back from openpilot:** steering torque and acceleration over CAN, turned into wheel angle and pedals by simple power-steering and pedal models.
 
 Good to know:

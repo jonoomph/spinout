@@ -209,7 +209,13 @@ class Environment:
         # Rendering state ------------------------------------------------------
         self.render_mode = 1
         self.camera_mode = 0
-        self.use_bbmodel = False
+        # The car is drawn as wire, or painted with B (always wire in wireframe, F1).
+        self.car_wire = True
+        # Sensors drawn fitted to the car ("radar", "lidar"); see ranging.py.
+        self.fitted_sensors: set = set()
+        # L draws what the radar and lidar see (see ranging.py).
+        self.show_ranging = False
+        self._ranging = None
         self.surface_idx = 0
         self.surface_info = ""
         self.car_info = ""
@@ -1219,7 +1225,6 @@ class Environment:
         import moderngl
         from .render import RenderContext
         from .terrain import build_terrain_triangles
-        from .bbmodel import load_bbmodel
         from .signs.build import generate_speed_limit_sign
 
         self._set_status(0.8, "Building meshes...")
@@ -1360,22 +1365,12 @@ class Environment:
         self.font_big = pygame.font.SysFont(None, 48)
         self.hud_surf = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
 
-        # Car model for solid rendering
-        car_model = load_bbmodel(DATA_DIR / "car.bbmodel")
-        tex = self.render_ctx.ctx.texture(
-            car_model["texture_size"], 4, car_model["texture_bytes"]
-        )
-        tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
-        self.render_ctx.car_model_tex = tex
-        self.car_model_data = car_model
-
         self._set_status(1.0, "Starting engines...")
 
     def _render(self, dt: float) -> None:
         import pygame
         import numpy as np
         from .car import collect_car_vertices
-        from .bbmodel import collect_car_model_vertices
         from .hud import render_hud
         from .utils import compute_mvp
 
@@ -1395,9 +1390,45 @@ class Environment:
             if self.camera_mode == 3 and not self._free_camera_active:
                 self.free_cam_pos = np.array(cam_pos, dtype=float)
 
+        ranging = self._ranging_overlay() if self.show_ranging else None
         self._draw_scene(cam_pos, forward, right, up_vec, dt)
+        if ranging is not None and len(ranging):
+            self.render_ctx.render_debug_lines(ranging, self.render_ctx._current_mvp)
         self._draw_hud()
         pygame.display.flip()
+
+    def _ranging_overlay(self) -> np.ndarray:
+        """What the lidar and radar see now, as coloured marks: ``(n, 7)`` line vertices.
+
+        Lidar returns are short ticks coloured by distance; radar tracks are
+        red posts.  Both are read at the lidar's rate.
+        """
+        from .ranging import Lidar, Radar
+
+        state = self._ranging
+        if state is None or state["car"] is not self.car or state["vbo"] is not self.t_vbo:
+            state = self._ranging = {"car": self.car, "vbo": self.t_vbo, "lidar": Lidar(self), "radar": Radar(self),
+                                     "time": None, "lines": np.zeros((0, 7), dtype="f4")}
+        lidar, radar = state["lidar"], state["radar"]
+        if state["time"] is not None and 0.0 <= self.time - state["time"] < lidar.period:
+            return state["lines"]
+        state["time"] = self.time
+        position, forward, right, up = lidar.pose()
+        scan = lidar.read()
+        local = scan.points()
+        points = position + local[:, :1] * forward + local[:, 1:2] * right - local[:, 2:3] * up
+        near = np.clip(1.0 - np.linalg.norm(local, axis=1) / lidar.config.max_range, 0.0, 1.0)[:, None]
+        colour = np.hstack([1.0 - near, 0.3 + 0.7 * near, near, np.ones_like(near)])
+        tick = np.array([0.0, 0.06, 0.0])
+        lines = [np.hstack([points - tick, colour]), np.hstack([points + tick, colour])]
+        lines = [np.stack(lines, axis=1).reshape(-1, 7)]
+        position, forward, right, up = radar.pose()
+        for track in radar.read().tracks:
+            if track.valid:
+                foot = position + track.long_dist * forward + track.lat_dist * right
+                lines.append(np.array([[*(foot - 0.5 * up), 1.0, 0.1, 0.1, 1.0], [*(foot + 1.5 * up), 1.0, 0.1, 0.1, 1.0]]))
+        state["lines"] = np.concatenate(lines).astype("f4")
+        return state["lines"]
 
     def _draw_scene(self, cam_pos, forward, right, up_vec, dt: float, *, size=None, fov_deg: float = 60.0,
                     onboard: bool = False) -> None:
@@ -1408,7 +1439,7 @@ class Environment:
         """
         import numpy as np
         from .car import collect_car_vertices
-        from .bbmodel import collect_car_model_vertices
+        from .carmodel import body_vertices, car_model, wheel_vertices
         from .utils import compute_mvp
 
         car_dir = self.car.body.rot.rotate(np.array([0, 0, 1]))
@@ -1469,12 +1500,18 @@ class Environment:
             self.render_ctx.render_lit_mesh(self.building_vao, mvp, noise_scale=getattr(self, "building_noise", 0.0))
 
         if not onboard:
-            car_lines = collect_car_vertices(self.car, car_up_vec, car_dir, dt, self.wheel_spin)
-            if getattr(self, "use_bbmodel", False):
-                model_verts = collect_car_model_vertices(self.car, self.car_model_data)
-                self.render_ctx.render_car_model(model_verts, mvp)
-            else:
-                self.render_ctx.render_car(car_lines, mvp)
+            # The car: as wire with its tyres and shocks, or painted (B).
+            wire = self.car_wire or self.render_mode == 0
+            sensors = self.fitted_sensors
+            car_lines = collect_car_vertices(self.car, car_up_vec, car_dir, dt, self.wheel_spin, wire=wire,
+                                             sensors=sensors)
+            if not wire:
+                model = car_model(self.car, sensors)
+                self.render_ctx.render_car_solid(
+                    np.concatenate([body_vertices(self.car, model), wheel_vertices(self.car, model, self.wheel_spin)]),
+                    mvp,
+                )
+            self.render_ctx.render_car(car_lines, mvp)
         self.render_ctx.render_weather(mvp, dt)
 
     def _draw_hud(self) -> None:
@@ -1540,12 +1577,15 @@ class Environment:
         )
         self.render_ctx.render_hud(self.hud_surf, dirty_rects)
 
-    def render_camera(self, position, forward, right, up, size=(1928, 1208), fov_deg: float = 40.0) -> np.ndarray:
-        """Picture of the world from a camera on the car, ``(height, width, 3)`` uint8 RGB.
+    def render_camera(self, position, forward, right, up, size=(1928, 1208), fov_deg: float = 40.0,
+                      onboard: bool = True) -> np.ndarray:
+        """Picture of the world from a camera, ``(height, width, 3)`` uint8 RGB.
 
-        ``fov_deg`` is the horizontal field of view.  The renderer must be
-        running (``mode="eval"`` and ``init_renderer``); the window's own
-        picture is not disturbed.
+        ``fov_deg`` is the horizontal field of view.  ``onboard`` is a camera
+        on the car, which does not see the car itself; pass ``False`` for one
+        looking at it from outside.  The renderer must be running
+        (``mode="eval"`` and ``init_renderer``); the window's own picture is
+        not disturbed.
         """
         if getattr(self, "render_ctx", None) is None:
             raise RuntimeError("render_camera needs the renderer: call init_renderer() first")
@@ -1565,7 +1605,7 @@ class Environment:
         try:
             target.use()
             view.set_view_size(width, height, fov_y)
-            self._draw_scene(position, forward, right, up, 0.0, size=(width, height), fov_deg=fov_y, onboard=True)
+            self._draw_scene(position, forward, right, up, 0.0, size=(width, height), fov_deg=fov_y, onboard=onboard)
             data = target.read(components=3, alignment=1)
         finally:
             view.width, view.height, view.projection = keep[0], keep[1], keep[2]
@@ -1843,8 +1883,10 @@ class Environment:
                         self._cycle_camera_mode()
                     elif e.key == pygame.K_f:
                         self._toggle_free_camera()
+                    elif e.key == pygame.K_l:
+                        self.show_ranging = not self.show_ranging
                     elif e.key == pygame.K_b:
-                        self.use_bbmodel = not getattr(self, "use_bbmodel", False)
+                        self.car_wire = not self.car_wire
                     elif e.key == pygame.K_v:
                         self.render_ctx.wetness = (
                             0.0 if self.render_ctx.wetness > 0.0 else 1.0

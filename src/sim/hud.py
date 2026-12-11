@@ -278,7 +278,7 @@ def render_hud(
     _blit_text("right_0", surf_steer, rect_steer)
 
     y += line_h
-    mode_txt = f"Mode: {mode_names.get(render_mode, '?')} (F1/F2)"
+    mode_txt = f"Mode: {mode_names.get(render_mode, '?')} (F1/F2, B car, L sensors)"
     surf_mode = font_small.render(mode_txt, True, (255, 255, 255))
     rect_mode = surf_mode.get_rect(topright=(x_right, y))
     _blit_text("right_1", surf_mode, rect_mode)
