@@ -234,6 +234,7 @@ class Terrain:
         terrain_type: str = "grass",
         color=None,
         friction: float = 1.0,
+        rng=None,
     ):
         self.width = width
         self.height = height
@@ -244,7 +245,9 @@ class Terrain:
         self.res = self.res_x
         self.cell_size_x = width / (self.res_x - 1)
         self.cell_size_z = height / (self.res_z - 1)
-        noise = np.random.uniform(-height_scale, height_scale, (self.res_x, self.res_z))
+        # With ``rng`` the terrain is the same every time for the same seed.
+        draw = rng.uniform if rng is not None else np.random.uniform
+        noise = draw(-height_scale, height_scale, (self.res_x, self.res_z))
         # Use equal smoothing in both axes (meters)
         self.heights = gaussian_filter(noise, sigma=[sigma, sigma])
         self.terrain_type = terrain_type
@@ -273,35 +276,40 @@ class Terrain:
         h1 = h01 * (1 - fx) + h11 * fx
         return h0 * (1 - fz) + h1 * fz
 
-    def get_height(self, x, z, include_roads: bool = True, include_features: bool = True):
-        """Ground height.  ``include_features`` adds potholes and bumps."""
+    def get_height(self, x, z, include_roads: bool = True, include_features: bool = True, y=None):
+        """Ground height.  ``include_features`` adds potholes and bumps.
+
+        Where one road passes over another there are two surfaces at the same
+        spot; ``y`` (the height of whatever is asking) picks the one it is on.
+        Without it the lower one is returned.
+        """
         base = self._height_from_grid(x, z)
         if not include_roads:
             return base
         road_surface = getattr(self, "road_surface", None)
         if road_surface is not None:
-            road_h = road_surface.height_at(x, z, include_features)
+            road_h = road_surface.height_at(x, z, include_features, y=y)
             if road_h is not None:
                 return float(road_h)
         return base
 
-    def get_contact_height(self, x, z, vx, vz, radius):
+    def get_contact_height(self, x, z, vx, vz, radius, y=None):
         """Height a tyre of ``radius`` rolling along ``(vx, vz)`` rests at."""
         road_surface = getattr(self, "road_surface", None)
         if road_surface is not None:
-            road_h = road_surface.contact_height(x, z, vx, vz, radius)
+            road_h = road_surface.contact_height(x, z, vx, vz, radius, y=y)
             if road_h is not None:
                 return float(road_h)
         return self._height_from_grid(x, z)
 
-    def get_normal(self, x, z):
+    def get_normal(self, x, z, y=None):
         dx = 0.1
         if x < dx or x > self.width - dx or z < dx or z > self.height - dx:
             return np.array([0.0, 1.0, 0.0])
         # The slope of the road itself: a pothole changes how far a wheel
         # drops, not which way the road pushes back.
-        dyx = self.get_height(x + dx, z, True, False) - self.get_height(x - dx, z, True, False)
-        dyz = self.get_height(x, z + dx, True, False) - self.get_height(x, z - dx, True, False)
+        dyx = self.get_height(x + dx, z, True, False, y) - self.get_height(x - dx, z, True, False, y)
+        dyz = self.get_height(x, z + dx, True, False, y) - self.get_height(x, z - dx, True, False, y)
         normal = np.array([-dyx / (2 * dx), 1, -dyz / (2 * dx)])
         norm = np.linalg.norm(normal)
         if norm == 0 or not np.isfinite(norm):
@@ -650,7 +658,9 @@ class Car:
             wheel.compression = 0.0
             return 0
         vel = self.body.vel
-        ground_h = self.terrain.get_contact_height(pos[0], pos[2], vel[0], vel[2], wheel.radius)
+        ground_h = self.terrain.get_contact_height(
+            pos[0], pos[2], vel[0], vel[2], wheel.radius, pos[1]
+        )
         raw_comp = ground_h + wheel.radius - pos[1]
         wheel.is_grounded = raw_comp > 0 and not self.is_upside_down
         compression = (
@@ -675,7 +685,7 @@ class Car:
         normal_f = max(0, spring_f + damper_f)
         if normal_f == 0:
             return 1
-        normal = self.terrain.get_normal(pos[0], pos[2])
+        normal = self.terrain.get_normal(pos[0], pos[2], pos[1])
         self.body.apply_force(normal * normal_f, pos)
         load = normal_f
         contact_vel = vel_at - normal * np.dot(vel_at, normal)
@@ -699,7 +709,11 @@ class Car:
         lat_v = np.dot(contact_vel, right)
         alpha = math.atan2(lat_v, abs(long_v) + 0.1)
         slip = (wheel.ang_vel * wheel.radius - long_v) / (abs(long_v) + 0.1)
-        is_static = self.brake > 0 and abs(long_v) < 0.3 and abs(wheel.ang_vel) < 0.1
+        # Braked wheels lock for good once the car has all but stopped.  A
+        # firm brake locks them from a walking pace; a light one lets the car
+        # roll on down to a crawl, so a gentle stop ends gently.
+        lock_speed = 0.03 + 0.27 * min(1.0, self.brake / 0.25) if self.brake > 0 else 0.0
+        is_static = self.brake > 0 and abs(long_v) < lock_speed and abs(wheel.ang_vel) < 0.1
         base_mu = self.terrain.get_friction(pos[0], pos[2])
         mu = (1.4 if is_static else 1.2) * base_mu
         width_factor = wheel.width / 0.2
@@ -747,7 +761,7 @@ class Car:
         base = self.brake_base_torque * (front_bias if wheel.is_front else (1 - front_bias))
         brake_t = -self.brake * base * brake_sign if brake_sign else 0
         friction_t = 0 if is_static else -long_f * wheel.radius
-        if self.brake > 0 and abs(long_v) < 0.3 and wheel.is_grounded:
+        if self.brake > 0 and abs(long_v) < lock_speed and wheel.is_grounded:
             wheel.ang_vel = 0
         else:
             extra_t = 0.0
@@ -825,7 +839,7 @@ class Car:
     def _handle_collisions(self):
         for point in self.collision_points:
             pos = self.body.pos + self.body.rot.rotate(point)
-            ground_h = self.terrain.get_height(pos[0], pos[2])
+            ground_h = self.terrain.get_height(pos[0], pos[2], y=pos[1] + 1.0)
             if pos[1] > ground_h:
                 continue
             normal = self.terrain.get_normal(pos[0], pos[2])

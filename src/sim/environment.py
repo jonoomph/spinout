@@ -32,6 +32,7 @@ from .roads.plan import (
     get_safe_start_position_and_rot,
 )
 from .roads.build import apply_plan, build_road_vertices, build_speed_sign_vertices
+from .roads.world import build_world
 from .colors import (
     ROAD_ASPHALT_COLOR,
     ROAD_CONCRETE_COLOR,
@@ -46,6 +47,7 @@ from .buildings import generate_buildings
 from .wind import WindSystem, WindSample
 from .control_api import DriverCommand, TelemetrySnapshot, VehicleState
 from .planner import PlannerPreviewer
+from .drive_line_view import build_line_vertices
 
 if TYPE_CHECKING:  # pragma: no cover - imported for type checking only
     from src.controllers.controller import BaseController
@@ -83,28 +85,6 @@ DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 
 # ---------------------------------------------------------------------------
 # Simple Gym-style environment ------------------------------------------------
-
-
-# Driving line colour by distance from the road line [m]: on target is green,
-# then it fades through yellow and orange to red the further off it is.
-_DRIVING_LINE_COLORS = (
-    (0.25, (0.0, 1.0, 0.0)),
-    (1.0, (1.0, 0.92, 0.0)),
-    (2.5, (1.0, 0.5, 0.0)),
-    (5.0, (1.0, 0.05, 0.05)),
-)
-
-
-def _driving_line_color(offset: float) -> Tuple[float, float, float, float]:
-    distance = abs(offset)
-    stops = _DRIVING_LINE_COLORS
-    if distance <= stops[0][0]:
-        return (*stops[0][1], 1.0)
-    for (d0, c0), (d1, c1) in zip(stops[:-1], stops[1:]):
-        if distance <= d1:
-            t = (distance - d0) / (d1 - d0)
-            return (*(a + (b - a) * t for a, b in zip(c0, c1)), 1.0)
-    return (*stops[-1][1], 1.0)
 
 
 # The OpenGL window created by ``Environment.init_renderer`` and its flags.
@@ -250,6 +230,7 @@ class Environment:
         self.terrain: Optional[Terrain] = None
         self.car: Optional[Car] = None
         self.rp = None
+        self.world = None
         self.skidmarks = SkidMarkSystem()
         self.wind_system: Optional[WindSystem] = None
         self.wind_sample: Optional[WindSample] = None
@@ -345,6 +326,7 @@ class Environment:
             roll_lataccel=roll_lat,
             yaw=yaw,
             yaw_rate=yaw_rate,
+            pitch=float(math.asin(max(-1.0, min(1.0, float(fwd[1]))))),
             position=(float(pos[0]), float(pos[1]), float(pos[2])),
             velocity=(float(vel[0]), float(vel[1]), float(vel[2])),
         )
@@ -410,6 +392,7 @@ class Environment:
                 color=[0.2, 0.2, 0.2, 1.0],
             )
             self.terrain.heights[:] = 0
+            self.world = None
             rp = None
             self.plan = {}
             self._planner.set_plan(None, None, None)
@@ -456,32 +439,29 @@ class Environment:
 
             weather_mod = WEATHER_MODIFIERS[self.weather]
             t = TERRAIN_TYPES[self.terrain_type]
-            self.terrain = Terrain(
-                res=120,
+            self._set_status(0.5, "Laying roads...")
+            # ``world`` in the config picks the layout ("country", "crossroad",
+            # "interchange" or "town"); left out, the seed decides.
+            self.world = build_world(
+                self.rng,
+                template=self.cfg.get("world"),
+                road_type=self.road_type,
+                road_friction=ROAD_TYPES[self.road_type]["friction"] * weather_mod,
+                road_color=ROAD_TYPES[self.road_type]["color"],
+                skirt_color=t["color"],
                 terrain_type=self.terrain_type,
                 color=t["color"],
                 friction=t["friction"] * weather_mod,
             )
-
-            rp, plan = generate_plan(
-                self.terrain,
-                rng=self.rng,
-                road_type=self.road_type,
-                weather=self.weather,
-                terrain_type=self.terrain_type,
-                road_color=ROAD_TYPES[self.road_type]["color"],
-                skirt_color=self.terrain.color,
-                road_friction=ROAD_TYPES[self.road_type]["friction"] * weather_mod,
-            )
-            self._set_status(0.5, "Laying roads...")
-            apply_plan(self.terrain, rp, plan, rng=self.rng)
-            self.plan = plan
+            self.terrain = self.world.terrain
+            self.plan = self.world.plan
+            rp = self.world.route.drive_line
             self._planner.set_plan(
                 self.plan.get("drive_line"),
                 self.plan.get("speed_limits"),
                 self.plan,
             )
-            self.buildings = generate_buildings(self.terrain, rp, plan, rng=self.rng)
+            self.buildings = self.world.buildings
             self.wind_system = WindSystem(
                 self.rng,
                 self.weather,
@@ -586,6 +566,8 @@ class Environment:
 
         if self.plan:
             self.plan["skirt_color"] = list(map(float, t["color"]))
+            if getattr(self, "world", None) is not None:
+                self.world._meshes = None
             if getattr(self, "render_ctx", None):
                 self._build_road_layers()
 
@@ -883,41 +865,210 @@ class Environment:
         s_now = float(projection[0])
         # Start at the front bumper so the line leads the car.
         nose = 0.5 * float(getattr(self.car, "wheelbase_m", 2.7)) + self._DRIVING_LINE_NOSE_M
-        points = self._planner.driving_line_points(
+        raw = self._planner.driving_line_points(
             s_now + nose,
             s_now + self._DRIVING_LINE_AHEAD_M,
             DRIVE_LINE_STEP,
         )
-        if len(points) < 2:
+        if len(raw) < 2:
             return np.zeros(0, dtype="f4")
-        half = 0.5 * DRIVE_LINE_WIDTH
-        edges = []
-        for x, z, nx, nz, offset in points:
-            y = float(self.terrain.get_height(x, z)) + DRIVE_LINE_HEIGHT
-            edges.append(
-                (
-                    (x + nx * half, y, z + nz * half),
-                    (x - nx * half, y, z - nz * half),
-                    _driving_line_color(offset),
-                )
-            )
-        verts: list[float] = []
-        for (left0, right0, col0), (left1, right1, col1) in zip(edges[:-1], edges[1:]):
-            for corner, color in (
-                (left0, col0), (right0, col0), (left1, col1),
-                (left1, col1), (right0, col0), (right1, col1),
-            ):
-                verts.extend(corner)
-                verts.extend(color)
-        return np.array(verts, dtype="f4")
+        speed_plan = self._planner.speed
+        start = max(float(self._planner.s[0]), s_now + nose)
+        stations = [start + i * DRIVE_LINE_STEP for i in range(len(raw))]
+        if speed_plan.profile.empty:
+            accels = [0.0] * len(stations)
+        else:
+            accels = speed_plan.profile.accel_at(np.array(stations)).tolist()
+        setback = float(self._planner.config.stop_setback_m)
+        bars = []
+        for stop in self._planner.stops:
+            if stop.cleared or stop.kind == "end":
+                continue
+            kind = "stop"
+            if stop.kind == "signal" and stop.state_fn is not None:
+                kind = stop.state_fn(self.time)
+                if kind == "green":
+                    continue
+            bars.append((stop.s + setback, kind))
+        terrain = self.terrain
+        route = self.world.route if getattr(self, "world", None) is not None else None
+        if route is None:
+            def height(x, z):
+                return float(terrain.get_height(x, z))
+        else:
+            # On a bridge the line belongs to the road the route is on, not the
+            # one underneath: look for the surface near the route's own height.
+            tree = self._route_tree()
+
+            def height(x, z):
+                _, i = tree.query((x, z))
+                return float(terrain.get_height(x, z, y=float(route.height[i]) + 1.0))
+        return build_line_vertices(
+            stations,
+            [(x, z, nx, nz) for x, z, nx, nz, _ in raw],
+            accels,
+            height,
+            width=DRIVE_LINE_WIDTH,
+            lift=DRIVE_LINE_HEIGHT,
+            stop_bars=bars,
+            offsets=[p[4] for p in raw],
+            surface=self._line_surface(),
+        )
+
+    _LINE_SURFACE_LATERALS = (-2.25, -1.5, -0.75, 0.0, 0.75, 1.5, 2.25)
+
+    def _line_surface(self):
+        """Fast ground height near the road line: ``f(station, metres left) -> height or None``.
+
+        Looking the ground up for every point of the driving line each frame
+        is slow, and the ground under the route does not change, so it is
+        sampled once per route into a table (stations by lateral offsets).
+        """
+        planner = self._planner
+        positions = planner.positions
+        cached = getattr(self, "_line_surface_cache", None)
+        if cached is not None and cached[0] is positions and cached[1] is self.terrain:
+            return cached[2]
+        fn = None
+        if positions.shape[0] >= 2:
+            s_all = np.asarray(planner.s, dtype=float)
+            # About every 2 m is plenty: roads are smooth along their length.
+            keep = [0]
+            for i in range(1, len(s_all)):
+                if s_all[i] - s_all[keep[-1]] >= 2.0 or i == len(s_all) - 1:
+                    keep.append(i)
+            s_tab = s_all[keep]
+            if len(s_tab) >= 2 and np.all(np.diff(s_tab) > 0.0):
+                pts = np.asarray(positions, dtype=float)[keep]
+                tangents = np.array([planner._tangent_at(float(s)) for s in s_tab])
+                normals = np.column_stack([-tangents[:, 1], tangents[:, 0]])
+                route = self.world.route if getattr(self, "world", None) is not None else None
+                hint = None
+                if route is not None:
+                    _, near = self._route_tree().query(pts)
+                    hint = np.asarray(route.height, dtype=float)[near] + 1.0
+                lats = self._LINE_SURFACE_LATERALS
+                terrain = self.terrain
+                table = []
+                for i in range(len(s_tab)):
+                    row = []
+                    for lat in lats:
+                        x, z = pts[i] + normals[i] * lat
+                        if hint is None:
+                            row.append(float(terrain.get_height(x, z)))
+                        else:
+                            row.append(float(terrain.get_height(x, z, y=float(hint[i]))))
+                    table.append(row)
+                # Off the edge of a road's mesh the height can be undefined:
+                # use the height under the line itself there.
+                grid = np.asarray(table, dtype=float)
+                mid = grid[:, len(lats) // 2].copy()
+                good = np.isfinite(mid)
+                if good.any() and not good.all():
+                    mid[~good] = np.interp(s_tab[~good], s_tab[good], mid[good])
+                grid = np.where(np.isfinite(grid), grid, mid[:, None])
+                table = grid.tolist()
+                if np.all(np.isfinite(grid)):
+                    stations = s_tab.tolist()
+                    lat0, lat_step, last = lats[0], lats[1] - lats[0], len(lats) - 1
+                    s_first, s_last, top = stations[0], stations[-1], len(stations) - 2
+                    from bisect import bisect_right
+
+                    def fn(s, lateral):
+                        u = (lateral - lat0) / lat_step
+                        if u < 0.0 or u > last or s < s_first or s > s_last:
+                            return None
+                        i = min(bisect_right(stations, s) - 1, top)
+                        t = (s - stations[i]) / (stations[i + 1] - stations[i])
+                        k = min(int(u), last - 1)
+                        f = u - k
+                        a, b = table[i], table[i + 1]
+                        low = a[k] + (a[k + 1] - a[k]) * f
+                        return low + (b[k] + (b[k + 1] - b[k]) * f - low) * t
+        self._line_surface_cache = (positions, self.terrain, fn)
+        return fn
+
+    def _plan_hud(self) -> Optional[str]:
+        """One line for the HUD: the planned speed and what the plan is slowing for."""
+        planner = self._planner
+        if planner.s.size < 2 or planner.speed.profile.empty:
+            return None
+        target = self._telemetry.target if self._telemetry is not None else None
+        if target is None:
+            return None
+        parts = [f"Plan: {target.speed * 2.23694:.0f} mph"]
+        status = planner.speed.status
+        names = {"stop_sign": "stop sign", "signal": "signal", "end": "end of route"}
+        if status.phase == "stopped":
+            what = names.get(status.stop_kind, "stop")
+            wait = f" {status.wait_remaining:.0f}s" if status.wait_remaining > 0.2 else ""
+            parts.append(f"stopped at {what}{wait}")
+        elif status.stop_kind and math.isfinite(status.stop_distance) and status.stop_distance < 150.0:
+            what = names.get(status.stop_kind, "stop")
+            if status.stop_kind == "signal" and status.signal_state:
+                what = f"{status.signal_state} signal"
+            verb = "stopping for" if status.phase == "braking" else "approaching"
+            if status.stop_kind == "signal" and status.signal_state == "green":
+                verb = "approaching"
+            parts.append(f"{verb} {what} in {status.stop_distance:.0f} m")
+        elif status.phase == "braking":
+            parts.append("slowing")
+        elif status.phase == "accelerating":
+            parts.append("speeding up")
+        route = self.world.route if getattr(self, "world", None) is not None else None
+        projection = planner._last_projection
+        if route is not None and projection is not None:
+            ahead = [m for m in route.maneuvers if 0.0 < m["s"] - projection[0] < 250.0 and m["kind"] != "straight"]
+            if ahead:
+                label = {"left": "turn left", "right": "turn right", "exit": "take the exit", "merge": "merge"}
+                parts.append(f"next: {label.get(ahead[0]['kind'], ahead[0]['kind'])} in {ahead[0]['s'] - projection[0]:.0f} m")
+        return "  |  ".join(parts)
+
+    _SIGN_DRAW_DISTANCE_M = 260.0
+
+    def _signs_in_view(self):
+        """Sign faces worth drawing: near enough to read, and not behind the camera."""
+        boards = self.sign_billboards
+        if not boards:
+            return boards
+        centres = getattr(self, "_sign_centres", None)
+        if centres is None or centres[0] is not boards:
+            furniture = getattr(getattr(self, "world", None), "furniture", None)
+            signs = getattr(furniture, "signs", None)
+            if signs is None or len(signs) != len(boards):
+                self._sign_centres = (boards, None)
+                return boards
+            centres = (boards, np.array([s.position for s in signs], dtype=float))
+            self._sign_centres = centres
+        if centres[1] is None:
+            return boards
+        rc = self.render_ctx
+        rel = centres[1] - np.asarray(rc.camera_pos, dtype=float)[:3]
+        near = np.einsum("ij,ij->i", rel, rel) < self._SIGN_DRAW_DISTANCE_M ** 2
+        forward = getattr(rc, "camera_forward", None)
+        if forward is not None:
+            near &= rel @ np.asarray(forward, dtype=float)[:3] > -6.0
+        return [boards[i] for i in np.flatnonzero(near)]
+
+    def _route_tree(self):
+        route = self.world.route
+        cached = getattr(self, "_route_tree_cache", None)
+        if cached is None or cached[0] is not route:
+            from scipy.spatial import cKDTree
+
+            cached = (route, cKDTree(route.points))
+            self._route_tree_cache = cached
+        return cached[1]
 
     def _render_driving_line(self, mvp) -> None:
         verts = self._driving_line_vertices()
         if verts.size == 0:
             return
         rc = self.render_ctx
+        # Ribbon, plus room for chevrons (two quads each) and stop bars.
         capacity = int(
             self._DRIVING_LINE_AHEAD_M / DRIVE_LINE_STEP + 2
+            + 2 * self._DRIVING_LINE_AHEAD_M / 2.5 + 16
         ) * 6 * 7 * 4
         if getattr(rc, "driving_line_vao", None) is None:
             rc.driving_line_vbo = rc.ctx.buffer(reserve=capacity, dynamic=True)
@@ -942,6 +1093,34 @@ class Environment:
                 pass
         self.road_layers = {}
 
+    def _release_furniture(self) -> None:
+        """Free the GPU buffers of signs and signals from the previous world."""
+        for item in getattr(self, "_furniture_buffers", []):
+            try:
+                item.release()
+            except Exception:
+                pass
+        self._furniture_buffers = []
+        self.signal_vao = None
+        self.lamp_vao = None
+        self.lamp_vbo = None
+
+    def _render_signals(self, mvp) -> None:
+        """Signal heads, and their lamps as they show right now."""
+        if getattr(self, "signal_vao", None) is not None:
+            self.render_ctx.render_lit_mesh(self.signal_vao, mvp)
+        if getattr(self, "lamp_vao", None) is None:
+            return
+        furniture = self.world.furniture
+        # Lamps only change a few times a minute: rebuild them when they do.
+        states = tuple(
+            furniture.programs[head.junction].state(head.group, self.time) for head in furniture.heads
+        )
+        if states != self._lamp_states:
+            self._lamp_states = states
+            self.lamp_vbo.write(furniture.lamp_vertices(self.time).tobytes())
+        self.render_ctx.render_signs(self.lamp_vao, mvp)
+
     def _build_road_layers(self) -> None:
         if not getattr(self, "render_ctx", None):
             return
@@ -949,7 +1128,10 @@ class Environment:
         if self.rp is None or not self.plan:
             return
 
-        road_layers = build_road_vertices(self.terrain, self.rp, **self.plan)
+        if getattr(self, "world", None) is not None:
+            road_layers = self.world.road_vertices()
+        else:
+            road_layers = build_road_vertices(self.terrain, self.rp, **self.plan)
 
         def _store_layer(name: str, verts: np.ndarray, noise: float = 0.0):
             if verts.size == 0:
@@ -976,6 +1158,14 @@ class Environment:
             self.road_layers["relief"] = (vao, vbo, self.render_ctx.road_noise)
         _store_layer("lines", road_layers.get("lines", np.zeros(0, dtype="f4")), 0.0)
         _store_layer("driveline", road_layers.get("driveline", np.zeros(0, dtype="f4")), 0.0)
+        structures = road_layers.get("structures", np.zeros(0, dtype="f4"))
+        if structures.size:
+            # Bridges and tunnels: lit like buildings.
+            vbo = self.render_ctx.ctx.buffer(structures.tobytes())
+            vao = self.render_ctx.ctx.vertex_array(
+                self.render_ctx.prog_lit, [(vbo, "3f 3f 4f", "in_vert", "in_normal", "in_color")]
+            )
+            self.road_layers["structures"] = (vao, vbo, 0.0)
 
     def init_renderer(self) -> None:
         """Initialise pygame and GPU resources if ``mode`` is ``eval``.
@@ -1064,36 +1254,54 @@ class Environment:
 
         # Roads (if any)
         self._build_road_layers()
-        if self.rp is not None and self.plan:
-            posts, billboards = build_speed_sign_vertices(
-                self.terrain,
-                self.rp,
-                self.plan["lane_width"],
-                self.plan["lanes"],
-                self.plan["shoulder"],
-                self.plan.get("speed_limits"),
-            )
-            if len(posts):
-                self.sign_post_vbo = self.render_ctx.ctx.buffer(posts.tobytes())
-                self.sign_post_vao = self.render_ctx.ctx.vertex_array(
+        self._release_furniture()
+        self.sign_post_vao = None
+        self.sign_billboards = []
+        world = getattr(self, "world", None)
+        if world is None:
+            self.road_layers = {} if self.rp is None else self.road_layers
+        else:
+            from .signs.build import generate_sign
+
+            furniture = world.furniture
+            ctx = self.render_ctx.ctx
+            if len(furniture.posts):
+                self.sign_post_vbo = ctx.buffer(furniture.posts.tobytes())
+                self.sign_post_vao = ctx.vertex_array(
                     self.render_ctx.prog, self.sign_post_vbo, "in_vert", "in_color"
                 )
-            else:
-                self.sign_post_vao = None
-            self.sign_billboards = []
-            for bb in billboards:
-                img = generate_speed_limit_sign(bb["speed"])
-                tex = self.render_ctx.ctx.texture(img.size, 4, img.tobytes())
-                tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
-                vbo = self.render_ctx.ctx.buffer(bb["verts"].tobytes())
-                vao = self.render_ctx.ctx.vertex_array(
-                    self.render_ctx.prog_tex, vbo, "in_vert", "in_tex"
-                )
+            # Each world draws its own set of looks (clean, faded, scratched,
+            # sprayed) for each kind of sign; a handful of signs share a face
+            # so that loading stays quick.
+            textures = {}
+            for sign in furniture.signs:
+                key = (sign.kind, world.look_seed + sign.seed % 8, sign.text)
+                tex = textures.get(key)
+                if tex is None:
+                    img = generate_sign(
+                        sign.kind, seed=key[1], text=sign.text, sign_set=world.convention.sign_set
+                    ).convert("RGBA")
+                    tex = ctx.texture(img.size, 4, img.tobytes())
+                    tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+                    textures[key] = tex
+                vbo = ctx.buffer(sign.verts.tobytes())
+                vao = ctx.vertex_array(self.render_ctx.prog_tex, vbo, "in_vert", "in_tex")
                 self.sign_billboards.append((vao, tex))
-        else:
-            self.road_layers = {}
-            self.sign_post_vao = None
-            self.sign_billboards = []
+                self._furniture_buffers.append(vbo)
+            self._furniture_buffers.extend(textures.values())
+            if len(furniture.signal_static):
+                vbo = ctx.buffer(furniture.signal_static.tobytes())
+                self.signal_vao = ctx.vertex_array(
+                    self.render_ctx.prog_lit, [(vbo, "3f 3f 4f", "in_vert", "in_normal", "in_color")]
+                )
+                self._furniture_buffers.append(vbo)
+            lamps = furniture.lamp_vertices(self.time)
+            if len(lamps):
+                self.lamp_vbo = ctx.buffer(lamps.tobytes(), dynamic=True)
+                self.lamp_vao = ctx.vertex_array(
+                    self.render_ctx.prog, self.lamp_vbo, "in_vert", "in_color"
+                )
+                self._lamp_states = None
 
         building_data = getattr(self, "buildings", None)
         if building_data and building_data.get("vertices") is not None:
@@ -1195,10 +1403,13 @@ class Environment:
         skid_vertices = self.skidmarks.get_vertices()
         if skid_vertices.size:
             self.render_ctx.render_skid_marks(skid_vertices, mvp)
+        structures = self.road_layers.get("structures")
+        if structures:
+            self.render_ctx.render_lit_mesh(structures[0], mvp)
+        self._render_signals(mvp)
         if self.sign_post_vao is not None:
             self.render_ctx.render_signs(self.sign_post_vao, mvp)
-        for vao, tex in self.sign_billboards:
-            self.render_ctx.render_billboard(vao, tex, mvp)
+        self.render_ctx.render_billboards(self._signs_in_view(), mvp)
         if getattr(self, "building_vao", None) is not None:
             self.render_ctx.render_lit_mesh(self.building_vao, mvp, noise_scale=getattr(self, "building_noise", 0.0))
 
@@ -1264,6 +1475,7 @@ class Environment:
             scene_top_cardinal=top_card,
             sun_azimuth_deg=sun_az,
             heading_deg=heading_deg,
+            plan_info=self._plan_hud(),
         )
         self.render_ctx.render_hud(self.hud_surf, dirty_rects)
         pygame.display.flip()
@@ -1358,6 +1570,21 @@ class Environment:
             -state_now.v_ego * state_now.yaw_rate,
             hold=following and not resuming,
         )
+        # Speed plan: held steady while a controller follows it with the
+        # pedals, otherwise re-drawn from the car's own speed.
+        speed_following = (
+            following
+            and bool(getattr(self._controller, "controls_speed", False))
+            and manual_cmd.throttle <= 0.02
+            and manual_cmd.brake <= 0.02
+        )
+        self._planner.update_speed_plan(
+            self.car.body.pos,
+            state_now.v_ego,
+            state_now.long_accel,
+            self.time,
+            following=speed_following,
+        )
         telemetry_before = self._build_snapshot(
             self._prev_velocity,
             preview_hz=controller_preview,
@@ -1413,6 +1640,13 @@ class Environment:
             self.wind_sample = self.wind_system.update(self.dt)
             if self.car is not None:
                 self.car.set_wind(self.wind_sample.vector)
+                ctx_r = getattr(self, "render_ctx", None)
+                if ctx_r is not None:
+                    # Clouds drift with the wind (the pattern moves against its offset).
+                    wv = np.asarray(self.wind_sample.vector, dtype=float)
+                    speed = float(np.hypot(wv[0], wv[-1]))
+                    scale = (0.6 + 0.12 * speed) / max(speed, 1e-6)
+                    ctx_r.cloud_wind = (-wv[0] * scale, -wv[-1] * scale)
         else:
             if self.car is not None:
                 self.car.set_wind(None)

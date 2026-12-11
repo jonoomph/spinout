@@ -10,6 +10,7 @@ import numpy as np
 
 from .control_api import FuturePreview, PlannerTarget
 from .merge_path import MergeLimits, MergePath
+from .speed_plan import ComfortLimits, SpeedPlanner, StopPoint, curve_speed_cap
 
 _MPH_TO_MPS = 0.44704
 
@@ -29,6 +30,13 @@ class PlannerConfig:
     horizon_seconds: float = 5.0
     sample_spacing_m: float = 0.25
     spline_tension: float = 0.0
+    # Spacing of the speed plan's stations, and how far before a stop line
+    # the centre of the car comes to rest (half a car plus a small gap).
+    speed_grid_m: float = 1.0
+    stop_setback_m: float = 2.9
+    # Curvature for the speed cap is measured over this much road, so a
+    # single kinked sample does not slow the car down.
+    curve_window_m: float = 6.0
 
 
 class PlannerPreviewer:
@@ -48,6 +56,11 @@ class PlannerPreviewer:
         self.merge_limits = MergeLimits()
         self._merge: MergePath | None = None
         self._merge_start_s: float = 0.0
+        self.comfort = ComfortLimits()
+        self.speed = SpeedPlanner(self.comfort)
+        self.stops: List[StopPoint] = []
+        self._time: float = 0.0
+        self._following_speed: bool = False
 
     def set_plan(
         self,
@@ -65,6 +78,8 @@ class PlannerPreviewer:
             self.plan_meta = {}
             self._last_projection = None
             self._last_index = None
+            self.stops = []
+            self.speed = SpeedPlanner(self.comfort)
             return
         pts = np.array([[p[0], p[1]] for p in drive_line], dtype=float)
         if pts.ndim != 2 or pts.shape[0] < 2:
@@ -82,6 +97,83 @@ class PlannerPreviewer:
         self._last_projection = None
         self._last_index = None
         self._merge = None
+        self._build_speed_route()
+
+    # ------------------------------------------------------------------
+    # Speed plan
+
+    def _build_speed_route(self) -> None:
+        """Speed cap and stop points along the driving line."""
+        total = float(self.s[-1])
+        step = max(float(self.config.speed_grid_m), 0.1)
+        grid = np.arange(0.0, total + step, step)
+        grid[-1] = min(grid[-1], total)
+        grid = np.unique(np.clip(grid, 0.0, total))
+        limit = np.array([self._speed_limit_at(float(s)) for s in grid], dtype=float)
+        cap = limit * float(self.comfort.limit_factor)
+        # Curvature from the change of heading over a few metres of road.
+        if len(grid) >= 3:
+            half = 0.5 * float(self.config.curve_window_m)
+            ahead = np.clip(grid + half, 0.0, total)
+            behind = np.clip(grid - half, 0.0, total)
+            # Heading of the line at both ends of the window, from its tangent.
+            ts = self.s[: len(self.tangents)]
+            h_out = np.arctan2(
+                np.interp(ahead, ts, self.tangents[:, 0]), np.interp(ahead, ts, self.tangents[:, 1])
+            )
+            h_in = np.arctan2(
+                np.interp(behind, ts, self.tangents[:, 0]), np.interp(behind, ts, self.tangents[:, 1])
+            )
+            turn = (h_out - h_in + np.pi) % (2.0 * np.pi) - np.pi
+            kappa = turn / np.maximum(ahead - behind, 1e-6)
+            cap = np.minimum(cap, curve_speed_cap(kappa, self.comfort.lat_accel))
+        self.speed_grid = grid
+        self.speed_cap = cap
+        self.stops = []
+        setback = float(self.config.stop_setback_m)
+        for raw in self.plan_meta.get("stops") or ():
+            if isinstance(raw, StopPoint):
+                self.stops.append(raw)
+                continue
+            self.stops.append(
+                StopPoint(
+                    s=max(float(raw["s"]) - float(raw.get("setback", setback)), 0.0),
+                    kind=str(raw.get("kind", "stop_sign")),
+                    dwell=float(raw.get("dwell", 1.5)),
+                    state_fn=raw.get("state_fn"),
+                    ref=raw.get("ref"),
+                )
+            )
+        self.speed = SpeedPlanner(self.comfort)
+        self.speed.set_route(grid, cap, self.stops)
+
+    def update_speed_plan(
+        self,
+        position: Sequence[float],
+        speed: float,
+        accel: float,
+        time: float,
+        *,
+        following: bool,
+    ) -> None:
+        """Keep the speed plan current.
+
+        ``following`` says whether a controller is tracking the plan's speed.
+        If so the plan is held steady; otherwise it is re-drawn from the car's
+        own speed a few times a second, so it always shows the comfortable way
+        on from wherever the driver has taken the car.
+        """
+        self._time = float(time)
+        self._following_speed = bool(following)
+        if self.positions.shape[0] < 2 or not self.speed.ready:
+            return
+        s_now, lateral_error, path_heading = self._project(position)
+        self._last_projection = (s_now, lateral_error, path_heading)
+        self.speed.update(s_now, speed, accel, self._time, following=following)
+
+    def plan_speed_at(self, s_value: float) -> Tuple[float, float]:
+        """Planned ``(speed, acceleration)`` at a station of the driving line."""
+        return self.speed.target(s_value)
 
     # ------------------------------------------------------------------
 
@@ -105,31 +197,33 @@ class PlannerPreviewer:
 
         s_now, lateral_error, path_heading = self._project(position)
         self._last_projection = (s_now, lateral_error, path_heading)
+        if self.speed.profile.empty:
+            self.speed.update(s_now, speed, 0.0, self._time, following=self._following_speed)
+        profile = self.speed.profile
+        times = profile.time_at(self.speed.plan_station(s_now)) + np.arange(steps) * dt
+        s_plan, v_plan, a_plan = profile.sample_time(times)
+        s_plan = np.maximum(s_plan, s_now)
+        if steps:
+            # The first sample is the car's own station.
+            s_plan[0] = s_now
+        curv_list: list[float] = []
         lat_list: list[float] = []
         roll_lat_list: list[float] = []
-        speed_list: list[float] = []
-        long_list: list[float] = []
-        prev_speed = float(speed)
-        cur_s = s_now
-        for _ in range(steps):
-            target_speed = self._speed_limit_at(cur_s)
+        for cur_s, target_speed in zip(s_plan.tolist(), v_plan.tolist()):
             # Curvature of the driving line: the road plus the merge back to it.
             kappa = self._curvature_at(cur_s) + self.merge_at(cur_s)[2]
-            lat = target_speed * target_speed * kappa
-            lat_list.append(float(lat))
+            curv_list.append(float(kappa))
+            lat_list.append(float(target_speed * target_speed * kappa))
             roll_lat_list.append(float(self._road_roll_lataccel_at(cur_s)))
-            speed_list.append(float(target_speed))
-            long_accel = (target_speed - prev_speed) * hz
-            long_list.append(float(long_accel))
-            prev_speed = target_speed
-            cur_s += max(target_speed, 0.0) * dt
 
         return FuturePreview(
             lat_accel=tuple(lat_list),
             roll_lataccel=tuple(roll_lat_list),
-            speed=tuple(speed_list),
-            long_accel=tuple(long_list),
+            speed=tuple(float(v) for v in v_plan),
+            long_accel=tuple(float(a) for a in a_plan),
             dt=dt,
+            curvature=tuple(curv_list),
+            distance=tuple(float(d) for d in (s_plan - s_now)),
         )
 
     def immediate_target(
@@ -150,7 +244,12 @@ class PlannerPreviewer:
             # The driving line sits ``offset`` to the left of the road line and
             # veers left of it by ``atan(slope)``.
             offset, slope, _ = self.merge_at(s_now)
+            status = self.speed.status
             return PlannerTarget(
+                curvature=preview.curvature[0] if preview.curvature else 0.0,
+                stop_distance=float(status.stop_distance),
+                stop_kind=status.stop_kind or "",
+                signal_state=status.signal_state or "",
                 speed=preview.speed[0],
                 lat_accel=preview.lat_accel[0] if preview.lat_accel else 0.0,
                 long_accel=preview.long_accel[0] if preview.long_accel else 0.0,
@@ -184,17 +283,44 @@ class PlannerPreviewer:
             return []
         lo = max(float(self.s[0]), s_from)
         hi = min(float(self.s[-1]), s_to)
-        points: List[Tuple[float, float, float, float, float]] = []
+        stations = []
         s_value = lo
         while s_value <= hi:
-            point, tangent, _ = self._sample_path(s_value)
-            nx, nz = -float(tangent[1]), float(tangent[0])
-            offset = self.merge_at(s_value)[0]
-            points.append(
-                (float(point[0]) + nx * offset, float(point[1]) + nz * offset, nx, nz, float(offset))
-            )
+            stations.append(s_value)
             s_value += step
-        return points
+        if not stations:
+            return []
+        if self.positions.shape[0] < 2 or self.tangents.shape[0] == 0:
+            return [self._line_point(s) for s in stations]
+        # All the samples at once: this runs every frame for the drawn line.
+        sv = np.asarray(stations, dtype=float)
+        hi_i = np.clip(np.searchsorted(self.s, sv, side="right"), 1, self.s.size - 1)
+        lo_i = hi_i - 1
+        span = self.s[hi_i] - self.s[lo_i]
+        flat = span <= 0.0
+        frac = np.where(flat, 0.0, (sv - self.s[lo_i]) / np.where(flat, 1.0, span))[:, None]
+        pos = self.positions[lo_i] + (self.positions[hi_i] - self.positions[lo_i]) * frac
+        tan = (1.0 - frac) * self.tangents[lo_i] + frac * self.tangents[hi_i]
+        tan[flat] = self.tangents[hi_i][flat]
+        norm = np.hypot(tan[:, 0], tan[:, 1])
+        weak = norm < 1e-9
+        if weak.any():
+            tan[weak] = self.tangents[hi_i][weak]
+            norm[weak] = 1.0
+        tan = tan / norm[:, None]
+        nx, nz = -tan[:, 1], tan[:, 0]
+        if self._merge is None:
+            off = np.zeros(len(sv))
+        else:
+            off = np.array([self.merge_at(s)[0] for s in stations], dtype=float)
+        out = np.column_stack([pos[:, 0] + nx * off, pos[:, 1] + nz * off, nx, nz, off])
+        return [tuple(row) for row in out.tolist()]
+
+    def _line_point(self, s_value: float) -> Tuple[float, float, float, float, float]:
+        point, tangent, _ = self._sample_path(s_value)
+        nx, nz = -float(tangent[1]), float(tangent[0])
+        offset = self.merge_at(s_value)[0]
+        return (float(point[0]) + nx * offset, float(point[1]) + nz * offset, nx, nz, float(offset))
 
     def clear_merge(self) -> None:
         self._merge = None

@@ -8,10 +8,12 @@ helper.  The script is intentionally small – all simulation details live in
 ``environment.py``.
 """
 
+import os
+
 import pygame
 
 from src import splash
-from src.controllers.pid import PIDSteeringController
+from src.controllers.pid import PIDDriveController
 from src.sim.control_api import DriverCommand
 from src.sim.controls import (
     get_controls,
@@ -27,7 +29,21 @@ DEFAULT_GAME_ENV_CFG = {
 }
 
 
+def _prefer_native_display() -> None:
+    """Under Wayland, open the window natively rather than through XWayland.
+
+    Through XWayland the window can be given a software OpenGL renderer
+    (llvmpipe), which draws on the CPU at a few frames a second.  SDL falls
+    back to X11 by itself where Wayland is not available.
+    """
+    if os.environ.get("SDL_VIDEODRIVER"):
+        return
+    if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        os.environ["SDL_VIDEODRIVER"] = "wayland,x11"
+
+
 def main() -> None:
+    _prefer_native_display()
     pygame.init()
     display_info = pygame.display.Info()
     width, height = display_info.current_w, display_info.current_h
@@ -40,7 +56,10 @@ def main() -> None:
     # A wheel or stick reports its real position; a keyboard ramps from zero.
     env.manual_override_absolute = has_joystick()
 
-    controller = PIDSteeringController()
+    # S hands the car over: the controller steers and follows the speed plan
+    # (slowing for bends, stopping at signs and signals).  The pedals still
+    # override it while pressed.
+    controller = PIDDriveController()
     controller.attach(env)
     env.attach_controller(controller)
     auto_steer_enabled = False
@@ -56,7 +75,7 @@ def main() -> None:
                 if event.key == pygame.K_s:
                     auto_steer_enabled = controller.toggle()
                     status = "enabled" if auto_steer_enabled else "disabled"
-                    print(f"Auto-steer {status}")
+                    print(f"Auto-drive {status}")
 
         keys = pygame.key.get_pressed()
         steer, accel, brake, _ = get_controls(keys)

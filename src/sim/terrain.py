@@ -62,6 +62,28 @@ def build_terrain_vertices(terrain):
     return vertices.astype('f4')
 
 
+def _ground_shade(x, z):
+    """Brightness factor for ground at ``x, z``: smooth patches plus a fine grain.
+
+    A fixed function of position, so the same world always looks the same.
+    """
+    def lattice(ix, iz):
+        v = np.sin(ix * 127.1 + iz * 311.7) * 43758.5453
+        return v - np.floor(v)
+
+    def smooth(scale):
+        u, v = x / scale, z / scale
+        iu, iv = np.floor(u), np.floor(v)
+        fu, fv = u - iu, v - iv
+        fu, fv = fu * fu * (3 - 2 * fu), fv * fv * (3 - 2 * fv)
+        a, b = lattice(iu, iv), lattice(iu + 1, iv)
+        c, d = lattice(iu, iv + 1), lattice(iu + 1, iv + 1)
+        return (a * (1 - fu) + b * fu) * (1 - fv) + (c * (1 - fu) + d * fu) * fv
+
+    grain = lattice(np.floor(x * 3.1), np.floor(z * 3.1) + 57.0)
+    return 0.86 + 0.16 * smooth(55.0) + 0.10 * smooth(13.0) + 0.05 * grain
+
+
 def build_terrain_triangles(terrain):
     """Vectorized and efficient mesh builder, matching original output shapes."""
     res_x = terrain.res_x
@@ -75,6 +97,11 @@ def build_terrain_triangles(terrain):
     I, J = np.meshgrid(np.arange(res_x - 1), np.arange(res_z - 1), indexing='ij')
     I = I.ravel()
     J = J.ravel()
+    # Cells left out of the mesh (a tunnel mouth).
+    holes = getattr(terrain, "hole_mask", None)
+    if holes is not None:
+        keep = ~np.asarray(holes, dtype=bool)[I, J]
+        I, J = I[keep], J[keep]
 
     # Get all quad corners
     x1 = I * csx
@@ -97,11 +124,15 @@ def build_terrain_triangles(terrain):
     tri2 = np.stack([p1, p3, p4], axis=1)
     all_tris = np.concatenate([tri1, tri2], axis=0).reshape(-1, 3)
 
+    # Ground is never one flat colour: broad patches a little lighter or
+    # darker, and a slight difference from one triangle to the next.
+    colors = np.tile(color, (all_tris.shape[0], 1)).astype('f4')
+    centre = all_tris.reshape(-1, 3, 3).mean(axis=1)
+    shade = _ground_shade(centre[:, 0], centre[:, 2])
+    colors[:, :3] = np.clip(colors[:, :3] * np.repeat(shade, 3)[:, None], 0.0, 1.0)
+
     # Unlit (basic) mesh: position + color
-    basic = np.concatenate([
-        all_tris,
-        np.tile(color, (all_tris.shape[0], 1))
-    ], axis=1).astype('f4')
+    basic = np.concatenate([all_tris, colors], axis=1).astype('f4')
 
     # Compute flat normals for each triangle (one normal per triangle, shared by its 3 vertices)
     v0 = all_tris[0::3]
@@ -118,7 +149,7 @@ def build_terrain_triangles(terrain):
     lit = np.concatenate([
         all_tris,
         normals_repeated,
-        np.tile(color, (all_tris.shape[0], 1))
+        colors
     ], axis=1).astype('f4')
 
     return basic, lit

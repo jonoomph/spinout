@@ -66,6 +66,7 @@ def render_hud(
     scene_top_cardinal: str = "",
     sun_azimuth_deg: Optional[float] = None,
     heading_deg: Optional[float] = None,
+    plan_info: Optional[str] = None,
 ) -> List[pygame.Rect]:
     """
     Draw HUD content and report the rectangles that changed.
@@ -97,9 +98,14 @@ def render_hud(
         if padded.width <= 0 or padded.height <= 0:
             _clear_area(name)
             return False
-        if clear_base:
-            hud_surf.blit(base, padded, padded)
         prev = areas.get(name)
+        if clear_base:
+            # Wipe what was drawn here last frame.  Below the bar the base
+            # layer is transparent, so blitting it alone would leave old text.
+            for area in (prev, padded):
+                if area is not None:
+                    hud_surf.fill((0, 0, 0, 0), area)
+                    hud_surf.blit(base, area, area)
         combined = padded if prev is None else padded.union(prev).clip(bounds)
         areas[name] = padded
         dirty.append(combined.copy())
@@ -249,6 +255,13 @@ def render_hud(
     rect_wind = surf_wind.get_rect(topleft=(x_left, y))
     _blit_text(f"left_{line_idx}", surf_wind, rect_wind)
     line_idx += 1
+    if plan_info:
+        # What the speed plan is doing: the target speed and what it is slowing for.
+        y += line_h
+        surf_plan = font_small.render(plan_info, True, (150, 255, 170))
+        rect_plan = surf_plan.get_rect(topleft=(x_left, y))
+        _blit_text(f"left_{line_idx}", surf_plan, rect_plan)
+        line_idx += 1
 
     prev_left = state.get("left_lines", 0)
     for idx in range(line_idx, prev_left):

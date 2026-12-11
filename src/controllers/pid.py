@@ -9,6 +9,7 @@ from typing import Optional
 import numpy as np
 
 from .controller import BaseController
+from .longitudinal import SpeedController, SpeedGains
 from src.sim.control_api import DriverCommand, TelemetrySnapshot
 
 # Feedforward lead time.  The car's yaw response lags the steering input by a
@@ -18,6 +19,15 @@ _LEAD_SECS_LO: float = 0.3
 _LEAD_SECS_HI: float = 0.75
 _LEAD_V_LO: float = 20.0 * 0.44704
 _LEAD_V_HI: float = 60.0 * 0.44704
+# Time constant of the filter on the measured sideways speed of the body.
+_SLIP_FILTER_SECS: float = 0.1
+# The measured sideways speed is used up to the first speed and the
+# steady-turn estimate from the second [m/s], blending in between.
+_SLIP_MEASURED_BELOW = (6.0, 10.0)
+# Below this speed the measured sideways speed is faded out.
+_SLIP_MIN_SPEED: float = 1.5
+# Part of the lead that does not shrink with speed: half a control period.
+_LEAD_HOLD_SECS: float = 0.05
 # The preview is averaged over lead * (1 +/- this fraction) to smooth kinks.
 _LEAD_WINDOW_FRAC: float = 0.5
 
@@ -186,6 +196,7 @@ class PIDSteeringController(BaseController):
 
         self._integral: float = 0.0
         self._prev_de_dt: Optional[float] = None
+        self._slip_rate: Optional[float] = None
         self._default_model = SteeringModel()
         self._model = self._default_model
         self._model_car = None
@@ -207,6 +218,7 @@ class PIDSteeringController(BaseController):
     def reset(self) -> None:  # type: ignore[override]
         self._integral = 0.0
         self._prev_de_dt = None
+        self._slip_rate = None
         self._last_target_lat = self._last_base_target_lat = 0.0
         self._last_lateral_term = self._last_pid_error = 0.0
         self._last_p_term = self._last_i_term = self._last_d_term = 0.0
@@ -239,6 +251,12 @@ class PIDSteeringController(BaseController):
     # Feedforward
 
     def _lead_seconds(self, v_ego: float) -> float:
+        if v_ego < _LEAD_V_LO:
+            # The lead covers the car's yaw lag plus the hold of one control
+            # period.  The lag shrinks with speed, so in a slow junction turn a
+            # full 0.3 s would start the turn early and cut the corner.
+            lag = _LEAD_HOLD_SECS + _YAW_LAG_PER_SPEED * max(v_ego, 0.0)
+            return _LEAD_SECS_LO * lag / (_LEAD_HOLD_SECS + _YAW_LAG_PER_SPEED * _LEAD_V_LO)
         speed = min(max(v_ego, _LEAD_V_LO), _LEAD_V_HI)
         frac = (speed - _LEAD_V_LO) / (_LEAD_V_HI - _LEAD_V_LO)
         return _LEAD_SECS_LO + frac * (_LEAD_SECS_HI - _LEAD_SECS_LO)
@@ -261,38 +279,93 @@ class PIDSteeringController(BaseController):
         hi = max(lo + 1, min(hi + 1, available))
         return slice(lo, hi)
 
+    def _lead_average(self, telemetry: TelemetrySnapshot, values) -> Optional[float]:
+        """Average of a previewed quantity over the lead window ahead of the car.
+
+        The window is a stretch of road (lead time times the car's speed, half
+        as much again either side), read off the preview by distance.
+        """
+        dist = telemetry.future.distance or ()
+        if len(dist) < 2 or len(dist) != len(values):
+            return None
+        v_ego = abs(telemetry.state.v_ego)
+        lead = self._lead_seconds(v_ego) * v_ego
+        at = np.linspace(lead * (1.0 - _LEAD_WINDOW_FRAC), lead * (1.0 + _LEAD_WINDOW_FRAC), 7)
+        return float(np.mean(np.interp(at, dist, values)))
+
     def _feedforward_lat_accel(self, telemetry: TelemetrySnapshot) -> float:
         """Lateral acceleration needed to follow the previewed path curvature.
 
-        The planner reports ``lat_accel = plan_speed^2 * curvature``.  Recover
-        the curvature and re-scale it by the speed the car is actually doing.
+        The curvature a short way ahead of the car (further at speed), times
+        the square of the speed the car is actually doing.
         """
         fut = telemetry.future.lat_accel or ()
         if not fut:
             return telemetry.target.lat_accel
 
+        v = telemetry.state.v_ego
+        curvature = self._lead_average(telemetry, telemetry.future.curvature or ())
+        if curvature is not None:
+            return curvature * v * v
+
+        # Older previews carry no curvature: recover it from the planned
+        # lateral acceleration and speed.
         window = self._preview_window(telemetry, len(fut))
         lat = fut[window]
         plan_speed = (telemetry.future.speed or ())[window]
         if len(plan_speed) != len(lat):
             return float(np.mean(lat))
-        v = telemetry.state.v_ego
         curvature = [a / (spd * spd) if spd > 0.5 else 0.0 for a, spd in zip(lat, plan_speed)]
         return float(np.mean(curvature)) * v * v
 
     def _path_lat_accel(self, telemetry: TelemetrySnapshot) -> float:
         """Lateral acceleration of the path at the car's position and speed."""
+        v = telemetry.state.v_ego
+        if telemetry.future.curvature:
+            return telemetry.target.curvature * v * v
         plan_speed = telemetry.target.speed
         if plan_speed <= 0.5:
             return 0.0
-        v = telemetry.state.v_ego
         return telemetry.target.lat_accel / (plan_speed * plan_speed) * v * v
+
+    def _sideslip_rate(self, telemetry: TelemetrySnapshot, model: SteeringModel, path_lat: float) -> float:
+        """Sideways speed of the body (left-positive) [m/s].
+
+        Measured when the telemetry carries it.  The steady-turn estimate is
+        only right once a turn has settled: going into and out of a tight
+        junction turn the body's drift builds and fades over a second or so,
+        and an estimate that jumps with the path's curvature shows up as a
+        large false error rate that throws the wheel the wrong way.
+        """
+        v_ego = telemetry.state.v_ego
+        measured = telemetry.state.lat_velocity
+        if measured == 0.0 and abs(telemetry.state.yaw_rate) <= 1e-9:
+            return model.sideslip_rate(v_ego, path_lat)
+        # Body roll over bumps also moves the centre of gravity sideways; a
+        # short filter keeps that from reaching the wheel.
+        dt = max(self.dt or 0.1, 1e-6)
+        blend = dt / (_SLIP_FILTER_SECS + dt)
+        previous = measured if self._slip_rate is None else self._slip_rate
+        self._slip_rate = previous + blend * (measured - previous)
+        # Nearly stopped, the body still jiggles on its springs by a few
+        # millimetres a second, which is nothing to steer against (and, divided
+        # by a vanishing steering gain, would rattle the wheel lock to lock).
+        moving = min(1.0, max(v_ego, 0.0) / _SLIP_MIN_SPEED)
+        slow = self._slip_rate * moving * moving
+        # At speed turns build gradually and the steady-turn estimate is right,
+        # and smoother than a measurement: hand over to it above town speeds.
+        fast = min(1.0, max(0.0, (abs(v_ego) - _SLIP_MEASURED_BELOW[0])
+                            / (_SLIP_MEASURED_BELOW[1] - _SLIP_MEASURED_BELOW[0])))
+        return slow + fast * (model.sideslip_rate(v_ego, path_lat) - slow)
 
     def _feedforward_roll_lat_accel(self, telemetry: TelemetrySnapshot) -> float:
         fut = telemetry.future.roll_lataccel or ()
         if not fut:
             return telemetry.target.roll_lataccel
 
+        by_distance = self._lead_average(telemetry, fut)
+        if by_distance is not None:
+            return by_distance
         return float(np.mean(fut[self._preview_window(telemetry, len(fut))]))
 
     # ------------------------------------------------------------------
@@ -331,7 +404,7 @@ class PIDSteeringController(BaseController):
             telemetry.state.roll_lataccel - telemetry.target.roll_lataccel
         )
         de_dt = v_ego * math.sin(telemetry.target.heading_error) + g.k_slip * (
-            model.sideslip_rate(v_ego, path_lat)
+            self._sideslip_rate(telemetry, model, path_lat)
         )
 
         # Average the rate over two control periods.  At low speed the heading
@@ -393,3 +466,48 @@ class PIDSteeringController(BaseController):
         self._last_steer_gain = gain
 
         return DriverCommand(steer=steer, throttle=manual.throttle, brake=manual.brake)
+
+
+class PIDDriveController(PIDSteeringController):
+    """Steers along the driving line and follows the speed plan with the pedals.
+
+    Steering is the lateral PID above.  Speed is handled by
+    :class:`~src.controllers.longitudinal.SpeedController`, which tracks the
+    planned speed and acceleration: slowing for bends, stopping at stop signs
+    and red lights, and pulling away again gently.
+
+    While the driver presses a pedal the driver's pedals are used instead.
+    """
+
+    #: Tells the simulator this controller follows the speed plan.
+    controls_speed = True
+
+    def __init__(
+        self,
+        gains: Optional[PIDGains] = None,
+        speed_gains: Optional[SpeedGains] = None,
+        steer_limit: float = 1.0,
+        control_rate_hz: float = 10.0,
+        pedal_deadband: float = 0.02,
+    ) -> None:
+        super().__init__(gains, steer_limit=steer_limit, control_rate_hz=control_rate_hz)
+        self.name = "pid-drive"
+        self.speed = SpeedController(speed_gains)
+        self.pedal_deadband = pedal_deadband
+
+    def reset(self) -> None:  # type: ignore[override]
+        super().reset()
+        self.speed.reset()
+
+    def step(self, telemetry: TelemetrySnapshot, manual: DriverCommand) -> DriverCommand:
+        command = super().step(telemetry, manual)
+        if not self.enabled:
+            return command
+        if manual.throttle > self.pedal_deadband or manual.brake > self.pedal_deadband:
+            # The driver has the pedals; start afresh when they let go.
+            self.speed.reset()
+            return command
+        throttle, brake = self.speed.step(
+            telemetry, getattr(self._env, "car", None), max(self.dt or 0.1, 1e-6)
+        )
+        return DriverCommand(steer=command.steer, throttle=throttle, brake=brake)

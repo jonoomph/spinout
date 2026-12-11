@@ -1,0 +1,292 @@
+"""Whole worlds: every layout builds, joins up and can be driven."""
+
+from __future__ import annotations
+
+import time
+
+import numpy as np
+import pytest
+
+from src.sim.roads.assemble import CLEARANCE, NetworkSurface, _segment_crossing
+from src.sim.roads.conventions import UK
+from src.sim.roads.junctions import approaches
+from src.sim.roads.route import build_route, travel_lanes
+from src.sim.roads.templates import TEMPLATES
+from src.sim.roads.world import build_world
+
+SEEDS = {"country": 28, "crossroad": 4, "interchange": 6, "town": 2}
+_cache: dict = {}
+
+
+def world_for(template: str, seed: int | None = None):
+    key = (template, SEEDS[template] if seed is None else seed)
+    if key not in _cache:
+        _cache[key] = build_world(np.random.default_rng(key[1]), template, buildings=False)
+    return _cache[key]
+
+
+def _surface_along(world, step: float = 0.25):
+    route = world.route
+    s = np.arange(0.0, route.length, step)
+    x = np.interp(s, route.s, route.points[:, 0])
+    z = np.interp(s, route.s, route.points[:, 1])
+    hint = np.interp(s, route.s, route.height) + 1.0
+    hits = [world.built.surface.query(a, b, False, None, c) for a, b, c in zip(x, z, hint)]
+    return s, hits
+
+
+@pytest.mark.parametrize("template", TEMPLATES)
+def test_same_seed_gives_the_same_world(template):
+    a = build_world(np.random.default_rng(11), template, buildings=False)
+    b = build_world(np.random.default_rng(11), template, buildings=False)
+    assert np.array_equal(a.terrain.heights, b.terrain.heights)
+    assert np.array_equal(a.route.points, b.route.points)
+    assert [s["s"] for s in a.route.stops] == [s["s"] for s in b.route.stops]
+    assert [(s.kind, s.seed, s.text) for s in a.furniture.signs] == [
+        (s.kind, s.seed, s.text) for s in b.furniture.signs
+    ]
+    c = build_world(np.random.default_rng(12), template, buildings=False)
+    assert not np.array_equal(a.terrain.heights, c.terrain.heights)
+
+
+@pytest.mark.parametrize("template", TEMPLATES)
+def test_route_stays_on_pavement_and_the_surface_is_continuous(template):
+    world = world_for(template)
+    s, hits = _surface_along(world)
+    assert all(hit is not None and hit[1] for hit in hits), "the driving line left the pavement"
+    height = np.array([hit[0] for hit in hits])
+    # No kerb-like steps anywhere along the drive, junctions and ramps included.
+    assert np.abs(np.diff(height)).max() < 0.07
+    grade = np.diff(height) / np.diff(s)
+    assert np.abs(grade).max() < 0.26
+
+
+@pytest.mark.parametrize("template", TEMPLATES)
+def test_route_can_be_steered(template):
+    route = world_for(template).route
+    d = np.diff(route.points, axis=0)
+    seg = np.linalg.norm(d, axis=1)
+    assert seg.min() > 0.04 and seg.max() < 1.6
+    heading = np.unwrap(np.arctan2(d[:, 0], d[:, 1]))
+    # Averaged over a car length, no bend is tighter than a car can turn.
+    window = 4
+    turn = np.abs(heading[window:] - heading[:-window])
+    length = np.convolve(seg, np.ones(window), mode="valid")[: len(turn)]
+    assert (length / np.maximum(turn, 1e-9)).min() > 6.5
+
+
+@pytest.mark.parametrize("template", ["crossroad", "interchange", "town"])
+def test_stops_are_in_order_and_before_their_junction(template):
+    world = world_for(template)
+    route = world.route
+    stops = route.stops
+    assert stops[-1]["kind"] == "end"
+    stations = [stop["s"] for stop in stops]
+    assert stations == sorted(stations)
+    assert all(0.0 < s <= route.length for s in stations)
+    for stop in stops[:-1]:
+        assert stop["kind"] in ("stop_sign", "signal")
+        _, jid, edge_id, direction = stop["ref"]
+        junction = world.network.junctions[jid]
+        approach = next(
+            a for a in approaches(world.network, junction) if a.edge == edge_id and a.direction == direction
+        )
+        # The route point at the stop lies on that approach's stop line.
+        i = int(np.argmin(np.abs(route.s - stop["s"])))
+        s_edge, _ = world.network.edges[edge_id].locate(route.points[i])
+        assert s_edge == pytest.approx(approach.line_s, abs=1.0)
+        if stop["kind"] == "signal":
+            assert stop["state_fn"](0.0) in ("green", "yellow", "red")
+
+
+def test_side_roads_meet_the_through_road_at_its_height():
+    world = world_for("crossroad")
+    checked = 0
+    for junction in world.network.junctions.values():
+        major = world.built.edges[junction.major]
+        for leg in junction.legs:
+            b = world.built.edges[leg.edge]
+            tip = 0.0 if leg.end == "start" else b.edge.length
+            for offset in (-b.edge.spec.half_road, 0.0, b.edge.spec.half_road):
+                x, z = b.edge.offset_point(tip, offset)
+                mine = b.surface.sample(x, z, False)[0]
+                theirs = float(major.plane_heights([(x, z)])[0])
+                assert mine == pytest.approx(theirs, abs=0.02)
+                checked += 1
+    assert checked >= 3
+
+
+def test_bridge_clears_the_road_below_and_wheels_find_their_own_level():
+    world = world_for("interchange")
+    upper_id, lower_id = world.network.crossings[0]
+    upper, lower = world.built.edges[upper_id], world.built.edges[lower_id]
+    i, t, j, u = _segment_crossing(upper.centers, lower.centers)
+    s_up = upper.s[i] + t * (upper.s[i + 1] - upper.s[i])
+    s_lo = lower.s[j] + u * (lower.s[j + 1] - lower.s[j])
+    gap = upper.height_at(s_up) - lower.height_at(s_lo)
+    assert gap > CLEARANCE
+    assert any(sp.kind == "bridge" and sp.start_s < s_up < sp.end_s for sp in upper.edge.spans)
+    x, z = upper.edge.point_at(s_up)
+    surface = world.built.surface
+    top = surface.height_at(x, z, False, y=upper.height_at(s_up) + 0.4)
+    bottom = surface.height_at(x, z, False, y=lower.height_at(s_lo) + 0.4)
+    assert top - bottom == pytest.approx(gap, abs=0.3)
+    # With no height given, the road on the ground answers.
+    assert surface.height_at(x, z, False) == pytest.approx(bottom)
+    # The terrain query passes the hint through.
+    assert world.terrain.get_height(x, z, y=upper.height_at(s_up) + 0.4) == pytest.approx(top, abs=0.05)
+    # Beside the bridge deck there is nothing to stand on at deck level.
+    side = upper.edge.offset_point(s_up - 12.0, upper.edge.spec.half_width + 2.5)
+    below = surface.query(side[0], side[1], False, None, upper.height_at(s_up) + 0.4)
+    assert below is None or below[0] < upper.height_at(s_up) - 2.0
+
+
+def test_ground_is_not_raised_onto_the_road_under_a_bridge():
+    world = world_for("interchange")
+    upper_id, lower_id = world.network.crossings[0]
+    lower = world.built.edges[lower_id]
+    terrain = world.terrain
+    for k in range(0, len(lower.s), 5):
+        x, z = lower.centers[k]
+        if not (5.0 < x < terrain.width - 5.0 and 5.0 < z < terrain.height - 5.0) or lower.span_code[k]:
+            continue
+        assert terrain._height_from_grid(x, z) <= lower.surface_y[k] + 0.05
+
+
+def test_tunnel_and_bridge_spans_in_a_ridge_world():
+    world = world_for("country")
+    kinds = [span.kind for edge in world.network.edges.values() for span in edge.spans]
+    assert "tunnel" in kinds and "bridge" in kinds
+    b = next(iter(world.built.edges.values()))
+    tunnel = next(span for span in b.edge.spans if span.kind == "tunnel")
+    mid = 0.5 * (tunnel.start_s + tunnel.end_s)
+    x, z = b.edge.point_at(mid)
+    # The hill is left standing over the tunnel, and the mouth is cut open.
+    assert world.terrain._height_from_grid(x, z) > b.height_at(mid) + 5.0
+    assert world.terrain.hole_mask is not None and world.terrain.hole_mask.any()
+    cells = world.terrain.hole_mask.sum() * world.terrain.cell_size_x * world.terrain.cell_size_z
+    assert cells < 4.0 * (tunnel.end_s - tunnel.start_s) * b.edge.spec.half_width
+    # Inside, the floor runs wall to wall.
+    wall = b.edge.offset_point(mid, b.edge.spec.half_width + 0.2)
+    assert b.surface.sample(wall[0], wall[1], False) is not None
+
+
+@pytest.mark.parametrize("template", TEMPLATES)
+def test_meshes_are_well_formed(template):
+    world = world_for(template)
+    meshes = world.road_vertices()
+    for name, width in (("deck", 7), ("skirt", 7), ("lines", 7), ("relief", 10), ("structures", 10)):
+        data = meshes[name]
+        assert data.dtype == np.float32
+        assert data.size % (3 * width) == 0, name
+        assert np.isfinite(data).all(), name
+    assert meshes["deck"].size > 0 and meshes["lines"].size > 0
+    deck = meshes["deck"].reshape(-1, 7)
+    assert deck[:, 0].min() > -30.0 and deck[:, 0].max() < world.terrain.width + 30.0
+
+
+def test_junction_paint_matches_the_controls():
+    world = world_for("town")
+    from src.sim.roads.mesh import junction_paint
+
+    paint = junction_paint(world.built).reshape(-1, 6, 7)
+    stop_lines = sum(
+        1 for j in world.network.junctions.values() for a in approaches(world.network, j) if a.control
+    )
+    assert stop_lines > 10
+    # Every stop line is at least one quad; crosswalk bars add many more.
+    assert len(paint) > stop_lines
+    assert np.allclose(paint[..., 3:6], 1.0)
+
+
+def test_signs_and_signals_follow_the_junction_controls():
+    world = world_for("town")
+    network, furniture = world.network, world.furniture
+    stop_approaches = sum(
+        1 for j in network.junctions.values() for a in approaches(network, j) if a.control == "stop_sign"
+    )
+    signal_approaches = sum(
+        1 for j in network.junctions.values() for a in approaches(network, j) if a.control == "signal"
+    )
+    stops = [s for s in furniture.signs if s.kind in ("stop", "stop_all_way")]
+    assert len(stops) == stop_approaches
+    assert len(furniture.heads) == signal_approaches > 0
+    # Signs stand beside the road, not on it.
+    for sign in furniture.signs:
+        x, _, z = sign.position
+        assert not world.built.surface.on_deck(x, z)
+    # At any moment the lamps lit at a junction agree with its program.
+    for t in (0.0, 7.5, 19.0, 33.3):
+        lit = furniture.lit_lamps(t)
+        assert len(lit) == len(furniture.heads)
+        for head in furniture.heads:
+            state = furniture.programs[head.junction].state(head.group, t)
+            names = {name for pos, name in lit if pos in {tuple(l["center"]) for l in head.lamps}}
+            assert names == {state}
+        verts = furniture.lamp_vertices(t)
+        assert verts.shape[1] == 7 and len(verts) % 3 == 0
+
+
+def test_interchange_offers_an_exit_and_a_way_back_on():
+    world = world_for("interchange")
+    seen = set()
+    for seed in range(30):
+        route = build_route(world.built, np.random.default_rng(seed), world.terrain, start=(0, 1))
+        kinds = [m["kind"] for m in route.maneuvers]
+        seen.update(kinds)
+        if "exit" in kinds:
+            # Leaving the highway always ends at the ramp's junction with the cross road.
+            assert any(stop["kind"] in ("stop_sign", "signal") for stop in route.stops)
+    assert {"exit", "merge"} <= seen
+
+
+def test_left_hand_traffic_mirrors_the_driving_line():
+    world = world_for("crossroad")
+    edge = world.network.edges[0]
+    right = build_route(world.built, np.random.default_rng(3), world.terrain, start=(0, 1))
+    left = build_route(world.built, np.random.default_rng(3), world.terrain, start=(0, 1), convention=UK)
+    _, off_right = edge.locate(right.points[20])
+    _, off_left = edge.locate(left.points[20])
+    assert off_right <= 1e-6 <= off_left or edge.spec.lanes == 1
+    assert travel_lanes(edge.spec, 1, UK)[-1] >= 0.0
+
+
+@pytest.mark.parametrize("template", TEMPLATES)
+def test_worlds_build_quickly(template):
+    start = time.perf_counter()
+    world = build_world(np.random.default_rng(5), template, buildings=False)
+    world.road_vertices()
+    # Generous for a loaded machine; a typical build is well under two seconds.
+    assert time.perf_counter() - start < 12.0
+
+
+def test_network_surface_prefers_pavement_over_a_neighbouring_verge():
+    class Part:
+        def __init__(self, height, deck, x0, x1):
+            self.height, self.deck, self.x0, self.x1 = height, deck, x0, x1
+            self._centers = np.array([[0.5 * (x0 + x1), 0.0]])
+            self._outer_limit = 0.5 * (x1 - x0)
+
+        def sample(self, x, z, include_features=True, tyre=None):
+            return (self.height, self.deck) if self.x0 <= x <= self.x1 else None
+
+    surface = NetworkSurface([Part(1.0, False, 0.0, 10.0), Part(1.2, True, 5.0, 15.0), Part(9.0, True, 0.0, 15.0)])
+    assert surface.query(2.0, 0.0, y=1.5)[:2] == (1.0, False)
+    assert surface.query(7.0, 0.0, y=1.5)[:2] == (1.2, True)       # deck beats verge
+    assert surface.query(7.0, 0.0, y=9.4)[:2] == (9.0, True)       # the level the caller is on
+    assert surface.query(7.0, 0.0)[0] == pytest.approx(1.2)        # no hint: the ground level
+    assert surface.query(40.0, 0.0) is None
+
+
+@pytest.mark.parametrize("template", ["country", "interchange"])
+def test_route_turns_evenly_from_point_to_point(template):
+    # A lane sampled from a polyline road turns in fits and starts; a
+    # controller reading curvature from three points then sees noise.
+    route = world_for(template).route
+    d = np.diff(route.points, axis=0)
+    seg = np.linalg.norm(d, axis=1)
+    turn = np.diff(np.unwrap(np.arctan2(d[:, 0], d[:, 1]))) / seg[1:]
+    mean = np.convolve(turn, np.ones(9) / 9.0, mode="same")
+    open_road = (np.abs(mean) < 0.02)[1:]
+    # Nearly everywhere, one point turns as much as the next.
+    assert np.percentile(np.abs(np.diff(turn))[open_road], 95) < 0.001

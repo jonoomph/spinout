@@ -49,11 +49,15 @@ def _add_triangle(
     v0 = np.array(p0, dtype="f4")
     v1 = np.array(p1, dtype="f4")
     v2 = np.array(p2, dtype="f4")
-    normal = np.cross(v1 - v0, v2 - v0)
-    n = float(np.linalg.norm(normal))
+    # Written out: ``np.cross`` on two tiny vectors costs far more than the
+    # arithmetic, and a town has tens of thousands of these.
+    ax, ay, az = (v1 - v0).tolist()
+    bx, by, bz = (v2 - v0).tolist()
+    nx, ny, nz = ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx
+    n = math.sqrt(nx * nx + ny * ny + nz * nz)
     if n < 1e-6:
         return
-    normal /= n
+    normal = np.array((nx / n, ny / n, nz / n), dtype="f4")
     for pos, col in zip((v0, v1, v2), colors):
         out.append((pos, normal, np.array(col, dtype="f4")))
 
@@ -1498,6 +1502,135 @@ def generate_buildings(
     if vertices_list:
         vertices = np.concatenate(vertices_list, axis=0)
         avg_noise = float(np.mean(noise_values)) if noise_values else 0.0
+    else:
+        vertices = np.zeros((0, 10), dtype="f4")
+        avg_noise = 0.0
+    return {
+        "vertices": vertices.astype("f4"),
+        "instances": instances,
+        "palette": palette,
+        "noise_scale": avg_noise,
+    }
+
+
+def _spec_town(rng: np.random.Generator) -> BuildingSpec:
+    """A building for a town street: shops and offices, a few towers and houses."""
+    roll = float(rng.random())
+    if roll < 0.38:
+        return _spec_store(rng)
+    if roll < 0.74:
+        return _spec_office(rng)
+    if roll < 0.79:
+        return _spec_skyscraper(rng)
+    if roll < 0.88:
+        return _spec_strip_mall(rng)
+    return _spec_house(rng)
+
+
+def _road_clearance(built, margin: float = 1.5):
+    """A test for "is this footprint clear of every road?"."""
+    from scipy.spatial import cKDTree
+
+    points, reach = [], []
+    for b in built.edges.values():
+        step = max(1, int(2.0 / max(built.along_step, 0.1)))
+        pts = b.centers[::step]
+        points.append(pts)
+        reach.append(np.full(len(pts), b.edge.spec.half_width + margin))
+    points = np.vstack(points)
+    reach = np.concatenate(reach)
+    tree = cKDTree(points)
+
+    def clear(spec: BuildingSpec, center, rotation: float) -> bool:
+        cos, sin = math.cos(rotation), math.sin(rotation)
+        probes = []
+        for u in (-0.5, 0.0, 0.5):
+            for v in (-0.5, 0.0, 0.5):
+                lx, lz = u * spec.width, v * spec.depth
+                probes.append((center[0] + lx * cos + lz * sin, center[1] - lx * sin + lz * cos))
+        dist, idx = tree.query(np.asarray(probes), k=min(4, len(points)))
+        return bool(np.all(dist > reach[idx] + 1.0))
+
+    return clear
+
+
+def generate_network_buildings(
+    terrain,
+    built,
+    rng: Optional[np.random.Generator] = None,
+) -> Dict[str, object]:
+    """Buildings for a road network.
+
+    Country roads get scattered houses and roadside businesses as before.  A
+    town's streets are lined closely on both sides, so buildings hide what is
+    round the corner.  Nothing is placed on, or right beside, any road.
+    """
+    if rng is None:
+        rng = np.random.default_rng()
+    network = built.network
+    palette = _random_palette(rng)
+    occupied: List[Tuple[float, float, float]] = []
+    clear = _road_clearance(built)
+    instances: List[BuildingInstance] = []
+    town = network.template == "town"
+    for b in built.edges.values():
+        edge = b.edge
+        spec = edge.spec
+        if spec.road_class == "ramp":
+            continue
+        plan = {"lane_width": spec.lane_width, "lanes": spec.lanes, "shoulder": spec.shoulder}
+        if not town:
+            if spec.road_class == "highway":
+                continue
+            instances.extend(_place_residential(terrain, edge.path, plan, rng, occupied))
+            instances.extend(_place_commercial(terrain, edge.path, plan, rng, occupied))
+            continue
+        # A town street: a row of fronts on each side, each as wide as its building.
+        for side in (-1.0, 1.0):
+            pos = float(rng.uniform(8.0, 16.0))
+            while pos < edge.length - 8.0:
+                spec_b = _spec_town(rng)
+                spec_b.max_slope = max(spec_b.max_slope, 4.0)
+                at = pos + 0.5 * spec_b.width
+                pos += spec_b.width + float(rng.uniform(1.0, 5.0))
+                if at >= edge.length or rng.random() < 0.08:
+                    continue
+                normal = edge.left_at(at) * side
+                setback = spec.half_width + float(rng.uniform(3.0, 5.0)) + 0.5 * spec_b.depth
+                point = edge.point_at(at)
+                centre = (float(point[0] + normal[0] * setback), float(point[1] + normal[1] * setback))
+                rotation = math.atan2(-normal[0], -normal[1])
+                radius = 0.42 * math.hypot(spec_b.width, spec_b.depth)
+                if not _bounds_ok(terrain, centre, _instance_radius(spec_b)):
+                    continue
+                if not clear(spec_b, centre, rotation) or _overlaps(occupied, centre, radius, 0.3):
+                    continue
+                base, heights = _footprint_heights(terrain, spec_b, centre, rotation)
+                if base is None or not heights or max(heights) - min(heights) > spec_b.max_slope:
+                    continue
+                occupied.append((centre[0], centre[1], radius))
+                instances.append(
+                    BuildingInstance(spec=spec_b, center=centre, rotation=rotation,
+                                     base_height=base + spec_b.base_offset)
+                )
+    area = terrain.width * terrain.height
+    remote = int(max(6, min(24, area / 25000))) if not town else 6
+    instances.extend(_place_remote(terrain, [], {}, rng, occupied, remote))
+    instances = [inst for inst in instances if clear(inst.spec, inst.center, inst.rotation)]
+    if not town:
+        # Towers belong downtown, not beside a country road.
+        instances = [inst for inst in instances if inst.spec.type != "skyscraper"]
+
+    vertices_list: List[np.ndarray] = []
+    noise_values: List[float] = []
+    for inst in instances:
+        verts, noise = _build_instance_vertices(terrain, inst, palette, rng)
+        if verts.size:
+            vertices_list.append(verts)
+            noise_values.append(noise)
+    if vertices_list:
+        vertices = np.concatenate(vertices_list, axis=0)
+        avg_noise = float(np.mean(noise_values))
     else:
         vertices = np.zeros((0, 10), dtype="f4")
         avg_noise = 0.0

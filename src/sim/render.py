@@ -1161,6 +1161,24 @@ class RenderContext:
         vao.render(moderngl.TRIANGLES)
         self.ctx.wireframe = was_wireframe
 
+    def render_billboards(self, items, mvp):
+        """Render many textured billboards ``(vao, texture)``, setting shared state once."""
+        if not items:
+            return
+        was_wireframe = self.ctx.wireframe
+        self.ctx.wireframe = False
+        done = set()
+        for vao, tex in items:
+            prog = vao.program
+            if id(prog) not in done:
+                done.add(id(prog))
+                prog['mvp'].write(mvp.T.tobytes())
+                self._apply_common_uniforms(prog)
+                prog['tex'] = 0
+            tex.use(0)
+            vao.render(moderngl.TRIANGLES)
+        self.ctx.wireframe = was_wireframe
+
     def render_skid_marks(self, vertices, mvp):
         if vertices.size == 0:
             return
@@ -1333,6 +1351,22 @@ class RenderContext:
         self.prog_sky['light_color'].value = tuple(self.light_color)
         self.prog_sky['ambient_k'].value = 0.002 + 0.18 * self.sun_intensity
         self.prog_sky['time'].value = self._rain_time
+        # Clouds follow the weather: more of them the more overcast it is.
+        if 'cloud_cover' in self.prog_sky:
+            self.prog_sky['cloud_cover'].value = float(
+                min(max(getattr(self, 'cloud_cover', None) or max(
+                    0.30 + 0.55 * self._sky_overcast, 0.6 * float(self.rain_intensity > 0.0) + 0.4 * self.rain_intensity
+                ), 0.0), 1.0)
+            )
+        if 'fog_density' in self.prog_sky:
+            dens = float(self.fog_density)
+            if self.terrain_mode == 3:  # snow: as the land's own fog rule
+                dens = 0.0 if self.wetness < 0.001 else 0.5 * dens
+            self.prog_sky['fog_density'].value = dens
+        if 'fog_color' in self.prog_sky:
+            self.prog_sky['fog_color'].value = tuple(self.fog_color)
+        if 'cloud_wind' in self.prog_sky:
+            self.prog_sky['cloud_wind'].value = tuple(getattr(self, 'cloud_wind', (1.0, 0.35)))
         self.sky_vao.render(moderngl.TRIANGLES)
         self.ctx.enable(moderngl.DEPTH_TEST)
         self.ctx.wireframe = was_wireframe

@@ -170,6 +170,7 @@ RELIEF_CELL_MAX = 0.18         # m, spacing over gentle bumps
 POTHOLE_FLOOR_TINT = (0.40, 0.36, 0.31)  # road colour multiplier inside a hole
 POTHOLE_TINT_DEPTH = 0.012     # m below the road at which the tint is complete
 BUMP_PATCH_SHADE = 0.12        # how much darker a raised patch is at its crest
+RELIEF_LIT_SLOPE = (0.15, 0.45)  # slope where a feature starts to be lit as a slope, and fully is
 FEATURE_BIN = 4.0              # m, station bucket used to find nearby features
 TYRE_ENVELOPE_REACH = 0.25     # m ahead/behind the axle a tyre can bridge
 

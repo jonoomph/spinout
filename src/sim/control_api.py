@@ -102,6 +102,8 @@ class VehicleState:
     roll_lataccel: float = 0.0
     yaw: float = 0.0
     yaw_rate: float = 0.0
+    # Nose-up angle of the body [rad]; positive when climbing.
+    pitch: float = 0.0
     position: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     velocity: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
@@ -118,6 +120,7 @@ class VehicleState:
             "roll_lataccel": self.roll_lataccel,
             "yaw": self.yaw,
             "yaw_rate": self.yaw_rate,
+            "pitch": self.pitch,
             "position": self.position,
             "velocity": self.velocity,
         }
@@ -143,9 +146,20 @@ class PlannerTarget:
     heading_error: float = 0.0
     road_lateral_error: float = 0.0
     road_heading_error: float = 0.0
+    # Curvature of the driving line under the car [1/m], left-positive.
+    curvature: float = 0.0
+    # Distance to the next place the plan stops the car [m] (inf if none),
+    # what it is ("stop_sign", "signal", "end") and the next signal's colour.
+    stop_distance: float = float("inf")
+    stop_kind: str = ""
+    signal_state: str = ""
 
     def as_dict(self) -> Dict[str, float]:
         return {
+            "curvature": self.curvature,
+            "stop_distance": self.stop_distance,
+            "stop_kind": self.stop_kind,
+            "signal_state": self.signal_state,
             "speed": self.speed,
             "lat_accel": self.lat_accel,
             "long_accel": self.long_accel,
@@ -159,13 +173,21 @@ class PlannerTarget:
 
 @dataclass
 class FuturePreview:
-    """Discrete preview of future plan samples at a fixed cadence."""
+    """Discrete preview of future plan samples at a fixed cadence.
+
+    Sample ``k`` is where the speed plan puts the car ``k * dt`` seconds from
+    now: ``distance[k]`` metres ahead along the driving line, doing
+    ``speed[k]`` and accelerating at ``long_accel[k]``.  ``curvature`` and
+    ``lat_accel`` describe the driving line at that point.
+    """
 
     lat_accel: Tuple[float, ...] = field(default_factory=tuple)
     roll_lataccel: Tuple[float, ...] = field(default_factory=tuple)
     speed: Tuple[float, ...] = field(default_factory=tuple)
     long_accel: Tuple[float, ...] = field(default_factory=tuple)
     dt: float = 0.1
+    curvature: Tuple[float, ...] = field(default_factory=tuple)
+    distance: Tuple[float, ...] = field(default_factory=tuple)
 
     def as_dict(self) -> Dict[str, Sequence[float]]:
         return {
@@ -174,6 +196,8 @@ class FuturePreview:
             "speed": self.speed,
             "long_accel": self.long_accel,
             "dt": self.dt,
+            "curvature": self.curvature,
+            "distance": self.distance,
         }
 
     @classmethod

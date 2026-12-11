@@ -1,0 +1,224 @@
+"""One call that makes a whole driving world.
+
+    world = build_world(np.random.default_rng(seed))
+
+gives the terrain with its roads built in, the route to drive, the plan record
+for the planner, and everything that stands beside the road.  The same seed
+always gives the same world.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+from . import plan as cfg
+from .assemble import BuiltNetwork, build_network
+from .conventions import Convention, US
+from .furniture import Furniture, place_furniture
+from .scenery import build_trees
+from .roadworks import build_roadworks, plan_closures
+from .streetscape import build_streetscape
+from .mesh import build_network_vertices, tunnel_holes
+from .network import RoadNetwork
+from .route import Route, build_route, route_plan
+from .templates import generate_world
+
+
+@dataclass
+class World:
+    terrain: object
+    network: RoadNetwork
+    built: BuiltNetwork
+    route: Route
+    plan: Dict
+    furniture: Furniture
+    convention: Convention = US
+    buildings: Optional[Dict] = None
+    # Shifts which worn, faded or sprayed look each sign gets, world by world.
+    look_seed: int = 0
+    # Sidewalks, lamps, trees and tunnel lights: ``x y z nx ny nz r g b a``.
+    streetscape: Optional[np.ndarray] = None
+    _meshes: Optional[Dict[str, np.ndarray]] = field(default=None, repr=False)
+
+    def road_vertices(self) -> Dict[str, np.ndarray]:
+        """Road meshes (built once, on first use)."""
+        if self._meshes is None:
+            self._meshes = build_network_vertices(
+                self.terrain,
+                self.built,
+                road_color=self.plan.get("road_color", cfg.ROAD_COL),
+                skirt_color=self.plan.get("skirt_color"),
+                convention=self.convention,
+            )
+            if self.streetscape is not None and len(self.streetscape):
+                self._meshes["structures"] = np.concatenate(
+                    [self._meshes["structures"], self.streetscape.astype("f4").ravel()]
+                )
+        return self._meshes
+
+    # -- used by the picture tool --------------------------------------
+
+    def meshes(self) -> List[np.ndarray]:
+        """Everything as ``x y z r g b a`` triangles, for a plain preview."""
+        from ..terrain import build_terrain_triangles
+
+        road = self.road_vertices()
+        out = [build_terrain_triangles(self.terrain)[0]]
+        for name in ("skirt", "deck", "lines"):
+            out.append(road[name].reshape(-1, 7))
+        if road["relief"].size:
+            out.append(road["relief"].reshape(-1, 10)[:, :7])
+        for lit in (road["structures"].reshape(-1, 10), self.furniture.signal_static):
+            if len(lit):
+                out.append(np.hstack([lit[:, :3], lit[:, 6:10]]))
+        if self.buildings is not None and len(self.buildings["vertices"]):
+            verts = self.buildings["vertices"]
+            out.append(np.hstack([verts[:, :3], verts[:, 6:10]]))
+        out.append(self.furniture.posts.reshape(-1, 7))
+        out.append(self.furniture.lamp_vertices(0.0))
+        # Sign faces as flat colour cards (the preview has no textures).
+        from ..signs.build import generate_sign
+
+        cards = []
+        for sign in self.furniture.signs:
+            image = generate_sign(sign.kind, seed=sign.seed, text=sign.text, sign_set=self.convention.sign_set)
+            pixels = np.asarray(image.convert("RGBA"), dtype=float) / 255.0
+            solid = pixels[pixels[..., 3] > 0.5]
+            colour = solid[:, :3].mean(axis=0) if len(solid) else np.array([1.0, 1.0, 1.0])
+            cards.append(np.hstack([sign.verts.reshape(6, 5)[:, :3], np.tile([*colour, 1.0], (6, 1))]))
+        if cards:
+            out.append(np.vstack(cards))
+        return out
+
+    def viewpoints(self) -> List[Tuple[str, np.ndarray, np.ndarray]]:
+        """Camera positions worth a picture: ``(name, eye, target)``."""
+        terrain = self.terrain
+        views = []
+        mid = np.array([0.5 * terrain.width, 0.0, 0.5 * terrain.height])
+        span = max(terrain.width, terrain.height)
+        views.append(("overview", mid + np.array([-0.25 * span, 0.62 * span, -0.5 * span]), mid))
+
+        def at(xz, y, back, up, name):
+            target = np.array([xz[0], y, xz[1]])
+            views.append((name, target + np.array([back[0], up, back[1]]), target))
+
+        for junction in list(self.network.junctions.values())[:6]:
+            major = self.built.edges[junction.major]
+            p = major.edge.point_at(junction.major_s)
+            direction = major.edge.direction_at(junction.major_s)
+            y = major.height_at(junction.major_s)
+            at(p, y, -direction * 38.0 + np.array([14.0, 9.0]), 22.0, f"junction{junction.id}_{junction.kind}_{junction.control}")
+            at(p + direction * 6.0, y + 1.5, -direction * 34.0, 1.6, f"junction{junction.id}_driver")
+        for b in self.built.edges.values():
+            for k, span in enumerate(b.edge.spans):
+                s = 0.5 * (span.start_s + span.end_s)
+                p, direction = b.edge.point_at(s), b.edge.direction_at(s)
+                left = np.array([-direction[1], direction[0]])
+                y = b.height_at(s)
+                if span.kind == "bridge":
+                    at(p, y - 2.0, left * 55.0 - direction * 30.0, 10.0, f"edge{b.edge.id}_bridge{k}")
+                else:
+                    q = b.edge.point_at(span.start_s)
+                    d0 = b.edge.direction_at(span.start_s)
+                    at(q, b.height_at(span.start_s) + 2.0, -d0 * 40.0, 3.0, f"edge{b.edge.id}_tunnel{k}_portal")
+                    at(b.edge.point_at(span.start_s + 30.0), b.height_at(span.start_s + 30.0) + 1.5, -d0 * 22.0, 0.2, f"edge{b.edge.id}_tunnel{k}_inside")
+        side = self.convention.side_sign
+        for k, closure in enumerate(self.network.closures):
+            b = self.built.edges[closure.edge]
+            d = closure.direction
+            lane = closure.lane * d
+            for label, back, up in (("approach", 75.0, 1.5), ("above", 30.0, 14.0)):
+                s_eye = float(np.clip(closure.start_s - d * back, 2.0, b.edge.length - 2.0))
+                s_to = float(np.clip(closure.start_s + d * 25.0, 2.0, b.edge.length - 2.0))
+                eye, to = b.edge.offset_point(s_eye, lane), b.edge.offset_point(s_to, lane)
+                views.append((
+                    f"edge{b.edge.id}_closure{k}_{label}",
+                    np.array([eye[0], b.height_at(s_eye) + up, eye[1]]),
+                    np.array([to[0], b.height_at(s_to) + 0.8, to[1]]),
+                ))
+        for junction in self.network.junctions.values():
+            if junction.kind != "ramp" or junction.legs[0].end != "start":
+                continue
+            b = self.built.edges[junction.major]
+            d = int(junction.legs[0].side * side)
+            off = d * side * (b.edge.spec.half_road - 0.5 * b.edge.spec.lane_width)
+            s_eye = float(np.clip(junction.major_s - d * 215.0, 2.0, b.edge.length - 2.0))
+            s_to = float(np.clip(junction.major_s - d * 120.0, 2.0, b.edge.length - 2.0))
+            eye, to = b.edge.offset_point(s_eye, off), b.edge.offset_point(s_to, off)
+            views.append((
+                f"junction{junction.id}_exit_signs",
+                np.array([eye[0], b.height_at(s_eye) + 1.6, eye[1]]),
+                np.array([to[0], b.height_at(s_to) + 1.6, to[1]]),
+            ))
+        # Trees: look along the first road towards where most of them stand.
+        if len(self.streetscape) and self.network.template != "town":
+            b = self.built.edges[min(self.built.edges)]
+            sample = self.streetscape[::30, [0, 2]]
+            picks = range(0, len(b.s), max(1, len(b.s) // 60))
+            best = max(picks, key=lambda i: int((np.hypot(*(sample - b.centers[i]).T) < 90.0).sum()))
+            s_to = float(b.s[best])
+            s_eye = float(np.clip(s_to - 70.0, 2.0, b.edge.length - 2.0))
+            if s_to - s_eye > 20.0:
+                eye, to = b.edge.offset_point(s_eye, -3.0), b.edge.offset_point(s_to, -3.0)
+                views.append((
+                    "trees",
+                    np.array([eye[0], b.height_at(s_eye) + 2.2, eye[1]]),
+                    np.array([to[0], b.height_at(s_to) + 2.0, to[1]]),
+                ))
+        return views
+
+
+def build_world(
+    rng,
+    template: Optional[str] = None,
+    *,
+    convention: Convention = US,
+    road_type: str = "asphalt",
+    road_friction: float = 1.0,
+    road_color=None,
+    skirt_color=None,
+    wear: Optional[Tuple[float, float]] = None,
+    buildings: bool = True,
+    **terrain_kwargs,
+) -> World:
+    """Generate, build and furnish a world.
+
+    ``template`` is one of :data:`src.sim.roads.templates.TEMPLATES` (drawn at
+    random if left out); ``wear`` is ``(bump_amp, hole_amp)`` for the road
+    surface, drawn from the road type's usual range if left out.
+    """
+    terrain, network = generate_world(rng, template, convention, **terrain_kwargs)
+    if wear is None:
+        if road_type == "asphalt":
+            wear = (float(rng.uniform(0.0, 0.02)), float(rng.uniform(0.0, 0.06)))
+        elif road_type == "gravel":
+            wear = (float(rng.uniform(0.05, 0.15)), float(rng.uniform(0.02, 0.08)))
+        else:
+            wear = (float(rng.uniform(0.05, 0.20)), float(rng.uniform(0.02, 0.08)))
+    built = build_network(terrain, network, road_friction=road_friction, road_type=road_type, wear=wear)
+    terrain.hole_mask = tunnel_holes(terrain, built)
+    network.closures = plan_closures(network, convention)
+    route = build_route(built, rng, terrain, convention=convention)
+    plan = route_plan(built, route)
+    plan["road_color"] = list(road_color) if road_color is not None else list(cfg.ROAD_COL)
+    plan["skirt_color"] = list(skirt_color) if skirt_color is not None else list(terrain.color)
+    plan["bump_amp"], plan["hole_amp"] = wear
+    furniture = place_furniture(terrain, built, convention)
+    world = World(terrain, network, built, route, plan, furniture, convention)
+    world.look_seed = int(rng.integers(0, 2**30))
+    world.streetscape, furniture.glow = build_streetscape(terrain, built, world.look_seed)
+    world.streetscape = np.concatenate([world.streetscape, build_roadworks(built, convention)])
+    if buildings:
+        from ..buildings import generate_network_buildings
+
+        world.buildings = generate_network_buildings(terrain, built, rng)
+    world.streetscape = np.concatenate(
+        [world.streetscape, build_trees(terrain, built, world.buildings, world.look_seed)]
+    )
+    return world
+
+
+__all__ = ["World", "build_world"]

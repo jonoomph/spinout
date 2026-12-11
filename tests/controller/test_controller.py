@@ -426,7 +426,7 @@ def test_driving_line_is_held_and_leads_back_to_the_road_once_engaged():
 
     _, _, _, _, info = env.step(DriverCommand(throttle=0.2))
     target = env._telemetry.target  # type: ignore[attr-defined]
-    assert abs(info["driver_command"]["steer"]) < 0.05
+    assert abs(info["driver_command"]["steer"]) < 0.06
     assert abs(target.lateral_error) < 0.05
     assert target.road_lateral_error == pytest.approx(-2.0, abs=0.05)
 

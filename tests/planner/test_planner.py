@@ -29,24 +29,46 @@ def test_preview_uses_default_frequency():
     ]
     previewer.set_plan(drive_line, speed_limits)
     position = (drive_line[0][0], 0.0, drive_line[0][1])
-    preview = previewer.preview(position, speed=0.0)
+    # A 50 m bend is taken at the comfortable cornering speed, not the limit.
+    cruise = math.sqrt(previewer.comfort.lat_accel * 50.0)
+    assert cruise < 30 * 0.44704
+    preview = previewer.preview(position, speed=cruise)
 
     expected_steps = int(round(previewer.config.horizon_seconds * previewer.config.preview_hz))
     assert len(preview.speed) == expected_steps
     assert preview.dt == pytest.approx(0.1)
-    assert all(pytest.approx(30 * 0.44704, rel=1e-6) == v for v in preview.speed)
-    expected_lat = (30 * 0.44704) ** 2 / 50.0
-    assert preview.lat_accel[0] == pytest.approx(expected_lat, rel=5e-3)
+    assert all(pytest.approx(cruise, rel=0.02) == v for v in preview.speed)
+    assert preview.lat_accel[0] == pytest.approx(previewer.comfort.lat_accel, rel=0.03)
+    assert preview.curvature[0] == pytest.approx(1.0 / 50.0, rel=0.02)
+    assert preview.distance[0] == 0.0
+    assert preview.distance[10] == pytest.approx(cruise * 1.0, rel=0.03)
 
     heading = math.atan2(
         drive_line[1][0] - drive_line[0][0],
         drive_line[1][1] - drive_line[0][1],
     )
-    target = previewer.immediate_target(position, speed=0.0, heading=heading, preview=preview)
+    target = previewer.immediate_target(position, speed=cruise, heading=heading, preview=preview)
     assert target.speed == preview.speed[0]
     assert target.lat_accel == preview.lat_accel[0]
     assert target.lateral_error == pytest.approx(0.0)
     assert target.heading_error == pytest.approx(0.0, abs=0.04)
+
+
+def test_preview_from_rest_builds_speed_gently():
+    previewer = PlannerPreviewer()
+    drive_line = [(0.0, float(z)) for z in range(0, 401, 4)]
+    previewer.set_plan(drive_line, [{"start_s": 0.0, "end_s": 400.0, "speed_mph": 30}])
+    preview = previewer.preview((0.0, 0.0, 5.0), speed=0.0)
+
+    limits = previewer.comfort
+    assert preview.speed[0] == pytest.approx(0.0, abs=1e-6)
+    assert all(b >= a - 1e-9 for a, b in zip(preview.speed, preview.speed[1:]))
+    assert max(preview.speed) <= 30 * 0.44704 + 1e-6
+    assert max(preview.long_accel) <= limits.accel + 0.02
+    # Acceleration eases in instead of stepping on.
+    assert preview.long_accel[0] == pytest.approx(0.0, abs=0.05)
+    jerk = [(b - a) / preview.dt for a, b in zip(preview.long_accel, preview.long_accel[1:])]
+    assert max(abs(j) for j in jerk) <= 1.6 * limits.jerk
 
 
 def test_preview_respects_custom_rate():

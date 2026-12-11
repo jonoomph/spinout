@@ -1,0 +1,605 @@
+"""A drive through the road network.
+
+The route is a seeded walk: it starts at one of the network's entries, and at
+every junction it meets it picks a way on (straight, a turn, a ramp).  The
+result is one continuous driving line with everything the planner needs
+attached to stations along it: speed limits, stop points, the cross slope of
+the road and the surface height (so a line on a bridge is not mistaken for
+the road below it).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from . import plan as cfg
+from .assemble import BuiltEdge, BuiltNetwork
+from .conventions import Convention, US
+from .junctions import approach_for, mouth_half, signal_program
+from .network import Edge, Junction, RoadSpec
+
+STEP = 1.0             # m between driving-line points on a road
+TURN_STEP = 0.5        # m between points through a turn
+TURN_EASE = 1.0        # m a turn starts before, and ends after, the corner itself:
+                       # a wider arc than the kerb's that a car can steer comfortably
+CLOSURE_MARGIN = 75.0  # m to be out of a closed lane before its closure (cones start 45 m ahead)
+LANE_SETTLE = 60.0     # m to be in the right lane before a turn or exit
+END_MARGIN = 12.0      # m before the end of the road where the route stops
+STOP_DWELL = 1.5       # s to wait at a stop sign
+
+
+def _smooth(t):
+    t = np.clip(t, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def travel_lanes(spec: RoadSpec, direction: int, convention: Convention = US) -> List[float]:
+    """Lane centres usable in one direction, as offsets left of *travel*.
+
+    Ordered from the lane nearest the middle of the road to the kerb lane.
+    """
+    lanes, width = spec.lanes, spec.lane_width
+    half = 0.5 * lanes * width
+    if spec.one_way or lanes == 1:
+        index = list(range(lanes))
+    else:
+        index = list(range(lanes // 2, lanes))
+    # Offsets for keeping right, measured left of travel (kerb lane most negative).
+    offsets = [half - 0.5 * width - i * width for i in index]
+    if convention.drive_side == "left":
+        offsets = [-o for o in offsets]
+    return offsets
+
+
+def edge_speed_limits(built: BuiltNetwork, b: BuiltEdge, terrain) -> Tuple[np.ndarray, np.ndarray]:
+    """Posted limit along an edge: ``(start stations, mph)``.
+
+    Long roads get lower limits through their bends and over sharp crests, as
+    the single-road generator does; short ones carry their class's limit.
+    """
+    cached = getattr(b, "_limits", None)
+    if cached is not None:
+        return cached
+    spec = b.edge.spec
+    starts, mph = [0.0], [int(spec.speed_mph)]
+    if spec.road_class != "ramp" and b.edge.length > 220.0 and terrain is not None:
+        segments = cfg._compute_speed_limits(b.edge.path, terrain, built.road_friction)
+        if segments:
+            starts = [float(seg["start_s"]) for seg in segments]
+            mph = [min(int(seg["speed_mph"]), int(spec.speed_mph)) for seg in segments]
+    b._limits = (np.asarray(starts, dtype=float), np.asarray(mph, dtype=float))
+    return b._limits
+
+
+@dataclass
+class Route:
+    """One drive: a line through the network and what happens along it."""
+
+    points: np.ndarray                 # (n, 2) driving line
+    s: np.ndarray                      # station of each point
+    height: np.ndarray                 # road surface height under each point
+    roll: np.ndarray                   # rise of the road to the left of travel [rad]
+    mph: np.ndarray                    # posted limit at each point
+    stops: List[dict] = field(default_factory=list)
+    maneuvers: List[dict] = field(default_factory=list)
+    legs: List[Tuple[int, int, float, float]] = field(default_factory=list)
+
+    @property
+    def length(self) -> float:
+        return float(self.s[-1]) if len(self.s) else 0.0
+
+    @property
+    def drive_line(self) -> List[Tuple[float, float]]:
+        return [(float(x), float(z)) for x, z in self.points]
+
+    def height_at(self, s: float) -> float:
+        return float(np.interp(s, self.s, self.height))
+
+    def roll_at(self, s: float) -> float:
+        return float(np.interp(s, self.s, self.roll))
+
+    def speed_limits(self) -> List[dict]:
+        """Runs of equal limit: ``{"start_s", "end_s", "speed_mph"}``."""
+        if not len(self.s):
+            return []
+        change = np.where(np.diff(self.mph) != 0)[0] + 1
+        starts = np.concatenate(([0], change))
+        ends = np.concatenate((change, [len(self.s) - 1]))
+        return [
+            {
+                "start_s": float(self.s[a]),
+                "end_s": float(self.s[b]),
+                "speed_mph": int(self.mph[a]),
+                "start_idx": int(a),
+                "end_idx": int(b),
+                "sign_idx": -1,
+            }
+            for a, b in zip(starts, ends)
+        ]
+
+
+class _Builder:
+    def __init__(self, built: BuiltNetwork, terrain, convention: Convention):
+        self.built = built
+        self.net = built.network
+        self.terrain = terrain
+        self.convention = convention
+        self.pts: List[np.ndarray] = []
+        self.height: List[np.ndarray] = []
+        self.roll: List[np.ndarray] = []
+        self.mph: List[np.ndarray] = []
+        self.marks: List[Tuple[int, int, dict]] = []   # (chunk, index in chunk, stop)
+        self.maneuvers: List[Tuple[int, dict]] = []     # (chunk, maneuver)
+        self.legs: List[Tuple[int, int, float, float]] = []
+        self.total = 0.0
+
+    # -- pieces ---------------------------------------------------------
+
+    def _lane_plan(self, length, off_start, off_end, lanes, change_len, rng, wander, closed=()):
+        """Lane changes over a stretch: ``[(from dist, to dist, from off, to off)]``.
+
+        ``closed`` lists lanes shut for roadworks as ``(from dist, to dist,
+        offset)``; the plan is out of each well before its cones begin.
+        """
+        moves = []
+        current, pos = off_start, 0.0
+        settle = change_len + LANE_SETTLE if off_end is not None else 40.0
+        guard = [(a - CLOSURE_MARGIN, b + 15.0, o) for a, b, o in closed]
+
+        def shut(lane, a, b):
+            return any(g0 < b and g1 > a and abs(lane - o) < 1e-3 for g0, g1, o in guard)
+
+        if len(lanes) > 1 and (wander or guard):
+            step = cfg.LANE_CHANGE_MIN_DIST
+            pos = step if wander else 0.0
+            if shut(current, 0.0, 2.0 * change_len + step):
+                pos = 0.0
+            while pos + change_len < length - settle or (shut(current, pos, length) and pos < length):
+                # Far enough ahead that the next decision is still in time.
+                ahead = pos + 2.0 * change_len + step
+                near = [o for o in lanes if abs(abs(o - current) - abs(lanes[0] - lanes[1])) < 1e-3]
+                near = [o for o in near if not shut(o, pos, ahead)]
+                if shut(current, pos, ahead):
+                    choice = near or [current]
+                    target = choice[0]
+                elif wander and pos + change_len < length - settle:
+                    choice = [current] + near
+                    target = choice[int(rng.integers(len(choice)))]
+                else:
+                    target = current
+                if abs(target - current) > 1e-6:
+                    moves.append((pos, pos + change_len, current, target))
+                    current = target
+                    pos += change_len
+                pos += cfg.LANE_CHANGE_MIN_DIST
+        if off_end is not None and abs(off_end - current) > 1e-6:
+            last = moves[-1][1] if moves else 0.0
+            span = change_len * max(1.0, abs(off_end - current) / max(abs(lanes[0] - lanes[-1]) / max(len(lanes) - 1, 1), 1.0) * 0.6)
+            start = max(last, length - LANE_SETTLE - span)
+            end = min(start + span, length)
+            moves.append((start, max(end, start + 1e-3), current, off_end))
+        return moves
+
+    def road(self, b: BuiltEdge, d: int, s_a: float, s_b: float, off_start: float,
+             off_end: Optional[float], rng, *, wander: bool = True, stop: Optional[dict] = None,
+             stop_s: Optional[float] = None) -> float:
+        """Drive along an edge from ``s_a`` to ``s_b``; returns the lane offset at the end."""
+        length = (s_b - s_a) * d
+        if length <= 1e-6:
+            return off_start
+        spec = b.edge.spec
+        lanes = travel_lanes(spec, d, self.convention)
+        change_len = float(np.interp(spec.speed_mph, [25, 80], [40.0, 120.0]))
+        closed = [
+            ((c.start_s - s_a) * d, (c.end_s - s_a) * d, c.lane)
+            for c in getattr(self.built.network, "closures", [])
+            if c.edge == b.edge.id and c.direction == d
+        ]
+        moves = self._lane_plan(length, off_start, off_end, lanes, change_len, rng, wander, closed)
+        dist = np.arange(0.0, length, STEP)
+        extra = [length]
+        stop_dist = None
+        if stop is not None and stop_s is not None:
+            stop_dist = min(max((stop_s - s_a) * d, 0.0), length)
+            extra.append(stop_dist)
+        dist = np.unique(np.concatenate((dist, extra)))
+        off = np.full(len(dist), float(off_start))
+        for a, e, o0, o1 in moves:
+            t = _smooth((dist - a) / max(e - a, 1e-6))
+            off = np.where(dist >= a, o0 + (o1 - o0) * t, off)
+        s_edge = s_a + d * dist
+        off_edge = d * off
+        pts = b.edge.points_at(s_edge, off_edge)
+        pitch = np.interp(s_edge, b.s, b.pitch)
+        centre = np.interp(s_edge, b.s, b.surface_y)
+        if spec.cross_pitch_mode == "bank":
+            height = centre + np.tan(pitch) * off_edge
+            roll = pitch * d
+        else:
+            height = centre - np.tan(pitch) * np.abs(off_edge)
+            roll = -np.sign(off) * pitch
+        starts, limits = edge_speed_limits(self.built, b, self.terrain)
+        mph = limits[np.clip(np.searchsorted(starts, s_edge, side="right") - 1, 0, len(limits) - 1)]
+        chunk = self._add(pts, height, roll, mph)
+        if stop_dist is not None:
+            self.marks.append((chunk, int(np.argmin(np.abs(dist - stop_dist))), stop))
+        self.legs.append((b.edge.id, d, float(s_a), float(s_b)))
+        return float(off[-1])
+
+    def _add(self, pts, height, roll, mph) -> int:
+        self.pts.append(np.asarray(pts, dtype=float))
+        self.height.append(np.asarray(height, dtype=float))
+        self.roll.append(np.asarray(roll, dtype=float))
+        self.mph.append(np.asarray(mph, dtype=float))
+        if len(pts) > 1:
+            self.total += float(np.sum(np.linalg.norm(np.diff(pts, axis=0), axis=1)))
+        return len(self.pts) - 1
+
+    def turn(self, p0, d0, h0, p1, d1, h1, mph: float) -> None:
+        """A smooth curve from one lane to another across a junction."""
+        p0, p1 = np.asarray(p0, dtype=float), np.asarray(p1, dtype=float)
+        dist = float(np.linalg.norm(p1 - p0))
+        if dist < 1e-3:
+            return
+        reach = 0.38 * dist
+        c0, c1 = p0 + np.asarray(d0) * reach, p1 - np.asarray(d1) * reach
+        t = np.linspace(0.0, 1.0, max(6, int(1.3 * dist / TURN_STEP)))[:, None]
+        pts = ((1 - t) ** 3) * p0 + 3 * ((1 - t) ** 2) * t * c0 + 3 * (1 - t) * t * t * c1 + (t ** 3) * p1
+        height = h0 + (h1 - h0) * t[:, 0]
+        # The junction's own surface, where it can be found near that height.
+        for i, (x, z) in enumerate(pts):
+            hit = self.built.surface.query(float(x), float(z), False, None, float(height[i]) + 1.0)
+            if hit is not None and abs(hit[0] - height[i]) < 1.5:
+                height[i] = hit[0]
+        self._add(pts, height, np.zeros(len(pts)), np.full(len(pts), float(mph)))
+
+    def blend(self, pts_a, pts_b, h_a, h_b, roll, mph_a: float, mph_b: float) -> None:
+        """Slide sideways from one line to another running beside it (a ramp taper)."""
+        t = _smooth(np.linspace(0.0, 1.0, len(pts_a)))
+        pts = pts_a + (pts_b - pts_a) * t[:, None]
+        mph = np.where(t < 0.5, mph_a, mph_b)
+        self._add(pts, h_a + (h_b - h_a) * t, roll, mph)
+
+    def mark_maneuver(self, kind: str, junction: Junction) -> None:
+        self.maneuvers.append((len(self.pts), {"kind": kind, "junction": junction.id}))
+
+    # -- result ---------------------------------------------------------
+
+    def finish(self) -> Route:
+        offsets = np.cumsum([0] + [len(p) for p in self.pts])
+        pts = np.concatenate(self.pts)
+        height = np.concatenate(self.height)
+        roll = np.concatenate(self.roll)
+        mph = np.concatenate(self.mph)
+        keep = np.ones(len(pts), dtype=bool)
+        keep[1:] = np.linalg.norm(np.diff(pts, axis=0), axis=1) > 0.05
+        index = np.cumsum(keep) - 1  # new index of every old point
+        pts, height, roll, mph = pts[keep], height[keep], roll[keep], mph[keep]
+        # Roads are polylines, so a lane sampled from one turns a little at
+        # some points and not at all at others.  Averaging each point with its
+        # neighbours evens that out (and moves nothing by more than a few
+        # centimetres), which is what lets a controller read the curvature.
+        if len(pts) > 4:
+            pts = pts.copy()
+            pts[1:-1] = 0.25 * pts[:-2] + 0.5 * pts[1:-1] + 0.25 * pts[2:]
+        s = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))))
+        stops = []
+        for chunk, local, stop in self.marks:
+            stop = dict(stop)
+            stop["s"] = float(s[index[offsets[chunk] + local]])
+            stops.append(stop)
+        maneuvers = []
+        for chunk, item in self.maneuvers:
+            item = dict(item)
+            at = min(int(offsets[min(chunk, len(offsets) - 1)]), len(index) - 1)
+            item["s"] = float(s[index[at]])
+            maneuvers.append(item)
+        stops.sort(key=lambda item: item["s"])
+        return Route(points=pts, s=s, height=height, roll=roll, mph=mph, stops=stops,
+                     maneuvers=maneuvers, legs=self.legs)
+
+
+def _stop_for(approach, junction: Junction) -> Optional[dict]:
+    if approach is None or approach.control is None:
+        return None
+    if approach.control == "signal":
+        program = signal_program(junction)
+        return {
+            "kind": "signal",
+            "dwell": 0.0,
+            "state_fn": program.state_fn(approach.group),
+            "ref": ("junction", junction.id, approach.edge, approach.direction),
+        }
+    return {
+        "kind": "stop_sign",
+        "dwell": STOP_DWELL,
+        "ref": ("junction", junction.id, approach.edge, approach.direction),
+    }
+
+
+def _left_of(direction: np.ndarray) -> np.ndarray:
+    return np.array([-direction[1], direction[0]])
+
+
+def build_route(
+    built: BuiltNetwork,
+    rng,
+    terrain=None,
+    *,
+    convention: Convention = US,
+    max_length: float = 3200.0,
+    min_length: float = 900.0,
+    start: Optional[Tuple[int, int]] = None,
+    max_events: int = 40,
+) -> Route:
+    """Pick a drive through ``built`` and return its driving line.
+
+    ``start`` is ``(edge id, direction)``; left out, one of the network's
+    entries is drawn.  The same ``rng`` state always gives the same route.
+    """
+    net = built.network
+    out = _Builder(built, terrain, convention)
+    if start is None:
+        entries = net.entries or [(next(iter(net.edges)), 1)]
+        # The first entry is the template's main road: usually start there.
+        pick = 0 if float(rng.random()) < 0.6 else int(rng.integers(len(entries)))
+        start = entries[pick]
+    edge = net.edges[start[0]]
+    d = int(start[1])
+    s = 0.0 if d > 0 else edge.length
+    lanes = travel_lanes(edge.spec, d, convention)
+    off = lanes[int(rng.integers(len(lanes)))]
+    visited: set = set()
+    passed: set = set()
+    kerb = -1  # index of the kerb lane in ``travel_lanes``
+
+    def b_of(e: Edge) -> BuiltEdge:
+        return built.edges[e.id]
+
+    def events(e: Edge, direction: int, at: float):
+        found = []
+        for j in net.junctions_on(e.id):
+            dist = (j.major_s - at) * direction
+            if dist > 1e-6 and j.id not in passed:
+                found.append((dist, "major", j))
+        end_dist = (e.length - at) if direction > 0 else at
+        end_id = e.end_junction if direction > 0 else e.start_junction
+        found.append((end_dist, "end", net.junctions.get(end_id) if end_id is not None else None))
+        return sorted(found, key=lambda item: item[0])
+
+    def weigh(base: float, e: Edge, direction: int, at: float) -> float:
+        """Favour ways on that lead somewhere while the drive is still short."""
+        more = any((j.major_s - at) * direction > 30.0 for j in net.junctions_on(e.id))
+        end_id = e.end_junction if direction > 0 else e.start_junction
+        remaining = (e.length - at) if direction > 0 else at
+        if more or end_id is not None or out.total + remaining >= min_length:
+            return base
+        return 0.08 * base
+
+    for _ in range(max_events):
+        ahead = events(edge, d, s)
+        dist, kind, junction = ahead[0]
+        b = b_of(edge)
+
+        if out.total > max_length:
+            run = min(dist - 30.0, 90.0)
+            if run > 25.0:
+                out.road(b, d, s, s + d * run, off, None, rng, wander=False)
+                break
+
+        if kind == "end" and junction is None:
+            out.road(b, d, s, s + d * max(dist - END_MARGIN, 0.0), off, None, rng)
+            break
+
+        if kind == "major" and junction.kind == "ramp":
+            leg = junction.legs[0]
+            ramp = net.edges[leg.edge]
+            can_exit = (
+                leg.end == "start"
+                and leg.side == int(convention.side_sign) * d
+                and junction.id not in visited
+                and out.total < max_length
+            )
+            passed.add(junction.id)
+            if not (can_exit and float(rng.random()) < 0.8):
+                continue
+            visited.add(junction.id)
+            lanes = travel_lanes(edge.spec, d, convention)
+            off = out.road(b, d, s, junction.major_s, off, lanes[kerb], rng)
+            out.mark_maneuver("exit", junction)
+            taper = min(junction.taper, ramp.length - 5.0)
+            along = np.arange(0.0, taper + 1e-6, STEP)
+            rb = b_of(ramp)
+            hw_s = junction.major_s + d * along
+            pts_a = edge.points_at(hw_s, d * off)
+            pts_b = ramp.points_at(along, 0.0)
+            h_a = np.array([b.surface_height(v, d * off) for v in hw_s])
+            h_b = np.interp(along, rb.s, rb.surface_y)
+            roll = np.interp(hw_s, b.s, b.pitch) * (d if edge.spec.cross_pitch_mode == "bank" else 1.0)
+            out.blend(pts_a, pts_b, h_a, h_b, roll, float(edge.spec.speed_mph), float(ramp.spec.speed_mph))
+            edge, d, s, off = ramp, 1, float(along[-1]), 0.0
+            passed = set()
+            continue
+
+        if kind == "major":
+            approach = approach_for(net, junction, edge.id, d)
+            passed.add(junction.id)
+            if approach is None:
+                continue
+            options: List[Tuple[float, object]] = []
+            fresh = junction.id not in visited and out.total < max_length
+            options.append((weigh(1.0, edge, d, junction.major_s + d * 31.0), None))
+            if fresh:
+                for leg in junction.legs:
+                    target = net.edges[leg.edge]
+                    d_leg = 1 if leg.end == "start" else -1
+                    if d_leg < 0 and target.spec.one_way:
+                        continue
+                    if target.length < 3.0 * junction.corner_radius + 20.0:
+                        continue
+                    options.append((weigh(0.55, target, d_leg, 0.0 if d_leg > 0 else target.length), leg))
+            weights = np.array([w for w, _ in options])
+            choice = options[int(rng.choice(len(options), p=weights / weights.sum()))][1]
+            visited.add(junction.id)
+            stop = _stop_for(approach, junction)
+            lanes = travel_lanes(edge.spec, d, convention)
+            if choice is None:
+                if stop is not None:
+                    off = out.road(b, d, s, approach.line_s, off, None, rng, stop=stop, stop_s=approach.line_s)
+                    s = approach.line_s
+                out.mark_maneuver("straight", junction)
+                continue
+            leg = choice
+            target = net.edges[leg.edge]
+            d_leg = 1 if leg.end == "start" else -1
+            left = leg.side * d > 0
+            lane_in = lanes[0] if left else lanes[kerb]
+            turn_s = approach.corner_s - d * TURN_EASE
+            off = out.road(b, d, s, turn_s, off, lane_in, rng, stop=stop, stop_s=approach.line_s)
+            out.mark_maneuver("left" if left else "right", junction)
+            tip = 0.0 if leg.end == "start" else target.length
+            s_out = tip + d_leg * (junction.corner_radius + TURN_EASE)
+            lanes_out = travel_lanes(target.spec, d_leg, convention)
+            lane_out = lanes_out[0] if left else lanes_out[kerb]
+            tb = b_of(target)
+            out.turn(
+                edge.offset_point(turn_s, d * off), edge.direction_at(turn_s) * d,
+                b.surface_height(turn_s, d * off),
+                target.offset_point(s_out, d_leg * lane_out), target.direction_at(s_out) * d_leg,
+                tb.surface_height(s_out, d_leg * lane_out),
+                min(edge.spec.speed_mph, target.spec.speed_mph),
+            )
+            edge, d, s, off = target, d_leg, s_out, lane_out
+            passed = set()
+            continue
+
+        # The end of this road, at a junction.
+        if junction.kind == "ramp":
+            highway = net.edges[junction.major]
+            hb = b_of(highway)
+            ramp_dir = edge.direction_at(edge.length - 2.0)
+            d_hw = 1 if float(np.dot(ramp_dir, highway.direction_at(junction.major_s))) >= 0.0 else -1
+            taper = min(junction.taper, edge.length - 5.0)
+            out.road(b, d, s, edge.length - taper, off, 0.0, rng, wander=False)
+            out.mark_maneuver("merge", junction)
+            along = np.arange(0.0, taper + 1e-6, STEP)
+            lanes = travel_lanes(highway.spec, d_hw, convention)
+            lane = lanes[kerb]
+            hw_s = junction.major_s - d_hw * (taper - along)
+            pts_a = edge.points_at(edge.length - taper + along, 0.0)
+            pts_b = highway.points_at(hw_s, d_hw * lane)
+            h_a = np.interp(edge.length - taper + along, b.s, b.surface_y)
+            h_b = np.array([hb.surface_height(v, d_hw * lane) for v in hw_s])
+            roll = np.interp(hw_s, hb.s, hb.pitch) * (d_hw if highway.spec.cross_pitch_mode == "bank" else 1.0)
+            out.blend(pts_a, pts_b, h_a, h_b, roll, float(edge.spec.speed_mph), float(highway.spec.speed_mph))
+            visited.add(junction.id)
+            edge, d, s, off = highway, d_hw, float(junction.major_s), lane
+            passed = {junction.id}
+            continue
+
+        approach = approach_for(net, junction, edge.id, d)
+        leg = junction.leg_for(edge.id)
+        major = net.edges[junction.major]
+        mb = b_of(major)
+        tip = edge.length if d > 0 else 0.0
+        corner_s = (approach.corner_s if approach is not None else tip - d * junction.corner_radius) - d * TURN_EASE
+        heading = edge.direction_at(tip) * d
+        reach = mouth_half(net, junction) + junction.corner_radius + TURN_EASE
+        options = []
+        for d_new in (1, -1):
+            if d_new < 0 and major.spec.one_way:
+                continue
+            s_exit = junction.major_s + d_new * reach
+            if not 10.0 < s_exit < major.length - 10.0:
+                continue
+            turn_left = float(np.dot(major.direction_at(s_exit) * d_new, _left_of(heading))) > 0.0
+            options.append((weigh(1.0, major, d_new, s_exit), ("major", d_new, turn_left)))
+        for other in junction.legs:
+            if other.edge == edge.id or other.side == leg.side:
+                continue
+            target = net.edges[other.edge]
+            d_leg = 1 if other.end == "start" else -1
+            if d_leg < 0 and target.spec.one_way:
+                continue
+            options.append((weigh(1.2, target, d_leg, 0.0 if d_leg > 0 else target.length), ("across", other, d_leg)))
+        if not options:
+            out.road(b, d, s, tip - d * END_MARGIN, off, None, rng)
+            break
+        weights = np.array([w for w, _ in options])
+        choice = options[int(rng.choice(len(options), p=weights / weights.sum()))][1]
+        visited.add(junction.id)
+        stop = _stop_for(approach, junction)
+        stop_s = approach.line_s if approach is not None else None
+        lanes = travel_lanes(edge.spec, d, convention)
+        if choice[0] == "major":
+            _, d_new, turn_left = choice
+            lane_in = lanes[0] if turn_left else lanes[kerb]
+            off = out.road(b, d, s, corner_s, off, lane_in, rng, wander=False, stop=stop, stop_s=stop_s)
+            out.mark_maneuver("left" if turn_left else "right", junction)
+            s_exit = junction.major_s + d_new * reach
+            lanes_out = travel_lanes(major.spec, d_new, convention)
+            lane_out = lanes_out[0] if turn_left else lanes_out[kerb]
+            out.turn(
+                edge.offset_point(corner_s, d * off), edge.direction_at(corner_s) * d,
+                b.surface_height(corner_s, d * off),
+                major.offset_point(s_exit, d_new * lane_out), major.direction_at(s_exit) * d_new,
+                mb.surface_height(s_exit, d_new * lane_out),
+                min(edge.spec.speed_mph, major.spec.speed_mph),
+            )
+            edge, d, s, off = major, d_new, s_exit, lane_out
+            passed = {junction.id}
+        else:
+            _, other, d_leg = choice
+            target = net.edges[other.edge]
+            tb = b_of(target)
+            off = out.road(b, d, s, corner_s, off, None, rng, wander=False, stop=stop, stop_s=stop_s)
+            out.mark_maneuver("straight", junction)
+            tip_out = 0.0 if other.end == "start" else target.length
+            s_out = tip_out + d_leg * (junction.corner_radius + TURN_EASE)
+            lanes_out = travel_lanes(target.spec, d_leg, convention)
+            lane_out = min(lanes_out, key=lambda o: abs(o - off))
+            out.turn(
+                edge.offset_point(corner_s, d * off), edge.direction_at(corner_s) * d,
+                b.surface_height(corner_s, d * off),
+                target.offset_point(s_out, d_leg * lane_out), target.direction_at(s_out) * d_leg,
+                tb.surface_height(s_out, d_leg * lane_out),
+                min(edge.spec.speed_mph, target.spec.speed_mph),
+            )
+            edge, d, s, off = target, d_leg, s_out, lane_out
+            passed = set()
+
+    route = out.finish()
+    if route.length > 12.0:
+        route.stops.append({"s": route.length - 2.0, "kind": "end", "dwell": 0.0, "setback": 0.0})
+    return route
+
+
+def route_plan(built: BuiltNetwork, route: Route, start_edge: Optional[Edge] = None) -> Dict:
+    """The plan record the planner and renderer read, for a route."""
+    first = built.network.edges[route.legs[0][0]] if route.legs else next(iter(built.network.edges.values()))
+    spec = first.spec
+    return {
+        "lane_width": spec.lane_width,
+        "lanes": spec.lanes,
+        "shoulder": spec.shoulder,
+        "road_height": spec.road_height,
+        "road_class": spec.road_class,
+        "cross_pitch": spec.cross_pitch,
+        "cross_pitch_profile": route.roll_at,
+        "cross_pitch_mode": "bank",
+        "ditch_width": spec.ditch_width,
+        "ditch_depth": spec.ditch_depth,
+        "road_friction": built.road_friction,
+        "speed_limits": route.speed_limits(),
+        "drive_line": route.drive_line,
+        "stops": route.stops,
+        "route": route,
+        "template": built.network.template,
+    }
+
+
+__all__ = ["Route", "build_route", "edge_speed_limits", "route_plan", "travel_lanes"]

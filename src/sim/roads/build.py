@@ -327,8 +327,16 @@ def _collect_profile(
     ditch_depth: float,
     along_step: float,
     smooth_span: float,
+    design: Optional[dict] = None,
+    spans: Sequence = (),
 ):
-    """Gather per-sample geometry information shared by several builders."""
+    """Gather per-sample geometry information shared by several builders.
+
+    ``design`` gives the centreline elevations to use (``{"s", "surface"}``);
+    without it the design stored on the terrain for this path is used.
+    ``spans`` lists ``(kind, start_s, end_s)`` stretches on a bridge or in a
+    tunnel, which carry no embankment.
+    """
 
     def base_height(x: float, z: float) -> float:
         return float(terrain.get_height(x, z, include_roads=False))
@@ -365,9 +373,14 @@ def _collect_profile(
         )
 
     max_ditch_width = 0.0
-    design = getattr(terrain, "road_design", None)
-    if design is not None and design.get("key") != _path_key(path_np):
-        design = None
+    if design is None:
+        design = getattr(terrain, "road_design", None)
+        if design is not None and design.get("key") != _path_key(path_np):
+            design = None
+    for info in sample_info:
+        info["span"] = next(
+            (kind for kind, lo, hi in spans if lo <= float(info["s"]) <= hi), None
+        )
     if sample_info:
         s_arr = np.array(s_values, dtype=float)
         if design is not None:
@@ -398,16 +411,20 @@ def _collect_profile(
         else:
             edge_height = center_surface - math.tan(sample_cross_pitch) * half_road
         start_height = edge_height - curb_height
-        width_needed = _estimate_required_ditch_width(
-            terrain,
-            base_height,
-            c,
-            nrm2,
-            half_road,
-            shoulder,
-            ditch_width,
-            start_height,
-        )
+        if info["span"]:
+            # Nothing to blend into: a bridge has air beside it, a tunnel rock.
+            width_needed = ditch_width
+        else:
+            width_needed = _estimate_required_ditch_width(
+                terrain,
+                base_height,
+                c,
+                nrm2,
+                half_road,
+                shoulder,
+                ditch_width,
+                start_height,
+            )
         info["ditch_width"] = width_needed
         max_ditch_width = max(max_ditch_width, width_needed)
         info["index"] = idx
@@ -435,9 +452,29 @@ def _collect_profile(
 class RoadSurface:
     """Collision helper that evaluates the procedural road surface."""
 
-    def __init__(self, terrain, profile: dict, features: Optional[Sequence[dict]] = None):
+    def __init__(
+        self,
+        terrain,
+        profile: dict,
+        features: Optional[Sequence[dict]] = None,
+        *,
+        use_mask: bool = True,
+        flares: Sequence[Tuple[float, float, float]] = (),
+        conform: Sequence[tuple] = (),
+    ):
+        """``flares`` widen the deck near a junction: ``(station, direction,
+        radius)`` rounds both corners where the road ends at ``station``
+        (``direction`` +1 if it ends there, -1 if it starts there).
+        ``use_mask`` checks the terrain's road map before any other work; a
+        network that already knows which roads are near turns it off.
+        """
         self.terrain = terrain
         self.profile = profile
+        self._use_mask = bool(use_mask)
+        # Stretches where this road takes the shape of the road it joins:
+        # ``(from station, to station, fade length, heights(points))``.
+        self._conform = list(conform)
+        self._flares = [(float(s), float(d), float(r)) for s, d, r in flares if r > 0.0]
         self.sample_info = profile.get("sample_info", [])
         self.half_road = float(profile.get("half_road", 0.0))
         self.shoulder = float(profile.get("shoulder", 0.0))
@@ -545,6 +582,11 @@ class RoadSurface:
         self._rel = [
             (info["heights"] - float(info["center_surface"])).tolist() for info in self.sample_info
         ]
+        # 1 on a bridge, 2 in a tunnel, 0 on the ground.
+        self._span = [
+            {"bridge": 1, "tunnel": 2}.get(info.get("span"), 0) for info in self.sample_info
+        ]
+        self._deck_limit = self.half_road + self.shoulder
         self._tree = cKDTree(centers) if count else None
         self._last_index = -1
         self._walk_radius2 = 8.0 * 8.0
@@ -705,6 +747,12 @@ class RoadSurface:
             tan = self._tan[j] + (self._tan[j + 1] - self._tan[j]) * t
             cross = tan * offset if self._bank else -tan * abs(offset)
             return base + cross + cfg.ROAD_EPS
+        if self._flares and abs(offset) <= self.half_road + self.flare_extra(s[j] + span * t):
+            # Paved corner of a junction: the lane surface carried outwards.
+            tan = self._tan[j] + (self._tan[j + 1] - self._tan[j]) * t
+            edge = self.half_road if offset > 0.0 else -self.half_road
+            cross = tan * edge if self._bank else -tan * self.half_road
+            return base + cross + cfg.ROAD_EPS
         low = self._rel_at(j, offset)
         return base + low + (self._rel_at(j + 1, offset) - low) * t
 
@@ -822,25 +870,120 @@ class RoadSurface:
                 y += self._feature_fade(offset) * self._feature_height(s, offset, entries)
         return x, y, z
 
-    def height_at(self, x: float, z: float, include_features: bool = True) -> Optional[float]:
-        if not self._on_road(x, z):
+    def conform_weight(self, s):
+        """How fully the road follows the one it joins at station(s) ``s``: 0 to 1 per zone."""
+        s = np.asarray(s, dtype=float)
+        weights = []
+        for lo, hi, fade, _ in self._conform:
+            d = np.maximum(np.maximum(lo - s, s - hi), 0.0)
+            u = np.clip(d / max(fade, 1e-6), 0.0, 1.0)
+            weights.append(1.0 - u * u * (3.0 - 2.0 * u))
+        return weights
+
+    def _conformed(self, s: float, x: float, z: float, height: float) -> float:
+        for lo, hi, fade, heights in self._conform:
+            d = max(lo - s, s - hi, 0.0)
+            if d >= fade:
+                continue
+            u = d / fade if fade > 1e-6 else 0.0
+            w = 1.0 - u * u * (3.0 - 2.0 * u)
+            height += w * (float(heights(np.array([[x, z]]))[0]) - height)
+        return height
+
+    def flare_extra(self, s: float) -> float:
+        """Extra paved width each side at station ``s`` from junction corners."""
+        extra = 0.0
+        for at, direction, radius in self._flares:
+            d = (at - s) * direction  # distance before the road's end
+            if 0.0 <= d < radius:
+                extra = max(extra, radius - math.sqrt(radius * radius - (radius - d) ** 2))
+            elif -0.5 <= d < 0.0:
+                extra = max(extra, radius)
+        return extra
+
+    def sample(
+        self,
+        x: float,
+        z: float,
+        include_features: bool = True,
+        tyre: Optional[Tuple[float, float, float]] = None,
+    ) -> Optional[Tuple[float, bool]]:
+        """Surface under a point: ``(height, on the paved deck)`` or None.
+
+        With ``tyre = (vx, vz, radius)`` the height is where a rolling tyre of
+        that radius rests: it bridges holes shorter than its own footprint and
+        meets a raised edge before the axle is over it.
+        """
+
+        if self._use_mask and not self._on_road(x, z):
             return None
         hit = self._project(x, z)
         if hit is None:
             return None
-        j, t, offset, _, _ = hit
-        if self._outer_extent > 0.0 and abs(offset) > self._outer_limit:
-            return None
+        j, t, offset, ux, uz = hit
+        if not self._use_mask and (t <= 0.0 or t >= 1.0):
+            # Past the end of the road there is no road: in a network that
+            # ground belongs to whatever this road joins.
+            k = j if t <= 0.0 else j + 1
+            along = (x - self._cx[k]) * ux + (z - self._cz[k]) * uz
+            if (t <= 0.0 and j == 0 and along < -0.3) or (
+                t >= 1.0 and j == self._count - 2 and along > 0.3
+            ):
+                return None
+        reach = abs(offset)
+        span = self._span[j]
+        if span == 1 and reach > self._deck_limit:
+            return None  # off the side of a bridge
+        if self._outer_extent > 0.0 and reach > self._outer_limit:
+            if span != 2:
+                return None
+            # In a tunnel the floor carries on to the wall.
+            offset = self._outer_limit if offset > 0.0 else -self._outer_limit
         height = self._surface(j, t, offset)
-        if include_features and self._bins:
-            s = self._s[j] + (self._s[j + 1] - self._s[j]) * t
-            entries = self._bins.get(int(math.floor(s / cfg.FEATURE_BIN)))
-            if entries:
-                height += self._feature_fade(offset) * self._feature_height(s, offset, entries)
-        return height
+        s = self._s[j] + (self._s[j + 1] - self._s[j]) * t
+        if self._conform:
+            height = self._conformed(s, x, z, height)
+        on_deck = reach <= self.half_road or (
+            bool(self._flares) and reach <= self.half_road + self.flare_extra(s)
+        )
+        if not include_features or not self._bins:
+            return height, on_deck
+        entries = self._bins.get(int(math.floor(s / cfg.FEATURE_BIN)))
+        if not entries:
+            return height, on_deck
+        best = self._feature_fade(offset) * self._feature_height(s, offset, entries)
+        if tyre is not None:
+            vx, vz, radius = tyre
+            speed = math.hypot(vx, vz)
+            if speed > 0.5:
+                along = (vx * ux + vz * uz) / speed
+                across = (vz * ux - vx * uz) / speed
+            else:
+                along, across = 1.0, 0.0
+            r2 = radius * radius
+            d = 0.05
+            while d <= cfg.TYRE_ENVELOPE_REACH + 1e-9 and d < radius:
+                lift = radius - math.sqrt(r2 - d * d)
+                for sign in (-1.0, 1.0):
+                    o_k = offset + sign * d * across
+                    value = (
+                        self._feature_fade(o_k)
+                        * self._feature_height(s + sign * d * along, o_k, entries)
+                        - lift
+                    )
+                    if value > best:
+                        best = value
+                d += 0.05
+        return height + best, on_deck
+
+    def height_at(
+        self, x: float, z: float, include_features: bool = True, y: Optional[float] = None
+    ) -> Optional[float]:
+        hit = self.sample(x, z, include_features)
+        return None if hit is None else hit[0]
 
     def contact_height(
-        self, x: float, z: float, vx: float, vz: float, radius: float
+        self, x: float, z: float, vx: float, vz: float, radius: float, y: Optional[float] = None
     ) -> Optional[float]:
         """Height a rolling tyre of ``radius`` rests at over this point.
 
@@ -850,43 +993,8 @@ class RoadSurface:
         the axle is over it.
         """
 
-        if not self._on_road(x, z):
-            return None
-        hit = self._project(x, z)
-        if hit is None:
-            return None
-        j, t, offset, ux, uz = hit
-        if self._outer_extent > 0.0 and abs(offset) > self._outer_limit:
-            return None
-        height = self._surface(j, t, offset)
-        if not self._bins:
-            return height
-        s = self._s[j] + (self._s[j + 1] - self._s[j]) * t
-        entries = self._bins.get(int(math.floor(s / cfg.FEATURE_BIN)))
-        if not entries:
-            return height
-        speed = math.hypot(vx, vz)
-        if speed > 0.5:
-            along = (vx * ux + vz * uz) / speed
-            across = (vz * ux - vx * uz) / speed
-        else:
-            along, across = 1.0, 0.0
-        best = self._feature_fade(offset) * self._feature_height(s, offset, entries)
-        r2 = radius * radius
-        d = 0.05
-        while d <= cfg.TYRE_ENVELOPE_REACH + 1e-9 and d < radius:
-            lift = radius - math.sqrt(r2 - d * d)
-            for sign in (-1.0, 1.0):
-                o_k = offset + sign * d * across
-                value = (
-                    self._feature_fade(o_k)
-                    * self._feature_height(s + sign * d * along, o_k, entries)
-                    - lift
-                )
-                if value > best:
-                    best = value
-            d += 0.05
-        return height + best
+        hit = self.sample(x, z, True, (vx, vz, radius))
+        return None if hit is None else hit[0]
 
 
 def _relief_cells(surface, features, stations: np.ndarray, offsets: np.ndarray) -> dict:
@@ -952,6 +1060,13 @@ def _relief_cell_vertices(
     along = along / np.maximum(np.linalg.norm(along, axis=1, keepdims=True), 1e-9)
     tx = along[:, 0][:, None]
     tz = along[:, 1][:, None]
+    # A swell a few centimetres high over a metre is felt, not seen: only
+    # slopes steep enough to catch the light (the walls of a hole, a sharp
+    # bump) tilt the normal.  Otherwise a low sun paints a dark stripe across
+    # the road at every gentle ridge.
+    steep = np.clip((np.hypot(d_s, d_o) - cfg.RELIEF_LIT_SLOPE[0])
+                    / (cfg.RELIEF_LIT_SLOPE[1] - cfg.RELIEF_LIT_SLOPE[0]), 0.0, 1.0)
+    d_s, d_o = d_s * steep, d_o * steep
     normal = np.stack([-d_s * tx + d_o * tz, np.ones_like(height), -d_s * tz - d_o * tx], axis=-1)
     normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
 
@@ -964,7 +1079,7 @@ def _relief_cell_vertices(
     swell = np.where(height > 0.0, depth, 0.0)
     tint = np.array(cfg.POTHOLE_FLOOR_TINT, dtype=float)
     rgb = base[None, None, :] * (1.0 - hole[..., None] * (1.0 - tint[None, None, :]))
-    rgb = rgb * (1.0 - cfg.BUMP_PATCH_SHADE * swell[..., None])
+    rgb = rgb * (1.0 - cfg.BUMP_PATCH_SHADE * (swell * steep)[..., None])
     alpha = np.full(height.shape + (1,), float(base_col[3]) if len(base_col) > 3 else 1.0)
     grid = np.concatenate([pos, rgb, alpha, normal], axis=-1)
 

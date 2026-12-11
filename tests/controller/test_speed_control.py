@@ -1,0 +1,124 @@
+"""The drive controller follows the speed plan with the pedals."""
+
+import math
+
+import numpy as np
+import pytest
+
+from src.controllers.longitudinal import PedalModel
+from src.controllers.pid import PIDDriveController
+from src.sim.control_api import DriverCommand
+from src.sim.environment import Environment
+from tests.helpers import configure_flat_drive_line
+
+MPH = 0.44704
+
+
+def _env(stops=(), speed_mph=35.0, start_z=20.0):
+    env = Environment({"flat": True, "dt": 0.01, "substeps": 3}, mode="train")
+    env.reset(seed=1)
+    center_x = configure_flat_drive_line(env, speed_mph=speed_mph)
+    env.plan["stops"] = [dict(s) for s in stops]
+    env._planner.set_plan(env.plan["drive_line"], env.plan["speed_limits"], env.plan)
+    env.car.body.pos[0] = center_x
+    env.car.body.pos[2] = start_z
+    controller = PIDDriveController()
+    controller.attach(env)
+    env.attach_controller(controller)
+    controller.enable()
+    return env, controller
+
+
+def _run(env, seconds, command=None):
+    rows = []
+    for _ in range(int(seconds / env.dt)):
+        env.step(command)
+        tel = env._telemetry
+        rows.append((env.time, env.car.body.pos[2], tel.state.v_ego, tel.target.speed, env.car.accel, env.car.brake))
+    return np.array(rows)
+
+
+def _smooth_accel_and_jerk(rows, dt, window=0.3):
+    w = int(window / dt)
+    kernel = np.ones(w) / w
+    v = np.convolve(rows[:, 2], kernel, mode="valid")
+    a = np.convolve(np.gradient(v, dt), kernel, mode="valid")
+    return a, np.gradient(a, dt)
+
+
+def test_pedal_model_matches_the_car():
+    env, controller = _env()
+    model = controller.speed.model_for(env.car)
+    assert isinstance(model, PedalModel)
+    assert model.mass == pytest.approx(env.car.body.mass)
+    assert 8.0 < model.brake_decel < 25.0
+    assert all(a > 0.3 for a in model.full_accel)
+    assert model.resistance(0.0) == 0.0
+    assert model.resistance(30.0) > model.resistance(10.0) > 0.0
+
+
+@pytest.fixture(scope="module")
+def stop_sign_drive():
+    """Pull away, cruise, stop at a sign 300 m on, wait, and pull away again."""
+    env, controller = _env(stops=[{"s": 300.0, "kind": "stop_sign", "dwell": 1.5}])
+    rows = _run(env, 42.0)
+    return env, rows
+
+
+def test_drive_tracks_the_planned_speed(stop_sign_drive):
+    _, rows = stop_sign_drive
+    moving = rows[(rows[:, 0] > 2.0)]
+    assert np.abs(moving[:, 2] - moving[:, 3]).max() < 0.6
+    cruise = rows[(rows[:, 1] > 150.0) & (rows[:, 1] < 200.0)]
+    assert cruise[:, 2].mean() == pytest.approx(35.0 * MPH, abs=0.25)
+
+
+def test_drive_stops_at_the_sign_and_moves_on(stop_sign_drive):
+    env, rows = stop_sign_drive
+    target = 300.0 - env._planner.config.stop_setback_m
+    still = rows[(np.abs(rows[:, 2]) < 0.05) & (rows[:, 0] > 5.0)]
+    assert still.size, "the car never stopped"
+    assert np.abs(still[:, 1] - target).max() < 0.5
+    assert still[-1, 0] - still[0, 0] >= 1.0
+    assert rows[-1, 1] > 320.0
+    stop = env._planner.stops[0]
+    assert stop.cleared and not stop.ran
+
+
+def test_drive_is_comfortable(stop_sign_drive):
+    env, rows = stop_sign_drive
+    limits = env._planner.comfort
+    accel, jerk = _smooth_accel_and_jerk(rows, env.dt)
+    assert accel.max() < limits.accel + 0.25
+    assert accel.min() > -limits.decel - 0.25
+    assert np.abs(jerk).max() < 2.0
+
+
+def test_drive_never_uses_both_pedals(stop_sign_drive):
+    _, rows = stop_sign_drive
+    assert not np.any((rows[:, 4] > 0.01) & (rows[:, 5] > 0.01))
+
+
+def test_driver_pedals_take_over_while_pressed():
+    env, _ = _env()
+    _run(env, 6.0)
+    rows = _run(env, 1.0, DriverCommand(brake=0.5))
+    assert rows[-1, 5] == pytest.approx(0.5)
+    assert rows[-1, 4] == 0.0
+    v_after_brake = rows[-1, 2]
+    rows = _run(env, 4.0)
+    # Released: the controller picks the plan back up.
+    assert rows[-1, 2] > v_after_brake + 1.0
+    assert rows[-1, 5] == 0.0
+
+
+def test_telemetry_reports_the_upcoming_stop():
+    env, _ = _env(stops=[{"s": 300.0, "kind": "stop_sign"}])
+    _run(env, 15.0)
+    target = env._telemetry.target
+    expected = 300.0 - env._planner.config.stop_setback_m - env.car.body.pos[2]
+    assert target.stop_kind == "stop_sign"
+    assert target.stop_distance == pytest.approx(expected, abs=1.0)
+    obs = env._telemetry.as_observation()
+    assert "stop_distance" in obs["target"] and "distance" in obs["future"]
+    assert math.isfinite(obs["state"]["pitch"])

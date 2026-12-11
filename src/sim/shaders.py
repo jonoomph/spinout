@@ -880,6 +880,12 @@ uniform vec3 light_color;
 uniform float ambient_k;
 uniform float time;
 uniform float seed;
+uniform float cloud_cover;
+uniform vec2 cloud_wind;
+uniform float fog_density;
+uniform vec3 fog_color;
+const float FOG_LAYER = 80.0;    // m of fog above the eye
+const float FOG_REACH = 1500.0;  // m: as far as the land is drawn
 out vec4 fragColor;
 
 float hash(vec3 p) {
@@ -964,8 +970,58 @@ vec3 getSkyColor(vec3 dir) {
     return color;
 }
 
+// Clouds: a flat layer of drifting noise far overhead.  Three octaves of 2D
+// value noise per sky pixel and nothing else, so it costs next to nothing.
+float cloudHash(vec2 p) {
+    p = fract(p * vec2(0.1031, 0.1030));
+    p += dot(p, p.yx + 33.33);
+    return fract((p.x + p.y) * p.x);
+}
+
+float cloudNoise(vec2 x) {
+    vec2 i = floor(x);
+    vec2 f = fract(x);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(cloudHash(i), cloudHash(i + vec2(1, 0)), f.x),
+               mix(cloudHash(i + vec2(0, 1)), cloudHash(i + vec2(1, 1)), f.x), f.y);
+}
+
+vec3 addClouds(vec3 color, vec3 dir) {
+    vec3 d = normalize(dir);
+    if (cloud_cover <= 0.001 || d.y <= 0.015) return color;
+    // Where this view ray meets the cloud layer.
+    vec2 uv = d.xz / (d.y + 0.10) * 1.4 + cloud_wind * time * 0.012 + vec2(seed * 17.0, seed * 5.0);
+    float n = cloudNoise(uv) * 0.55
+            + cloudNoise(uv * 2.3 + cloud_wind * time * 0.006) * 0.30
+            + cloudNoise(uv * 5.1 - cloud_wind * time * 0.004) * 0.15;
+    float edge = 1.0 - cloud_cover;
+    float density = smoothstep(edge, edge + 0.22, n);
+    // Thin out towards the horizon, where the layer is seen edge-on through haze.
+    density *= smoothstep(0.015, 0.16, d.y);
+    float sunHeight = light_dir.y;
+    float day = smoothstep(-0.12, 0.12, sunHeight);
+    float low = 1.0 - smoothstep(0.0, 0.3, sunHeight);
+    vec3 lit = mix(vec3(1.0), vec3(1.0, 0.72, 0.52), low * day);   // warm at sunrise and sunset
+    vec3 shade = mix(vec3(0.62, 0.66, 0.74), vec3(0.42, 0.44, 0.50), cloud_cover);
+    float thick = smoothstep(edge + 0.05, edge + 0.5, n);
+    vec3 cloud = mix(lit, shade, thick * 0.8);
+    cloud *= mix(0.035, 1.0, day);                                // nearly black at night
+    cloud += light_color * 0.25 * pow(max(dot(d, light_dir), 0.0), 8.0) * (1.0 - thick) * day;
+    return mix(color, cloud, density * 0.92);
+}
+
+// The same haze that fades the land fades the sky: all of it at the horizon,
+// where the view runs through the fog for good, less looking up out of it.
+vec3 addFog(vec3 color, vec3 dir) {
+    float up = normalize(dir).y;
+    float dist = min(FOG_LAYER / max(up, 0.001), FOG_REACH);
+    float dens = max(fog_density * (0.5 + 0.5 * ambient_k), 0.0);
+    float f = exp(-dens * dens * dist * dist);
+    return mix(fog_color, color, clamp(f, 0.0, 1.0));
+}
+
 void main() {
-    vec3 color = getSkyColor(v_view_dir);
+    vec3 color = addFog(addClouds(getSkyColor(v_view_dir), v_view_dir), v_view_dir);
     fragColor = vec4(pow(color, vec3(1.0 / 2.2)), 1.0);  // gamma
 }
 '''
@@ -981,6 +1037,12 @@ def create_shaders(ctx):
         prog_fog = ctx.program(vertex_shader=fog_sheet_vertex_shader, fragment_shader=fog_sheet_fragment_shader)
         prog_sky = ctx.program(vertex_shader=vertex_shader_sky, fragment_shader=fragment_shader_sky)
         print("Shaders compiled successfully")
+        renderer = str(ctx.info.get("GL_RENDERER", ""))
+        if "llvmpipe" in renderer or "softpipe" in renderer:
+            print(
+                "WARNING: OpenGL is running in software (" + renderer + "); expect a very low frame rate. "
+                "Under Wayland, try SDL_VIDEODRIVER=wayland."
+            )
         return prog, prog2d, prog_lit, prog_tex, prog_rain, prog_puddle, prog_fog, prog_sky
     except Exception as e:
         print(f"Shader compilation error: {e}")
