@@ -218,7 +218,7 @@ def render_hud(
 
     # gear & RPM below speed (with '|')
     if rpm is not None and gear is not None:
-        gear_txt = f"{gear} | {int(rpm)} RPM"
+        gear_txt = f"{'R' if gear < 0 else gear} | {int(rpm)} RPM"
         surf_gear = font_small.render(gear_txt, True, (255, 255, 255))
         rect_gear = surf_gear.get_rect(
             center=(w // 2, rect_speed.bottom + font_small.get_height() // 2)

@@ -55,6 +55,7 @@
         3.378,
         0.447
       ],
+      "reverse_ratio": 3.136,
       "final_drive": 4.83,
       "engine_brake": {
         "1500": 55,
@@ -144,6 +145,7 @@
         0.581,
         0.517
       ],
+      "reverse_ratio": 3.966,
       "final_drive": 2.6,
       "engine_brake": {
         "1500": 65,
@@ -231,6 +233,7 @@
         0.8,
         0.67
       ],
+      "reverse_ratio": 4.221,
       "final_drive": 2.35,
       "engine_brake": {
         "1500": 75,
@@ -320,6 +323,7 @@
         0.689,
         0.636
       ],
+      "reverse_ratio": 4.866,
       "final_drive": 2.38,
       "engine_brake": {
         "1500": 90,
@@ -409,6 +413,7 @@
         0.69,
         0.64
       ],
+      "reverse_ratio": 4.866,
       "final_drive": 2.7,
       "engine_brake": {
         "1500": 80,
@@ -493,6 +498,7 @@
         0.85,
         0.67
       ],
+      "reverse_ratio": 3.064,
       "final_drive": 2.93,
       "engine_brake": {
         "1500": 95,

@@ -53,7 +53,7 @@ def test_smooth_path_keeps_ends_and_spacing():
     assert len(resample(rough, 5.0)) == 21
 
 
-@pytest.mark.parametrize("lanes,expected", [(1, 1), (2, 1), (3, 2), (4, 2), (6, 3)])
+@pytest.mark.parametrize("lanes,expected", [(1, 1), (2, 1), (3, 1), (4, 2), (5, 2), (6, 3)])
 def test_travel_lanes_keep_to_the_driving_side(lanes, expected):
     spec = RoadSpec(lanes=lanes, lane_width=3.0)
     right = travel_lanes(spec, 1, US)
@@ -61,6 +61,9 @@ def test_travel_lanes_keep_to_the_driving_side(lanes, expected):
     # Keeping right: no lane is left of the centreline, the kerb lane is last.
     assert all(o <= 1e-9 for o in right)
     assert right[-1] == min(right)
+    # The middle lane of an odd number is nobody's: the two directions never share one.
+    back = [-o for o in travel_lanes(spec, -1, US)]
+    assert lanes == 1 or not any(abs(a - b) < 1.0 for a in right for b in back)
     left = travel_lanes(spec, 1, UK)
     assert left == pytest.approx([-o for o in right])
 

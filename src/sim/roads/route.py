@@ -41,11 +41,16 @@ def travel_lanes(spec: RoadSpec, direction: int, convention: Convention = US) ->
     """Lane centres usable in one direction, as offsets left of *travel*.
 
     Ordered from the lane nearest the middle of the road to the kerb lane.
+    The middle lane of a two-way road with an odd number of lanes belongs to
+    neither direction: it is painted yellow on both sides and nobody drives
+    along it (both directions once did, head on).
     """
     lanes, width = spec.lanes, spec.lane_width
     half = 0.5 * lanes * width
     if spec.one_way or lanes == 1:
         index = list(range(lanes))
+    elif lanes % 2:
+        index = list(range(lanes // 2 + 1, lanes))
     else:
         index = list(range(lanes // 2, lanes))
     # Offsets for keeping right, measured left of travel (kerb lane most negative).

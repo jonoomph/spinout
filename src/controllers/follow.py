@@ -91,9 +91,12 @@ class LeadFinder:
         self._env = None
         self._kept: Optional[Lead] = None
         self._missed = 0
+        #: Every road user the radar has, as ``(ahead, left of the driving line, speed, kind)`` arrays.
+        self.seen = None
 
     def reset(self) -> None:
         self._kept, self._missed = None, 0
+        self.seen = None
 
     def _radar_of(self, env):
         if env is None or getattr(env, "traffic", None) is None or getattr(env, "render_ctx", None) is None:
@@ -116,12 +119,15 @@ class LeadFinder:
         tracks = [] if scan is None else [
             t for t in scan.tracks if t.valid and t.kind in _ROAD_USERS and t.long_dist > 0.0]
         best = None
+        self.seen = None
         if tracks:
             # Where each is by now.
             ahead = np.maximum(np.array([t.long_dist + t.rel_speed * age for t in tracks]), 0.1)
             left = -np.array([t.lat_dist for t in tracks])
-            off = np.abs(left - path_offset(telemetry, ahead))
+            beside = left - path_offset(telemetry, ahead)
+            off = np.abs(beside)
             speed = v + np.array([t.rel_speed for t in tracks])
+            self.seen = (ahead, beside, speed, np.array([t.kind for t in tracks]))
             mine = (off < g.corridor + g.widen * ahead) & (speed > -g.oncoming)
             if mine.any():
                 i = int(np.flatnonzero(mine)[np.argmin(ahead[mine])])

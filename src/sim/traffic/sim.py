@@ -47,6 +47,8 @@ class TrafficConfig:
     """How much traffic, and how well it behaves.
 
       density: 0 (empty roads) to 1 (busy); sets the counts below when they are left out
+      people: the same for people alone (left out: as ``density``), so that
+        empty roads need not mean empty sidewalks
       vehicles, walkers: how many of each
       mix: ``"calm"``, ``"normal"`` or ``"chaotic"``: how common bad driving is
       vehicle_models, walker_models: how many different meshes are drawn
@@ -54,6 +56,7 @@ class TrafficConfig:
     """
 
     density: float = 0.5
+    people: Optional[float] = None
     vehicles: Optional[int] = None
     walkers: Optional[int] = None
     mix: str = "normal"
@@ -74,7 +77,8 @@ def traffic_config(value, rng) -> Optional[TrafficConfig]:
         # A fifth of drives have the road to themselves; the rest run from one car to a crowd.
         density = 0.0 if rng.random() < 0.2 else float(rng.beta(1.2, 1.6))
         mix = str(rng.choice(["calm", "normal", "chaotic"], p=[0.25, 0.55, 0.20]))
-        return TrafficConfig(density=density, mix=mix)
+        # People are about whatever the traffic: there is always someone at home or on the street.
+        return TrafficConfig(density=density, mix=mix, people=float(rng.uniform(0.35, 1.0)))
     if isinstance(value, (int, float)):
         return TrafficConfig(density=float(value))
     return TrafficConfig(**dict(value))
@@ -171,15 +175,16 @@ class Traffic:
         walkers = config.walkers
         if walkers is None:
             walks = self.sidewalks
-            if walks is None or config.density <= 0.0:
+            busy = float(np.clip(config.density if config.people is None else config.people, 0.0, 1.0))
+            if walks is None or busy <= 0.0:
                 walkers = 0
             elif town:
                 # A town with traffic always has people about.
-                walkers = max(int(round((0.3 + 0.7 * config.density) * min(80.0, walks.total / 45.0))), 16)
+                walkers = max(int(round((0.3 + 0.7 * busy) * min(80.0, walks.total / 45.0))), 16)
             else:
                 # Out of town: people at home, and on what sidewalk there is.
                 homes, paved = int(walks.yard.sum()), float(np.sum((walks.hi - walks.lo)[~walks.yard]))
-                walkers = int(np.clip(round((0.4 + 0.4 * config.density) * (homes + paved / 30.0)), min(6, 2 * walks.count), 36))
+                walkers = int(np.clip(round((0.6 + 0.6 * busy) * (1.3 * homes + paved / 22.0)), min(8, 2 * walks.count), 48))
         self._models(int(count), int(walkers), town)
         self._init_vehicles(int(count))
         self._init_walkers(int(walkers) if self.sidewalks is not None else 0)
@@ -757,27 +762,43 @@ class Traffic:
         nobody nearer than 230 m is ever moved, whether in sight or hidden by
         a building, so the person who walked round a corner is still there.
         """
-        self._gather_turn = getattr(self, "_gather_turn", 0) + 1
-        if self._gather_turn % 15:
-            return
         rng, walks, ego = self.rng, self.sidewalks, self._ego
         ex, ez = float(ego.position[0]), float(ego.position[2])
         if ex < -1e5:
             return
         lead = self.wleader < 0
-        far = lead & (self.wstate == WALK) & (np.hypot(self.wx - ex, self.wz - ez) > 230.0)
-        if not far.any():
+        if not getattr(self, "_gathered", False):
+            # The start of a drive: everyone is put round the player, near and far,
+            # so there are people to be seen from the first moment.
+            self._gathered = True
+            self._settle(np.where(lead)[0], 18.0, 190.0)
             return
+        self._gather_turn = getattr(self, "_gather_turn", 0) + 1
+        if self._gather_turn % 15:
+            return
+        far = lead & (self.wstate == WALK) & (np.hypot(self.wx - ex, self.wz - ez) > 230.0)
+        if far.any():
+            self._settle(np.where(far)[0][:8], 100.0, 190.0)
+
+    def _settle(self, who: np.ndarray, nearest: float, furthest: float) -> None:
+        """Put the people ``who`` down between ``nearest`` and ``furthest`` metres from the player."""
+        rng, walks, ego = self.rng, self.sidewalks, self._ego
+        ex, ez = float(ego.position[0]), float(ego.position[2])
         reach = np.hypot(walks.spot_x - ex, walks.spot_z - ez)
-        near = np.where((reach > 100.0) & (reach < 190.0))[0]
+        near = np.where((reach > nearest) & (reach < furthest))[0]
         if not len(near):
             return
         yard = walks.yard[walks.spot_stretch[near]]
+        # Ahead of the player sooner than behind: the way they move, or face when stopped.
         speed = float(np.hypot(ego.velocity[0], ego.velocity[2]))
-        ahead = (walks.spot_x[near] - ex) * ego.velocity[0] + (walks.spot_z[near] - ez) * ego.velocity[2] > 0.0
-        weight = np.where(ahead | (speed < 1.0), 4.0, 1.0)
-        lx, lz = self.wx[lead], self.wz[lead]
-        for i in np.where(far)[0][:8]:
+        ahead_x, ahead_z = (ego.velocity[0], ego.velocity[2]) if speed > 1.0 else (math.sin(ego.yaw), math.cos(ego.yaw))
+        ahead = (walks.spot_x[near] - ex) * ahead_x + (walks.spot_z[near] - ez) * ahead_z > 0.0
+        weight = np.where(ahead, 4.0, 1.0)
+        lead = self.wleader < 0
+        staying = lead.copy()
+        staying[who] = False
+        lx, lz = self.wx[staying], self.wz[staying]
+        for i in who:
             fits = ~yard if self.wklass[i] == CYCLIST else np.ones(len(near), dtype=bool)
             if not fits.any():
                 continue
@@ -795,6 +816,7 @@ class Traffic:
             self.ws[i] = float(np.clip(walks.spot_s[spot] + rng.uniform(-14.0, 14.0), walks.lo[k], walks.hi[k]))
             self.wacross[i] = float(walks.across(k, rng))
             self.wdir[i] = float(rng.choice([-1.0, 1.0]))
+            self.wstate[i] = WALK
             # Where they now are, for whoever is placed next.
             lx = np.append(lx, walks.spot_x[spot])
             lz = np.append(lz, walks.spot_z[spot])

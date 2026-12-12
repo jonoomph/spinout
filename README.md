@@ -186,6 +186,10 @@ The meshes are about 1,500 triangles each, so nothing is swapped for a simpler s
 
 The built-in driver (`S`) is an adaptive cruise control as well: its radar picks out the nearest vehicle, person or cyclist in the car's own path, and the car matches its speed, keeps a 1.6 s gap and queues down to a standstill (`src/controllers/follow.py`). The radar looks forward only, so it does not see traffic coming from the side at a junction.
 
+It also makes room (`src/controllers/avoid.py`): when something coming the other way would pass too close, the driving line moves towards the car's own side of the road, by up to 1.8 m, which on a one-lane road puts the outside wheels off the pavement as the traffic itself does. It stays over until everything has gone by, then comes back. Where moving over cannot make room it slows, to a stop if it must. Nobody drives along the middle lane of a three or five lane road: it belongs to neither direction.
+
+Reverse is a gear like the others: each car has its gearbox's own reverse ratio, and the gearbox only changes direction at a standstill. On the keyboard, hold Down after the car has stopped to back up, and Up to stop and go forwards again.
+
 Not there yet: deliberate lane changes and cut-ins (traffic only changes lanes where its route does), people waiting for the walk signal (they cross on gaps in traffic), hazard lights, and headlights that light the road (lamps glow at night but cast no beam).
 
 ## Radar and lidar

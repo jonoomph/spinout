@@ -1182,6 +1182,9 @@ class Environment:
         if lead is not None and getattr(self._controller, "following", False):
             what = {5: "person", 6: "cyclist"}.get(lead.kind, "vehicle")
             parts.append(f"following {what} {lead.distance:.0f} m ahead at {max(lead.speed, 0.0) * 2.23694:.0f} mph")
+        evader = getattr(self._controller, "evader", None) if self._controller_following_last_step else None
+        if evader is not None and evader.reason:
+            parts.append(evader.reason)
         route = self.world.route if getattr(self, "world", None) is not None else None
         projection = planner._last_projection
         if route is not None and projection is not None:
@@ -1944,6 +1947,11 @@ class Environment:
         self._last_driver_command = applied_cmd
         self._controller_hud = self._resolve_hud_labels()
         self._controller_enabled_last_step = controller_enabled
+
+        if following and self.car.in_reverse and not self.car.select_reverse(False):
+            # A controller drives forwards: if it is handed a car rolling
+            # backwards, the car is stopped first and then put in drive.
+            applied_cmd = DriverCommand(steer=applied_cmd.steer, throttle=0.0, brake=1.0)
 
         self.car.steer = float(applied_cmd.steer)
         self.car.accel = float(applied_cmd.throttle)

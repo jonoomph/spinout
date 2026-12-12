@@ -56,6 +56,9 @@ class PlannerPreviewer:
         self.merge_limits = MergeLimits()
         self._merge: MergePath | None = None
         self._merge_start_s: float = 0.0
+        # The driving line moved bodily sideways, metres left of the road line:
+        # set by a controller making room for something (see controllers/avoid.py).
+        self.line_shift: float = 0.0
         self.comfort = ComfortLimits()
         self.speed = SpeedPlanner(self.comfort)
         self.stops: List[StopPoint] = []
@@ -254,7 +257,7 @@ class PlannerPreviewer:
                 lat_accel=preview.lat_accel[0] if preview.lat_accel else 0.0,
                 long_accel=preview.long_accel[0] if preview.long_accel else 0.0,
                 roll_lataccel=preview.roll_lataccel[0] if preview.roll_lataccel else 0.0,
-                lateral_error=road_error - offset,
+                lateral_error=road_error - offset - self.line_shift,
                 heading_error=_wrap_angle(road_heading_error - math.atan(slope)),
                 road_lateral_error=road_error,
                 road_heading_error=road_heading_error,
@@ -313,13 +316,14 @@ class PlannerPreviewer:
             off = np.zeros(len(sv))
         else:
             off = np.array([self.merge_at(s)[0] for s in stations], dtype=float)
+        off = off + self.line_shift
         out = np.column_stack([pos[:, 0] + nx * off, pos[:, 1] + nz * off, nx, nz, off])
         return [tuple(row) for row in out.tolist()]
 
     def _line_point(self, s_value: float) -> Tuple[float, float, float, float, float]:
         point, tangent, _ = self._sample_path(s_value)
         nx, nz = -float(tangent[1]), float(tangent[0])
-        offset = self.merge_at(s_value)[0]
+        offset = self.merge_at(s_value)[0] + self.line_shift
         return (float(point[0]) + nx * offset, float(point[1]) + nz * offset, nx, nz, float(offset))
 
     def clear_merge(self) -> None:
@@ -354,7 +358,7 @@ class PlannerPreviewer:
         # Size the manoeuvre for the speed the car is heading to, so a merge
         # planned while pulling away is not too sharp once it is up to speed.
         sizing_speed = max(speed, 0.5 * self._speed_limit_at(s_now))
-        self._merge = MergePath(road_error, slope, curvature, sizing_speed, self.merge_limits)
+        self._merge = MergePath(road_error - self.line_shift, slope, curvature, sizing_speed, self.merge_limits)
         self._merge_start_s = s_now
 
     def update_merge(
@@ -379,7 +383,7 @@ class PlannerPreviewer:
         if hold:
             s_now, road_error, _ = self._project(position)
             self._last_projection = (s_now, road_error, _)
-            if abs(road_error - self.merge_at(s_now)[0]) <= self.merge_limits.replan_error:
+            if abs(road_error - self.line_shift - self.merge_at(s_now)[0]) <= self.merge_limits.replan_error:
                 return
         self.plan_merge(position, heading, speed, lat_accel)
 

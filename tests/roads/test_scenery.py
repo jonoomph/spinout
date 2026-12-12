@@ -40,13 +40,16 @@ def test_streetscape_is_the_same_every_time_and_sound():
     assert np.allclose(np.linalg.norm(lit[:, 3:6], axis=1), 1.0, atol=1e-3)
 
 
-def test_only_towns_get_sidewalks_and_street_furniture():
+def test_only_towns_get_street_furniture_and_paving_goes_only_where_a_road_has_a_sidewalk():
     for template in ("country", "crossroad", "interchange"):
         world = world_for(template)
         lit, glow = build_streetscape(world.terrain, world.built, world.look_seed)
         tunnels = [sp for b in world.built.edges.values() for sp in b.edge.spans if sp.kind == "tunnel"]
+        paved = any(b.edge.spec.sidewalk > 0.0 for b in world.built.edges.values())
         if not tunnels:
-            assert len(lit) == 0 and len(glow) == 0
+            assert len(glow) == 0                       # no lamps out of town
+            assert (len(lit) > 0) == paved              # plain paving, and only beside those roads
+            assert not any(kind in ("lamp", "bench", "bin") for kind, *_ in world.sites)
 
 
 def test_tall_street_furniture_keeps_off_the_road():

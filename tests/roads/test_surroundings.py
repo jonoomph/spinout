@@ -145,6 +145,9 @@ def test_people_gather_round_the_player_and_those_nearby_are_left_alone():
     def near(limit):
         return np.hypot(traffic.wx - centre[0], traffic.wz - centre[1]) < limit
 
+    # The first step puts everyone round the player, some of them close by.
+    traffic.step(1.0 / 60.0, 0.0, ego)
+    assert int(near(90.0).sum()) >= 1
     before = int(near(230.0).sum())
     kept = np.where(near(200.0))[0]
     where = traffic.wstretch[kept].copy()

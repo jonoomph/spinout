@@ -51,6 +51,7 @@ class PedalModel:
                 # Work on a copy: asking the powertrain for torque shifts gears.
                 trial = copy.copy(powertrain)
                 trial.current_gear = 1
+                trial.reverse = False
                 for _ in range(len(getattr(trial, "gear_ratios", ())) + 1):
                     torque = float(trial.compute_wheel_torque(v / radius, 1.0))
             full.append(max(torque / (radius * mass), 0.3))

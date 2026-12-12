@@ -141,13 +141,20 @@ class Wheel:
 
 
 class PowerTrain:
-    def __init__(self, torque_curve, gear_ratios, final_drive, stall_rpm=None):
-        """Simple powertrain using engine torque curves and gearing."""
+    def __init__(self, torque_curve, gear_ratios, final_drive, stall_rpm=None, reverse_ratio=None):
+        """Simple powertrain using engine torque curves and gearing.
+
+        ``reverse_ratio`` is the gearbox's one reverse gear (left out: taken
+        to be about its first gear's, as it is in most gearboxes).
+        ``reverse`` says whether it is the gear engaged.
+        """
         # torque_curve keys come in as strings from JSON, convert and sort
         self.curve = sorted((float(rpm), torque) for rpm, torque in torque_curve.items())
         self.gear_ratios = gear_ratios
         self.final_drive = final_drive
         self.is_cvt = len(gear_ratios) == 2
+        self.reverse_ratio = float(reverse_ratio) if reverse_ratio else 0.9 * max(gear_ratios or [1.0])
+        self.reverse = False
         self.current_gear = 1
         self.current_ratio = gear_ratios[0] if gear_ratios else 1.0
         self.rpm = 0.0
@@ -173,6 +180,20 @@ class PowerTrain:
     def compute_wheel_torque(self, wheel_speed, throttle):
         """Return wheel torque and update current gear and rpm."""
         # wheel_speed is rad/s of the wheels (estimated from vehicle speed)
+        if self.reverse:
+            # One gear, and no other to change up to: the engine runs up to its
+            # limiter and the car goes no faster.  The torque is returned as a
+            # size; the car applies it backwards.
+            ratio = self.current_ratio = self.reverse_ratio
+            self.current_gear = -1
+            rpm_est = wheel_speed * ratio * self.final_drive * 60 / (2 * math.pi)
+            if throttle > 0 and wheel_speed < 5.0 and self.stall_rpm:
+                rpm_est = max(rpm_est, self.stall_rpm)          # the converter lets it rev from rest
+            limited = rpm_est >= self.max_rpm
+            self.rpm = max(self.idle_rpm, min(rpm_est, self.max_rpm))
+            return 0.0 if limited else self._torque_at_rpm(self.rpm) * ratio * self.final_drive
+        if self.current_gear < 1:
+            self.current_gear = 1
         if self.is_cvt:
             max_ratio = max(self.gear_ratios)
             min_ratio = min(self.gear_ratios)
@@ -367,7 +388,8 @@ class Car:
         gear_ratios = engine_data.get("gear_ratios", [1.0])
         final_drive = engine_data.get("final_drive", 1.0)
         stall_rpm = engine_data.get("stall_rpm")
-        self.powertrain = PowerTrain(torque_curve, gear_ratios, final_drive, stall_rpm)
+        self.powertrain = PowerTrain(torque_curve, gear_ratios, final_drive, stall_rpm,
+                                     engine_data.get("reverse_ratio"))
         self.drive_efficiency = engine_data.get("drivetrain_efficiency", 0.05)
         trans = car_data.get("transmission", {})
         self.trans_type = trans.get("type", "auto")
@@ -573,7 +595,30 @@ class Car:
             )
         else:
             total_torque = base_torque * self.accel
+        if self.powertrain.reverse:
+            total_torque = -total_torque            # the same engine, turning the wheels the other way
         self.drive_torque_per_wheel = total_torque / len(driven)
+
+    @property
+    def in_reverse(self) -> bool:
+        return bool(self.powertrain.reverse)
+
+    def select_reverse(self, reverse: bool) -> bool:
+        """Move the lever between drive and reverse; True if that is now the gear.
+
+        A gearbox only takes the other direction at a standstill: while the
+        car is rolling the lever is locked out and nothing changes.
+        """
+        reverse = bool(reverse)
+        if reverse == self.powertrain.reverse:
+            return True
+        forward = self.body.rot.rotate(np.array([0.0, 0.0, 1.0]))
+        if abs(float(np.dot(self.body.vel, forward))) > 0.5:
+            return False
+        self.powertrain.reverse = reverse
+        if not reverse:
+            self.powertrain.current_gear = 1
+        return True
 
     def _build_wheels(
         self,

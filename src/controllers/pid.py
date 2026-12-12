@@ -9,6 +9,7 @@ from typing import Optional
 import numpy as np
 
 from .controller import BaseController
+from .avoid import AvoidGains, Evader
 from .follow import FollowGains, Lead, LeadFinder, follow_accel
 from .longitudinal import SpeedController, SpeedGains
 from src.sim.control_api import DriverCommand, TelemetrySnapshot
@@ -496,12 +497,14 @@ class PIDDriveController(PIDSteeringController):
         control_rate_hz: float = 10.0,
         pedal_deadband: float = 0.02,
         follow_gains: Optional[FollowGains] = None,
+        avoid_gains: Optional[AvoidGains] = None,
     ) -> None:
         super().__init__(gains, steer_limit=steer_limit, control_rate_hz=control_rate_hz)
         self.name = "pid-drive"
         self.speed = SpeedController(speed_gains)
         self.pedal_deadband = pedal_deadband
         self.leads = LeadFinder(follow_gains)
+        self.evader = Evader(avoid_gains)
         self.lead: Optional[Lead] = None
         #: True while the lead, not the plan, sets the car's speed.
         self.following = False
@@ -510,21 +513,41 @@ class PIDDriveController(PIDSteeringController):
         super().reset()
         self.speed.reset()
         self.leads.reset()
+        self.evader.reset()
+        self._shift_line(0.0)
         self.lead, self.following = None, False
+
+    def disable(self) -> None:  # type: ignore[override]
+        super().disable()
+        self.evader.reset()
+        self._shift_line(0.0)
+
+    def _shift_line(self, shift: float) -> None:
+        planner = getattr(getattr(self, "_env", None), "_planner", None)
+        if planner is not None:
+            planner.line_shift = float(shift)
 
     def step(self, telemetry: TelemetrySnapshot, manual: DriverCommand) -> DriverCommand:
         command = super().step(telemetry, manual)
         if not self.enabled:
             return command
+        dt = max(self.dt or 0.1, 1e-6)
+        self.lead = self.leads.find(self._env, telemetry, dt)
+        # Make room for what is coming, or standing at the lane's edge: the
+        # line moves over and the steering above follows it from the next step.
+        world = getattr(self._env, "world", None)
+        side = float(getattr(getattr(world, "convention", None), "side_sign", -1.0))
+        shift, room = self.evader.step(self.leads.seen, telemetry.state.v_ego, side, dt)
+        self._shift_line(shift)
         if manual.throttle > self.pedal_deadband or manual.brake > self.pedal_deadband:
             # The driver has the pedals; start afresh when they let go.
             self.speed.reset()
             return command
-        dt = max(self.dt or 0.1, 1e-6)
-        self.lead = self.leads.find(self._env, telemetry, dt)
         follow = None
         if self.lead is not None:
             follow = follow_accel(self.lead, telemetry.state.v_ego, self.leads.gains)
+        if room is not None:
+            follow = room if follow is None else min(follow, room)
         throttle, brake = self.speed.step(telemetry, getattr(self._env, "car", None), dt, follow)
         self.following = follow is not None and follow <= self.speed.last_request + 1e-6
         return DriverCommand(steer=command.steer, throttle=throttle, brake=brake)

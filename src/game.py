@@ -10,6 +10,7 @@ helper.  The script is intentionally small – all simulation details live in
 
 import os
 
+import numpy as np
 import pygame
 
 from src import splash
@@ -86,6 +87,7 @@ def main() -> None:
     auto_steer_enabled = False
 
     done = False
+    lever_held = 0.0            # how long the key that would change direction has been held at a standstill
     info: dict = {}
     while not done:
         events = pygame.event.get()
@@ -116,6 +118,21 @@ def main() -> None:
 
         keys = pygame.key.get_pressed()
         steer, accel, brake, _ = get_controls(keys)
+        if not has_joystick():
+            # On a keyboard the down key is the brake until the car has stopped;
+            # held a moment longer it puts the gearbox in reverse and is then the
+            # accelerator, with the up key the brake, until the same is done the
+            # other way.  The gearbox itself only changes direction at a standstill.
+            car = env.car
+            back = keys[pygame.K_UP] if car.in_reverse else keys[pygame.K_DOWN]
+            other = keys[pygame.K_DOWN] if car.in_reverse else keys[pygame.K_UP]
+            stopped = float(np.linalg.norm(car.body.vel)) < 0.3
+            lever_held = lever_held + env.dt if (back and not other and stopped) else 0.0
+            if lever_held > 0.35 and car.select_reverse(not car.in_reverse):
+                lever_held = 0.0
+            if car.in_reverse:
+                accel, brake = (ACCEL_MAX if keys[pygame.K_DOWN] and not keys[pygame.K_UP] else 0,
+                                BRAKE_MAX if keys[pygame.K_UP] and not keys[pygame.K_DOWN] else 0)
         command = DriverCommand(
             steer=steer / STEER_MAX,
             throttle=accel / ACCEL_MAX,
