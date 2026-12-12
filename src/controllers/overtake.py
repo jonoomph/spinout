@@ -16,14 +16,15 @@ It passes only:
     would be back in its lane,
   - when nothing slower is in the passing lane ahead.
 
-The radar looks forward only: the car being passed is tracked by dead
-reckoning once it is alongside, and traffic coming up behind in the passing
-lane is not seen (it keeps its distance from the car, as from any other).
+What is ahead is known as a driver sees it through the windscreen (see
+``src.sim.truth``): the car being passed is tracked by dead reckoning once it
+is alongside, and traffic coming up behind in the passing lane is not yet
+taken into account (it keeps its distance from the car, as from any other).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import math
 from typing import Optional, Tuple
 
@@ -96,7 +97,7 @@ class RouteAhead:
 
 @dataclass
 class _Target:
-    """The car being passed: how far ahead of the radar it is, and its speed."""
+    """The car being passed: how far ahead of the car's front it is, and its speed."""
 
     distance: float
     speed: float
@@ -111,9 +112,6 @@ class Passer:
 
     def reset(self) -> None:
         self.move: Optional[LaneMove] = None
-        # The move as it was a control period ago: the radar's sideways
-        # positions are measured from the driving line as it was then.
-        self._seen_move: Optional[LaneMove] = None
         self.target: Optional[_Target] = None
         self._since = math.inf          # time since the last pass ended
         self._held = 0.0
@@ -125,11 +123,11 @@ class Passer:
         return self.move is not None
 
     def _lanes(self, seen, s: float, line_shift: float) -> Optional[Tuple[np.ndarray, ...]]:
-        """Radar returns as ``(ahead, sideways from the route's lane, speed, kind)``."""
+        """Road users as ``(ahead, sideways from the route's lane, speed, kind)``."""
         if seen is None or not len(seen[0]):
             return None
         ahead, left, speed, kind = (np.asarray(a, dtype=float) for a in seen)
-        move = self._seen_move
+        move = self.move
         shift = np.array([move.sample(s + a)[0] for a in ahead]) if move is not None else 0.0
         return ahead, left + shift + line_shift, speed, kind
 
@@ -139,15 +137,10 @@ class Passer:
 
         ``s`` is the car's station and ``v`` its speed, ``want`` the speed it
         would hold with the road to itself.  ``lead`` is the follower's lead
-        and ``seen`` everything the radar has, sideways from the driving line
-        as it was last period (``line_shift`` is how far that line was moved
+        and ``seen`` every road user ahead, sideways from the driving line
+        (``line_shift`` is how far that line was moved
         over for other reasons; see ``avoid.py``).
         """
-        move = self._step(s, v, want, lead, seen, road, line_shift, dt)
-        self._seen_move = replace(move) if move is not None else None
-        return move
-
-    def _step(self, s, v, want, lead, seen, road, line_shift, dt) -> Optional[LaneMove]:
         g = self.gains
         tracks = self._lanes(seen, s, line_shift)
         if self.move is None:
@@ -207,7 +200,6 @@ class Passer:
 
     def reset_move(self) -> None:
         self.move, self.target, self._since = None, None, 0.0
-        self._seen_move = None
 
     # ------------------------------------------------------------------
 
@@ -228,7 +220,7 @@ class Passer:
         return bool(np.any(there & (speed < want - 1.0)))
 
     def _track(self, v: float, tracks, dt: float) -> None:
-        """Follow the car being passed: by radar while it is ahead, by reckoning once beside."""
+        """Follow the car being passed: by sight while it is ahead, by reckoning once beside."""
         t = self.target
         if t is None:
             return

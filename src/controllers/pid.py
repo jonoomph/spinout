@@ -479,7 +479,7 @@ class PIDDriveController(PIDSteeringController):
     planned speed and acceleration: slowing for bends, stopping at stop signs
     and red lights, and pulling away again gently.
 
-    It is also an adaptive cruise control: the radar picks out whatever is
+    It is also an adaptive cruise control: it picks out whatever is
     ahead in the car's path (:mod:`~src.controllers.follow`), and the car
     matches its speed and keeps a time gap behind it, down to a standstill.
     ``lead`` is what it is following, if anything.

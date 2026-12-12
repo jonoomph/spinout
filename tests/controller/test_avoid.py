@@ -92,7 +92,7 @@ def test_goes_round_someone_at_the_edge_of_the_lane_only_if_nothing_is_coming():
 
 
 def test_eases_off_for_someone_walking_along_the_shoulder():
-    walker = (60.0, -2.2, 1.4, 5)                        # at the edge of the road on the car's side
+    walker = (60.0, -1.85, 1.4, 5)                       # near side at the edge of the road on the car's side
     evader = Evader()
     cap = _run(evader, _seen(walker), v=24.0, seconds=0.3)
     assert cap is not None and cap < 0.0 and evader.reason
@@ -100,11 +100,11 @@ def test_eases_off_for_someone_walking_along_the_shoulder():
     assert evader.shift > 0.0
     # Further off, it slows less; far enough, not at all.
     caps = []
-    for left in (-2.4, -3.2, -4.0):
+    for left in (-2.05, -2.85, -3.65):
         e = Evader()
         caps.append(_run(e, _seen((70.0, left, 1.4, 5)), v=18.0, seconds=0.1) or 0.0)
     assert caps[0] < caps[1] < caps[2] <= 0.0
-    assert _run(Evader(), _seen((40.0, -6.0, 1.4, 5)), v=24.0) is None
+    assert _run(Evader(), _seen((40.0, -5.65, 1.4, 5)), v=24.0) is None
 
 
 def test_passes_people_at_town_speed_without_slowing():

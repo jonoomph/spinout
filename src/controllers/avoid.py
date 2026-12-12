@@ -1,4 +1,4 @@
-"""Keeping clear of what the radar sees: moving over for oncoming traffic and round things at the lane's edge.
+"""Keeping clear of road users: moving over for oncoming traffic and round things at the lane's edge.
 
 The driving line is moved sideways, smoothly, and moved back when the way is
 clear.  On a narrow road that means meeting an oncoming car with the outside
@@ -43,7 +43,7 @@ class AvoidGains:
       oncoming_least: smallest move made for oncoming traffic; less, and the car
         keeps its line, as a driver does for a car close by in its own lane [m]
       oncoming_settle: how long the need must last before the car moves (one
-        stray radar return is not a car over the line) [s]
+        moment's wobble is not a car over the line) [s]
     """
 
     car_half: float = 0.92
@@ -65,8 +65,6 @@ class AvoidGains:
     oncoming_settle: float = 0.4
 
 
-# Half-widths taken for what the radar reports: vehicles, people, cyclists.
-_HALF = {4: 1.0, 5: 0.35, 6: 0.4}
 _PEOPLE = (5, 6)
 
 
@@ -87,8 +85,9 @@ class Evader:
     def step(self, seen, v: float, side: float, dt: float) -> Tuple[float, Optional[float]]:
         """Move the line for this control period.
 
-        ``seen`` is ``(ahead, left, speed, kind)`` arrays of what the radar
-        has: metres ahead, metres left of the driving line as it now is, speed
+        ``seen`` is ``(ahead, left, speed, kind)`` arrays of the road users
+        ahead, each at its nearest part (see ``src.sim.truth``): metres ahead,
+        metres left of the driving line as it now is, speed
         along the car's heading, and kind (the line's present shift is added
         back here, so everything is reckoned from the road's own line).  ``side`` is -1 where traffic keeps
         right.  Returns the line's shift (left-positive) and a cap on the
@@ -105,17 +104,13 @@ class Evader:
         else:
             ahead, left, speed, kind = (np.asarray(a, dtype=float) for a in seen)
             left = left + self.shift            # from the road's line, not the moved one
-            half = np.array([_HALF.get(int(k), 1.0) for k in kind])
-            clear = g.car_half + half + g.margin
+            # Each is given at its near side, so room is reckoned from that.
+            clear = g.car_half + g.margin
             # How far towards the middle of the road each thing is from the line (the far side positive).
             out = -side * left
             coming = speed < -1.0
             meet = ahead / np.maximum(v - speed, 0.1)
             oncoming_near = bool(np.any(coming & (ahead < 110.0)))
-            # The radar puts a car at its nearest return, which for one coming the
-            # other way is its near side, not its middle: room is reckoned from that.
-            # (Taken as the middle, every car keeping to its own lane on an ordinary
-            # road looked to be over the line, and the car edged off for all of them.)
             side_clear = g.car_half + g.oncoming_margin
             # Only traffic really coming down the other lane: a car creeping round
             # a corner at a junction is waited for, not edged away from.
@@ -131,9 +126,9 @@ class Evader:
                     own, reason = room, "making room for oncoming traffic"
             # Things standing or dawdling at the edge of the lane: go round them, a little.
             closing = v - speed
-            near = ~coming & (closing > 2.0) & (ahead < max(22.0, 3.0 * v)) & (np.abs(left) < clear) & (np.abs(left) > 0.75)
+            near = ~coming & (closing > 2.0) & (ahead < max(22.0, 3.0 * v)) & (np.abs(left) < clear) & (np.abs(left) > 0.5)
             for i in np.where(near)[0]:
-                need = float(clear[i] - abs(left[i]))
+                need = float(clear - abs(left[i]))
                 towards_own = out[i] > 0.0              # it is on the far side, so the car's own side is away from it
                 if towards_own:
                     if need > own:
@@ -143,12 +138,12 @@ class Evader:
             # People and cyclists close to the road: more room, and less speed.
             person = np.isin(kind, _PEOPLE) & (ahead < max(30.0, 4.0 * v)) & (np.abs(left) < g.people_band)
             for i in np.where(person)[0]:
-                need = float(g.car_half + half[i] + g.people_margin - abs(left[i]))
+                need = float(g.car_half + g.people_margin - abs(left[i]))
                 if need > 0.0 and out[i] <= 0.0:
                     # On the car's own side: ease towards the middle, as far as it may.
                     cross = max(cross, min(need, g.max_cross))
                 # The gap there will be, with the line where it is now.
-                gap = abs(left[i] - self.shift) - g.car_half - half[i]
+                gap = abs(left[i] - self.shift) - g.car_half
                 limit = max(float(speed[i]), 0.0) + float(np.interp(gap, g.people_gap, g.people_pass))
                 if v > limit:
                     room = max(float(ahead[i]) - 3.0, 1.0)
