@@ -11,6 +11,22 @@ ACCEL_MAX = 32
 BRAKE_MAX = 32
 
 
+# The physics runs 300 times a second on vectors of three numbers, where
+# numpy's general routines spend nearly all their time on bookkeeping.  These
+# do the same arithmetic, in the same order, directly.
+
+def _cross3(a, b):
+    """``np.cross`` of two 3-vectors."""
+    ax, ay, az = a.tolist()
+    bx, by, bz = b.tolist()
+    return np.array([ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx])
+
+
+def _norm3(v):
+    """``np.linalg.norm`` of a vector."""
+    return math.sqrt(v.dot(v))
+
+
 class Quaternion:
     def __init__(self, w=1, x=0, y=0, z=0):
         self.arr = np.array([w, x, y, z], dtype=float)
@@ -44,9 +60,19 @@ class Quaternion:
         return Quaternion(self.w, -self.x, -self.y, -self.z)
 
     def rotate(self, v):
-        qv = Quaternion(0, v[0], v[1], v[2])
-        res = self.multiply(qv).multiply(self.conjugate())
-        return np.array([res.x, res.y, res.z])
+        # q * (0, v) * conjugate(q), written out term by term.
+        a0, a1, a2, a3 = self.arr.tolist()
+        v0, v1, v2 = v.tolist() if isinstance(v, np.ndarray) else v
+        w = -a1 * v0 - a2 * v1 - a3 * v2
+        x = a0 * v0 + a2 * v2 - a3 * v1
+        y = a0 * v1 - a1 * v2 + a3 * v0
+        z = a0 * v2 + a1 * v1 - a2 * v0
+        c1, c2, c3 = -a1, -a2, -a3
+        return np.array([
+            w * c1 + x * a0 + y * c3 - z * c2,
+            w * c2 - x * c3 + y * a0 + z * c1,
+            w * c3 + x * c2 - y * c1 + z * a0,
+        ])
 
     def from_axis_angle(self, axis, angle):
         s = math.sin(angle / 2)
@@ -73,7 +99,7 @@ class RigidBody:
     def apply_force(self, f, at_pos):
         self.force += f
         rel_pos = at_pos - self.pos
-        torque = np.cross(rel_pos, f)
+        torque = _cross3(rel_pos, f)
         self.torque += torque
 
     def update(self, dt):
@@ -92,10 +118,10 @@ class RigidBody:
         I_body = np.diag(self.inertia)
         I_world = R @ I_body @ R.T
         angaccel = np.linalg.solve(
-            I_world, self.torque - np.cross(self.angvel, I_world @ self.angvel)
+            I_world, self.torque - _cross3(self.angvel, I_world @ self.angvel)
         )
         self.angvel += angaccel * dt
-        angvel_mag = np.linalg.norm(self.angvel)
+        angvel_mag = _norm3(self.angvel)
         if angvel_mag > 0:
             angle = angvel_mag * dt
             axis = self.angvel / angvel_mag
@@ -332,8 +358,8 @@ class Terrain:
         dyx = self.get_height(x + dx, z, True, False, y) - self.get_height(x - dx, z, True, False, y)
         dyz = self.get_height(x, z + dx, True, False, y) - self.get_height(x, z - dx, True, False, y)
         normal = np.array([-dyx / (2 * dx), 1, -dyz / (2 * dx)])
-        norm = np.linalg.norm(normal)
-        if norm == 0 or not np.isfinite(norm):
+        norm = _norm3(normal)
+        if norm == 0 or not math.isfinite(norm):
             return np.array([0.0, 1.0, 0.0])
         return normal / norm
 
@@ -574,7 +600,7 @@ class Car:
             return
 
         # estimate wheel speed from vehicle linear speed for more stable shifting
-        speed = np.linalg.norm(self.body.vel)
+        speed = _norm3(self.body.vel)
         wheel_speed = speed / driven[0].radius
         base_torque = self.powertrain.compute_wheel_torque(wheel_speed, self.accel)
         self.engine_rpm = self.powertrain.rpm
@@ -675,13 +701,13 @@ class Car:
         gravity = np.array([0.0, -9.81, 0.0]) * self.body.mass
         self.body.apply_force(gravity, self.body.pos)
         rel_vel = self.body.vel - self.wind_velocity
-        rel_speed = np.linalg.norm(rel_vel)
+        rel_speed = _norm3(rel_vel)
         if rel_speed > 1e-6:
             drag_mag = 0.5 * AIR_DENSITY * self.drag_coeff * self.frontal_area * rel_speed**2
             drag = -drag_mag * (rel_vel / rel_speed)
             self.body.apply_force(drag, self.body.pos)
 
-        ground_speed = np.linalg.norm(self.body.vel)
+        ground_speed = _norm3(self.body.vel)
         if ground_speed > 1e-6:
             rr_mag = self.body.mass * 9.81 * (self.c_rr0 + self.rr_k_v * ground_speed)
             rr = -rr_mag * (self.body.vel / ground_speed)
@@ -724,7 +750,7 @@ class Car:
             wheel.bottomed = False
             return 0
         rel_pos = pos - self.body.pos
-        vel_at = self.body.vel + np.cross(self.body.angvel, rel_pos)
+        vel_at = self.body.vel + _cross3(self.body.angvel, rel_pos)
         bump = 0.0
         if wheel.bottomed:
             bump = wheel.spring_k * 50 * (raw_comp - wheel.suspension_travel)
@@ -740,21 +766,19 @@ class Car:
         load = normal_f
         contact_vel = vel_at - normal * np.dot(vel_at, normal)
         if wheel.is_front:
-            speed = np.linalg.norm(self.body.vel)
+            speed = _norm3(self.body.vel)
             steer_limit = self.max_steer_angle / (1 + speed / self.speed_steer_scale)
             target = -self.steer * steer_limit
-            wheel.target_steer = np.clip(target, -steer_limit, steer_limit)
+            wheel.target_steer = min(max(target, -steer_limit), steer_limit)
             wheel.steer_angle += (wheel.target_steer - wheel.steer_angle) * self.steering_rate * dt
         else:
             wheel.steer_angle = 0
-        local_fwd = np.array(
-            [math.sin(wheel.steer_angle), 0, math.cos(wheel.steer_angle)]
-        )
+        local_fwd = (math.sin(wheel.steer_angle), 0.0, math.cos(wheel.steer_angle))
         wheel_fwd = self.body.rot.rotate(local_fwd)
         forward = wheel_fwd - normal * np.dot(wheel_fwd, normal)
-        forward /= np.linalg.norm(forward) or 1
-        right = np.cross(normal, forward)
-        right /= np.linalg.norm(right) or 1
+        forward /= _norm3(forward) or 1
+        right = _cross3(normal, forward)
+        right /= _norm3(right) or 1
         long_v = np.dot(contact_vel, forward)
         lat_v = np.dot(contact_vel, right)
         alpha = math.atan2(lat_v, abs(long_v) + 0.1)
@@ -894,7 +918,7 @@ class Car:
                 continue
             normal = self.terrain.get_normal(pos[0], pos[2])
             rel_pos = pos - self.body.pos
-            vel = self.body.vel + np.cross(self.body.angvel, rel_pos)
+            vel = self.body.vel + _cross3(self.body.angvel, rel_pos)
             penetration = ground_h - pos[1]
             spring_f = 35000 * penetration
             damper_f = -3000 * vel[1]
@@ -915,7 +939,7 @@ class Car:
     def update(self, dt):
         self._apply_gravity_drag()
         self._update_powertrain()
-        car_up = self.body.rot.rotate(np.array([0, 1, 0]))
+        car_up = self.body.rot.rotate((0.0, 1.0, 0.0))
         self.is_upside_down = car_up[1] < -0.7
         g_front = (
             np.array([0.0, -9.81, 0.0])

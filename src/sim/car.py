@@ -9,6 +9,7 @@ from .colors import (
 )
 from .constants import AIR_DENSITY
 from .carmodel import car_model, wire_vertices
+from .physics import _cross3
 
 
 def _wheel_points(offset_pos, axle_dir, v1, v2, angle, radius, num):
@@ -16,13 +17,15 @@ def _wheel_points(offset_pos, axle_dir, v1, v2, angle, radius, num):
     sin_a = math.sin(angle)
     t = np.linspace(0, 2 * math.pi, num, endpoint=False)
     local = np.outer(np.cos(t), v1) + np.outer(np.sin(t), v2)
+    ax, ay, az = axle_dir.tolist()
+    lx, ly, lz = local[:, 0], local[:, 1], local[:, 2]
+    turned = np.stack([ay * lz - az * ly, az * lx - ax * lz, ax * ly - ay * lx], axis=1)  # axle x local
     rot = (
         local * cos_a
-        - np.cross(axle_dir, local) * sin_a
+        - turned * sin_a
         + np.outer(np.dot(local, axle_dir), axle_dir) * (1 - cos_a)
     )
-    pts = offset_pos + rot * radius
-    return list(pts)
+    return offset_pos + rot * radius
 
 
 def collect_car_vertices(car, car_up, car_dir, dt, wheel_spin_accum, wire=True, sensors=()):
@@ -49,7 +52,6 @@ def collect_car_vertices(car, car_up, car_dir, dt, wheel_spin_accum, wire=True, 
         np.array([-half_width, -half_height + car.body_offset, half_length]),
         np.array([-half_width, -half_height + car.body_offset, -half_length]),
     ]
-    world_corners = [car.body.pos + car.body.rot.rotate(c) for c in corners_rel]
     if wire:
         main_vertices.extend(wire_vertices(car, car_model(car, sensors), CAR_BODY_COLOR).ravel().tolist())
 
@@ -87,10 +89,10 @@ def collect_car_vertices(car, car_up, car_dir, dt, wheel_spin_accum, wire=True, 
         axle_dir_norm = np.linalg.norm(axle_dir)
         axle_dir = axle_dir / axle_dir_norm if axle_dir_norm > 0 else axle_dir
         arbitrary = np.array([0, 1, 0]) if abs(axle_dir[1]) < 0.9 else np.array([1, 0, 0])
-        v1 = np.cross(axle_dir, arbitrary)
+        v1 = _cross3(axle_dir, arbitrary)
         v1_norm = np.linalg.norm(v1)
         v1 = v1 / v1_norm if v1_norm > 0 else v1
-        v2 = np.cross(axle_dir, v1)
+        v2 = _cross3(axle_dir, v1)
         v2_norm = np.linalg.norm(v2)
         v2 = v2 / v2_norm if v2_norm > 0 else v2
         tire_width = car.tire_width
@@ -109,18 +111,15 @@ def collect_car_vertices(car, car_up, car_dir, dt, wheel_spin_accum, wire=True, 
             )
             for off in offsets
         ]
-        for points in points_lists:
-            for i in range(num_points):
-                p1 = points[i]
-                p2 = points[(i + 1) % num_points]
-                main_vertices.extend(list(p1) + tire_color)
-                main_vertices.extend(list(p2) + tire_color)
-        connect_indices = list(range(0, num_points, num_points // 8))
-        for i in connect_indices:
-            p1 = points_lists[0][i]
-            p2 = points_lists[1][i]
-            main_vertices.extend(list(p1) + tire_color)
-            main_vertices.extend(list(p2) + tire_color)
+        # Each rim as segments from one point to the next, then the treads across.
+        across = slice(0, num_points, num_points // 8)
+        ends = [np.stack([points, np.roll(points, -1, axis=0)], axis=1).reshape(-1, 3) for points in points_lists]
+        ends.append(np.stack([points_lists[0][across], points_lists[1][across]], axis=1).reshape(-1, 3))
+        ends = np.concatenate(ends)
+        rows = np.empty((len(ends), 7))
+        rows[:, :3] = ends
+        rows[:, 3:] = tire_color
+        main_vertices.extend(rows.ravel().tolist())
         # Flip sign so visual spin matches forward travel direction
         wheel_spin_accum[idx] = spin_angle - wheel.ang_vel * dt
 
@@ -165,6 +164,7 @@ def collect_car_vertices(car, car_up, car_dir, dt, wheel_spin_accum, wire=True, 
             indicator_length = min(0.6 + wind_mag * 0.45, 3.2)
             ambient_color = list(AMBIENT_WIND_COLOR)
             top_edges = ((0, 1), (1, 5), (5, 4), (4, 0))
+            world_corners = [car.body.pos + car.body.rot.rotate(c) for c in corners_rel]
             for a, b in top_edges:
                 start_pos = 0.5 * (world_corners[a] + world_corners[b])
                 end_pos = start_pos + wind_dir * indicator_length

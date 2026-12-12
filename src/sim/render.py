@@ -542,6 +542,8 @@ class RenderContext:
         self._fog_scroll += wind * dt * (6.0 + 4.5 * self.rain_intensity)
         self._fog_field_clock += dt * (0.8 + 1.4 * self.rain_intensity)
 
+        if not (self.fog_vao is not None and (self.fog_density > 0.0 or self.rain_intensity > 0.01)):
+            return  # none are drawn (see render_weather)
         verts = self._fog_vertices
         offsets = self._fog_sheet_offsets
         widths = self._fog_sheet_radius
@@ -1071,41 +1073,54 @@ class RenderContext:
         self.ctx.clear(0.0, 0.0, 0.0, 1.0, depth=1.0)
         self.render_skybox()
 
+    _COMMON_UNIFORMS = (
+        'cam_pos', 'fog_density', 'fog_color', 'wetness', 'light_dir', 'light_color', 'ambient_k', 'sky_brightness',
+        'rain_strength', 'rain_time', 'headlight_dir', 'headlight_pos0', 'headlight_pos1', 'headlight_intensity',
+        'headlight_range',
+    )
+
     def _apply_common_uniforms(self, prog):
-        if 'cam_pos' in prog:
-            prog['cam_pos'].value = tuple(self.camera_pos)
-        if 'fog_density' in prog:
-            prog['fog_density'].value = self.fog_density
-        if 'fog_color' in prog:
-            prog['fog_color'].value = tuple(self.fog_color)
-        if 'wetness' in prog:
-            prog['wetness'].value = self.wetness
-        if 'light_dir' in prog:
-            prog['light_dir'].value = tuple(self.light_dir)
-        if 'light_color' in prog:
-            prog['light_color'].value = tuple(self.light_color)
-        if 'ambient_k' in prog:
+        # Which of them a program has does not change: looked up once and kept
+        # with the program (asking it by name each time is slow).
+        has = prog.extra
+        if not isinstance(has, dict) or 'common' not in has:
+            has = prog.extra = dict(has) if isinstance(has, dict) else {}
+            has['common'] = {name: prog[name] for name in self._COMMON_UNIFORMS if name in prog}
+        has = has['common']
+        if 'cam_pos' in has:
+            has['cam_pos'].value = tuple(self.camera_pos)
+        if 'fog_density' in has:
+            has['fog_density'].value = self.fog_density
+        if 'fog_color' in has:
+            has['fog_color'].value = tuple(self.fog_color)
+        if 'wetness' in has:
+            has['wetness'].value = self.wetness
+        if 'light_dir' in has:
+            has['light_dir'].value = tuple(self.light_dir)
+        if 'light_color' in has:
+            has['light_color'].value = tuple(self.light_color)
+        if 'ambient_k' in has:
             # ambient tracks sun intensity (dimmer at night)
             sun_up = float(getattr(self, "sun_intensity", 0.0))
             ambient = 0.002 + 0.18 * sun_up
-            prog['ambient_k'].value = float(ambient)
-        if 'sky_brightness' in prog:
-            prog['sky_brightness'].value = float(getattr(self, 'sky_brightness', 1.0))
-        if 'rain_strength' in prog:
-            prog['rain_strength'].value = float(self.rain_intensity)
-        if 'rain_time' in prog:
-            prog['rain_time'].value = float(self._rain_time)
+            has['ambient_k'].value = float(ambient)
+        if 'sky_brightness' in has:
+            has['sky_brightness'].value = float(getattr(self, 'sky_brightness', 1.0))
+        if 'rain_strength' in has:
+            has['rain_strength'].value = float(self.rain_intensity)
+        if 'rain_time' in has:
+            has['rain_time'].value = float(self._rain_time)
         # headlights
-        if 'headlight_dir' in prog:
-            prog['headlight_dir'].value = tuple(self.headlight_dir)
-        if 'headlight_pos0' in prog:
-            prog['headlight_pos0'].value = tuple(self.headlight_pos[0])
-        if 'headlight_pos1' in prog:
-            prog['headlight_pos1'].value = tuple(self.headlight_pos[1])
-        if 'headlight_intensity' in prog:
-            prog['headlight_intensity'].value = float(self.headlight_intensity)
-        if 'headlight_range' in prog:
-            prog['headlight_range'].value = float(self.headlight_range)
+        if 'headlight_dir' in has:
+            has['headlight_dir'].value = tuple(self.headlight_dir)
+        if 'headlight_pos0' in has:
+            has['headlight_pos0'].value = tuple(self.headlight_pos[0])
+        if 'headlight_pos1' in has:
+            has['headlight_pos1'].value = tuple(self.headlight_pos[1])
+        if 'headlight_intensity' in has:
+            has['headlight_intensity'].value = float(self.headlight_intensity)
+        if 'headlight_range' in has:
+            has['headlight_range'].value = float(self.headlight_range)
 
     def set_headlights(self, pos_left, pos_right, direction, intensity=1.8, range_m=30.0):
         self.headlight_pos[0] = np.array(pos_left, dtype="f4")
@@ -1376,7 +1391,8 @@ class RenderContext:
         self.sun_vao.render(moderngl.TRIANGLE_FAN)
         self.ctx.wireframe = was_wire
 
-    def render_hud(self, hud_surf, dirty_rects=None):
+    def render_hud(self, hud_surf, dirty_rects=None, upload=True):
+        """Show the HUD; with ``upload`` false, as it was last sent to the graphics card."""
         self.ctx.viewport = (0, 0, self.width, self.height)
 
         surf_w, surf_h = hud_surf.get_size()
@@ -1387,7 +1403,7 @@ class RenderContext:
             self.hud_tex.write(blank)
             self.hud_tex_size = (surf_w, surf_h)
 
-        rects = dirty_rects or [pygame.Rect(0, 0, surf_w, surf_h)]
+        rects = (dirty_rects or [pygame.Rect(0, 0, surf_w, surf_h)]) if upload else []
         bounds = pygame.Rect(0, 0, surf_w, surf_h)
         for rect in rects:
             r = pygame.Rect(rect).clip(bounds)

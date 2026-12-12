@@ -212,9 +212,10 @@ class PlannerPreviewer:
         curv_list: list[float] = []
         lat_list: list[float] = []
         roll_lat_list: list[float] = []
-        for cur_s, target_speed in zip(s_plan.tolist(), v_plan.tolist()):
+        road_kappa = self._curvatures_at(s_plan).tolist()
+        for cur_s, target_speed, kappa in zip(s_plan.tolist(), v_plan.tolist(), road_kappa):
             # Curvature of the driving line: the road plus the merge back to it.
-            kappa = self._curvature_at(cur_s) + self.merge_at(cur_s)[2]
+            kappa = kappa + self.merge_at(cur_s)[2]
             curv_list.append(float(kappa))
             lat_list.append(float(target_speed * target_speed * kappa))
             roll_lat_list.append(float(self._road_roll_lataccel_at(cur_s)))
@@ -647,6 +648,17 @@ class PlannerPreviewer:
         if self.s[-1] > 2.0 * margin:
             s_clamped = min(max(s_clamped, margin), self.s[-1] - margin)
         return float(np.interp(s_clamped, self.s, self.curvature))
+
+    def _curvatures_at(self, s: np.ndarray) -> np.ndarray:
+        """:meth:`_curvature_at` for an array of stations."""
+        if self.s.size == 0:
+            return np.zeros(len(s))
+        first, last = self.s[0], self.s[-1]
+        s_clamped = np.minimum(np.maximum(s, first), last)
+        margin = min(last, max(self.config.sample_spacing_m * 4.0, 0.0))
+        if last > 2.0 * margin:
+            s_clamped = np.minimum(np.maximum(s_clamped, margin), last - margin)
+        return np.interp(s_clamped, self.s, self.curvature)
 
     def _speed_limit_at(self, s: float) -> float:
         if not self.speed_limits:

@@ -9,6 +9,8 @@ the change.  A bar across the line marks where the car will stop.
 
 from __future__ import annotations
 
+import math
+from bisect import bisect_right
 from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -71,8 +73,7 @@ def chevron_stations(stations: Sequence[float], accels: Sequence[float]) -> List
         spacing = chevron_spacing(a0)
         if spacing is None or s1 <= s0:
             continue
-        first = np.ceil(s0 / spacing) * spacing
-        mark = float(first)
+        mark = math.ceil(s0 / spacing) * spacing
         while mark < s1:
             t = (mark - s0) / (s1 - s0)
             out.append((mark, a0 + (a1 - a0) * t))
@@ -136,14 +137,14 @@ def build_line_vertices(
 
     def frame_at(s: float):
         """Position, forward and left unit vectors of the line at station ``s``."""
-        i = int(np.clip(np.searchsorted(stations, s, side="right") - 1, 0, n - 2))
+        i = min(max(bisect_right(stations, s) - 1, 0), n - 2)
         span = stations[i + 1] - stations[i]
         t = (s - stations[i]) / span if span > 1e-9 else 0.0
         x0, z0, nx0, nz0 = points[i]
         x1, z1, nx1, nz1 = points[i + 1]
         x, z = x0 + (x1 - x0) * t, z0 + (z1 - z0) * t
         fx, fz = x1 - x0, z1 - z0
-        norm = float(np.hypot(fx, fz)) or 1.0
+        norm = math.hypot(fx, fz) or 1.0
         fx, fz = fx / norm, fz / norm
         return x, z, fx, fz, -fz, fx, s, offsets[i] + (offsets[i + 1] - offsets[i]) * t
 

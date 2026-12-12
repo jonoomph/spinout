@@ -23,7 +23,7 @@ from itertools import product
 
 import numpy as np
 
-from .physics import Terrain, Car
+from .physics import Terrain, Car, _cross3
 from .roads.plan import (
     DRIVE_LINE_HEIGHT,
     DRIVE_LINE_STEP,
@@ -331,7 +331,7 @@ class Environment:
         up = roll_axis
         specific = accel - np.array([0.0, -9.81, 0.0])
         spin = self.car.body.angvel
-        fwd_rate, right_rate = np.cross(spin, fwd), np.cross(spin, right)
+        fwd_rate, right_rate = _cross3(spin, fwd), _cross3(spin, right)
         fronts = [w.steer_angle for w in self.car.wheels if w.is_front]
         return VehicleState(
             accelerometer=(float(np.dot(specific, fwd)), float(np.dot(specific, right)), -float(np.dot(specific, up))),
@@ -1630,44 +1630,67 @@ class Environment:
         beam_dir /= max(np.linalg.norm(beam_dir), 1e-6)
         self.render_ctx.set_headlights(left, right, beam_dir, intensity=1.6, range_m=28.0)
 
-        self.render_ctx.render_terrain(self.t_vao, mvp, self.render_ctx.road_noise)
-        # Road layers lie only millimetres above the terrain (and each other),
-        # closer than the depth buffer can resolve at distance.  Bias each layer
-        # toward the camera, in stacking order, so they never z-fight.
-        for name, depth_rank in (("skirt", 1), ("deck", 2), ("relief", 2), ("lines", 3)):
+        scene = self.render_ctx
+        ctx = scene.ctx
+        # (Not in wireframe, where nothing hides anything and the order shows.)
+        solid_first = scene.mode != 0
+
+        def draw_solids() -> None:
+            structures = self.road_layers.get("structures")
+            if structures:
+                scene.render_lit_mesh(structures[0], mvp)
+            if self.sign_post_vao is not None:
+                scene.render_signs(self.sign_post_vao, mvp)
+            buildings = getattr(self, "building_renderer", None)
+            if buildings is not None:
+                scene._apply_common_uniforms(buildings.program)
+                # Windows light up as the sun goes down.
+                dusk = float(np.clip(1.0 - float(getattr(scene, "sun_intensity", 1.0)) / 0.35, 0.0, 1.0))
+                buildings.draw(mvp, {"lamps_on": dusk})
+            plants = getattr(self, "plant_renderer", None)
+            if plants is not None:
+                scene._apply_common_uniforms(plants.program)
+                plants.draw(mvp)
+
+        def draw_layer(name: str, depth_rank: int) -> None:
             layer = self.road_layers.get(name)
-            if not layer:
-                continue
-            vao, _vbo, noise = layer
-            self.render_ctx.ctx.polygon_offset = (-1.0 * depth_rank, -2.0 * depth_rank)
-            self.render_ctx.render_terrain(vao, mvp, noise)
+            if layer:
+                vao, _vbo, noise = layer
+                ctx.polygon_offset = (-1.0 * depth_rank, -2.0 * depth_rank)
+                scene.render_terrain(vao, mvp, noise)
+
+        # Road layers lie only millimetres above the terrain (and each other),
+        # closer than the depth buffer can resolve at distance.  Each layer is
+        # biased toward the camera, in stacking order, so they never z-fight.
+        #
+        # What hides the ground is drawn before it: the buildings, then the
+        # road's top layers, then what lies under them.  The graphics card
+        # then skips the hidden ground instead of shading it and painting over
+        # it, and the picture is the same.
+        if solid_first:
+            draw_solids()
+            for name, depth_rank in (("deck", 2), ("relief", 2), ("skirt", 1)):
+                draw_layer(name, depth_rank)
+            ctx.polygon_offset = (0.0, 0.0)
+            scene.render_terrain(self.t_vao, mvp, scene.road_noise)
+            draw_layer("lines", 3)
+        else:
+            scene.render_terrain(self.t_vao, mvp, scene.road_noise)
+            for name, depth_rank in (("skirt", 1), ("deck", 2), ("relief", 2), ("lines", 3)):
+                draw_layer(name, depth_rank)
         # The green guide is the live driving line: it starts under the car and
         # blends back onto the road line.
         if not onboard:
-            self.render_ctx.ctx.polygon_offset = (-4.0, -8.0)
+            ctx.polygon_offset = (-4.0, -8.0)
             self._render_driving_line(mvp)
-        self.render_ctx.ctx.polygon_offset = (0.0, 0.0)
+        ctx.polygon_offset = (0.0, 0.0)
         skid_vertices = self.skidmarks.get_vertices()
         if skid_vertices.size:
-            self.render_ctx.render_skid_marks(skid_vertices, mvp)
-        structures = self.road_layers.get("structures")
-        if structures:
-            self.render_ctx.render_lit_mesh(structures[0], mvp)
+            scene.render_skid_marks(skid_vertices, mvp)
         self._render_signals(mvp)
-        if self.sign_post_vao is not None:
-            self.render_ctx.render_signs(self.sign_post_vao, mvp)
-        self.render_ctx.render_billboards(self._signs_in_view(), mvp)
-        buildings = getattr(self, "building_renderer", None)
-        if buildings is not None:
-            scene = self.render_ctx
-            scene._apply_common_uniforms(buildings.program)
-            # Windows light up as the sun goes down.
-            dusk = float(np.clip(1.0 - float(getattr(scene, "sun_intensity", 1.0)) / 0.35, 0.0, 1.0))
-            buildings.draw(mvp, {"lamps_on": dusk})
-        plants = getattr(self, "plant_renderer", None)
-        if plants is not None:
-            self.render_ctx._apply_common_uniforms(plants.program)
-            plants.draw(mvp)
+        scene.render_billboards(self._signs_in_view(), mvp)
+        if not solid_first:
+            draw_solids()
         self._draw_traffic(mvp)
         water = getattr(self, "water_renderer", None)
         if water is not None and water.in_view(cam_pos, forward):
@@ -1699,6 +1722,13 @@ class Environment:
     def _draw_hud(self) -> None:
         import numpy as np
         from .hud import render_hud
+
+        # The readouts are redrawn every other frame (30 times a second) and
+        # shown on all of them: drawing the text is slow, and no one reads faster.
+        self._hud_frame = self.__dict__.get("_hud_frame", -1) + 1
+        if self._hud_frame % 2 and self.render_ctx.hud_tex is not None:
+            self.render_ctx.render_hud(self.hud_surf, upload=False)
+            return
 
         car_dir = self.car.body.rot.rotate(np.array([0, 0, 1]))
         speed_mph = np.linalg.norm(self.car.body.vel) * 2.23694
