@@ -647,7 +647,13 @@ class Environment:
 
         position, velocity, yaw, length, width, height = self._ego_box()
         if self.traffic is not None:
-            self.traffic.step(self.dt, self.time, Ego(position, velocity, yaw, length, width))
+            # Catching up after a slow frame, the car takes each of its steps but
+            # traffic takes them as one: it costs as much as the car to move, and
+            # moving it several times for one picture only made the next one late.
+            self._traffic_owed = self.__dict__.get("_traffic_owed", 0.0) + self.dt
+            if self.__dict__.get("_steps_to_come", 0) <= 0:
+                self.traffic.step(self._traffic_owed, self.time, Ego(position, velocity, yaw, length, width))
+                self._traffic_owed = 0.0
         if not self.cfg.get("collisions", True):
             return None
         return find_hit(position, velocity, yaw, 0.5 * length, 0.5 * width, position[1] - self.car.cg_height_m,
@@ -1395,7 +1401,9 @@ class Environment:
         pygame.display.set_caption("Spinout")
         self.clock = pygame.time.Clock()
         self._realtime_anchor = None
-        self.render_ctx = RenderContext(self.width, self.height)
+        # A drive made from a seed has the same sky each time; without one it is left to chance.
+        seed = self.cfg.get("seed")
+        self.render_ctx = RenderContext(self.width, self.height, seed=None if seed is None else [int(seed), 53])
         # Optional: align sun to configured/local time instead of random sample
         if self.cfg.get("sun_use_local_time"):
             now = datetime.now()
@@ -1837,6 +1845,7 @@ class Environment:
         if options is not None:
             self.cfg.update(options)
         self._build_world()
+        self._traffic_owed, self._steps_to_come = 0.0, 0
         self._refresh_initial_telemetry()
         self._controller_timer = 0.0
         self._controller_last_command = None
@@ -2162,7 +2171,8 @@ class Environment:
             "driver_command": self._last_driver_command.as_dict(),
             "telemetry": self._telemetry.as_observation(),
         }
-        for _ in range(steps_to_run):
+        for index in range(steps_to_run):
+            self._steps_to_come = steps_to_run - 1 - index
             obs, reward, terminated, truncated, info = self._advance_once(manual_cmd)
             total_reward += reward
             steps_ran += 1

@@ -10,7 +10,7 @@ from .colors import (
 )
 
 class RenderContext:
-    def __init__(self, width, height):
+    def __init__(self, width, height, seed=None):
         # get_context() attaches to whatever GL context is current (GLX or EGL).
         # create_context() only does that on its first call; later calls probe
         # GLX, which fails under Wayland.
@@ -50,7 +50,8 @@ class RenderContext:
         self.rain_intensity = 0.0
         self.road_noise = 0.0
         self.terrain_mode = 0
-        self._rng = np.random.default_rng()
+        # The sky and weather's own chance: the same every time when given a seed.
+        self._rng = np.random.default_rng(seed)
         self.rain_spawn_radius = 24.0
         self.rain_spawn_height = 20.0
         self.max_rain_drops = 2600
