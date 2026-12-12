@@ -190,6 +190,7 @@ class Traffic:
         self._init_walkers(int(walkers) if self.sidewalks is not None else 0)
         self._ego = Ego(np.array([-1e6, 0.0, -1e6]), np.zeros(3), 0.0)
         self._placed_all = False
+        self.scripted = False                                # people moved by a scenario, not by _walk
 
     # -- what there is --------------------------------------------------------
 
@@ -373,7 +374,7 @@ class Traffic:
             self._stops(dt)
             self._drive(dt)
             self._poses()
-        if self.wn:
+        if self.wn and not self.scripted:
             self._gather()
             self._walk(dt)
         self.tick += 1
@@ -751,6 +752,55 @@ class Traffic:
             self.wspeed[i] = self.wtrait["pace"][i]
         if n:
             self._walk(0.0)
+
+    def script_people(self, klasses, seed: int = 0) -> None:
+        """Put people and bicycles that a scenario moves in place of the walkers.
+
+        ``klasses`` holds :data:`PERSON` or :data:`CYCLIST` for each.  They
+        stand off the map until :meth:`place_people` puts them somewhere.
+        """
+        rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, 9907])
+        people = []
+        for klass in klasses:
+            if klass == CYCLIST:
+                model = _vehicle_model(int(rng.integers(1 << 30)), "bicycle")
+                rate = 1.0
+            else:
+                model = person_model(int(rng.integers(1 << 30)))
+                rate = stride_rate(model.people[0], "walk", 1.4) / 1.4
+            self.models.append(model)
+            people.append((len(self.models) - 1, model, rate))
+        self.wn = n = len(people)
+        f = lambda value=0.0: np.full(n, value, dtype=float)
+        self.wmodel = np.array([k for k, _, _ in people], dtype=np.int64)
+        self.wleader, self.woff = np.full(n, -1, dtype=np.int64), np.zeros((n, 2))
+        self.wklass = np.array([m.klass for _, m, _ in people], dtype=np.int64)
+        self.wradius = np.where(self.wklass == CYCLIST, 0.55, 0.32)
+        self.wstretch, self.wstate = np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.int64)
+        self.ws, self.wacross, self.wdir, self.wtarget = f(), f(), f(1.0), f()
+        self.wtimer, self.wspeed, self.wphase, self.wrun, self.wodo = f(), f(), f(), np.zeros(n, dtype=bool), f()
+        self.wx, self.wy, self.wz, self.wyaw, self.wvx, self.wvz = f(-1e6), f(), f(-1e6), f(), f(), f()
+        self.wtop = np.array([_paint(rng, CAR_PAINTS)[1] if m.klass == CYCLIST else m.people[0].top for _, m, _ in people]).reshape(n, 3)
+        self.wbottom = np.array([m.people[0].top if m.klass == CYCLIST else m.people[0].bottom for _, m, _ in people]).reshape(n, 3)
+        self._stride = np.array([r for _, _, r in people])   # strides a second per m/s
+        self.wtrait = {name: f() for name in self.wtrait} if getattr(self, "wtrait", None) else {}
+        self.wprofile = ["scripted"] * n
+        self.wuid = np.arange(n, dtype=np.int64) + 100000
+        self.scripted = True
+
+    def place_people(self, x, z, yaw, speed, dt: float) -> None:
+        """Where the scripted people now are, which way they face and how fast they go."""
+        x, z = np.asarray(x, dtype=float), np.asarray(z, dtype=float)
+        speed = np.asarray(speed, dtype=float)
+        if dt > 0.0:
+            self.wvx = np.where(np.abs(self.wx) < 1e5, (x - self.wx) / dt, 0.0)
+            self.wvz = np.where(np.abs(self.wz) < 1e5, (z - self.wz) / dt, 0.0)
+        ground = self.world.terrain.get_height
+        self.wy = np.array([ground(float(a), float(b)) if abs(a) < 1e5 else 0.0 for a, b in zip(x, z)])
+        self.wx, self.wz, self.wyaw, self.wspeed = x, z, np.asarray(yaw, dtype=float), speed
+        self.wrun = (self.wklass != CYCLIST) & (speed > 2.6)
+        self.wphase = (self.wphase + self._stride * speed * dt) % 1.0
+        self.wodo = (self.wodo + speed * dt) % 1.0e4
 
     def _gather(self) -> None:
         """Keep the people where the player is.

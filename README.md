@@ -202,13 +202,33 @@ Cost on a laptop's built-in graphics (AMD Radeon 780M) at 1280 x 720, town world
 
 The meshes are about 1,500 triangles each, so nothing is swapped for a simpler shape with distance; traffic further than 320 m from the car is not drawn.
 
-The built-in driver (`S`) is an adaptive cruise control as well: its radar picks out the nearest vehicle, person or cyclist in the car's own path, and the car matches its speed, keeps a 1.6 s gap and queues down to a standstill (`src/controllers/follow.py`). The radar looks forward only, so it does not see traffic coming from the side at a junction.
+The built-in driver (`S`) is an expert that knows where everything really is, played fair (`src/sim/truth.py`): it knows only what the cameras could see (a 120° view ahead, nothing hidden behind a vehicle), half a second late, as a driver reacting, carried on from there; anything that drops out of view is remembered for 1.5 s. A model trained on its driving gets the same view. It is an adaptive cruise control: it picks out the nearest vehicle, person or cyclist in the car's own path, matches its speed, keeps a 1.6 s gap and queues down to a standstill (`src/controllers/follow.py`).
+
+It gives way (`src/controllers/yielding.py`): anyone who will be in the car's path when it gets there is a stop on the plan, drawn on the road as a red bar a few metres short of them, and the car brakes as hard as that takes; it brakes at once when even that is not enough. It goes round what stands in the way (`src/controllers/around.py`): the line eases over in good time, by as little as passes with air (0.6 m, a metre for people), keeps to the side it picked, and comes back once past; into the other lane only when nothing is coming. When braking alone cannot stop in time it swerves as well, towards where the person is not heading, as far as the tyres allow.
 
 It also makes room (`src/controllers/avoid.py`): when something coming the other way would pass too close, the driving line moves towards the car's own side of the road, by up to 1.8 m, which on a one-lane road puts the outside wheels off the pavement as the traffic itself does. It stays over until everything has gone by, then comes back. Where moving over cannot make room it slows, to a stop if it must. People and cyclists near the road get more: the line eases away from them where it can, and the car slows the closer they are (someone 1 m from the car's side is passed at about 6 m/s over their own speed, someone 3 m off at about 14 m/s), so a sidewalk in town costs nothing but a walker on a country shoulder does. Nobody drives along the middle lane of a three or five lane road: it belongs to neither direction.
 
 It passes, too (`src/controllers/overtake.py`). Held up by a car at least 3 m/s slower than it wants to go, where the lane beside runs the same way and stays open, with no turn, exit, lane change or stop on the route until it would be back, and nothing slower in that lane, it signals, moves over calmly (a lane change takes about five seconds), goes by, and signals back in once there is a comfortable gap behind. It does not pass people, cars queuing at a stop, or anything on a street with a limit under 25 mph. If it is held up in the passing lane too, it drops back in behind; it never cuts back in beside the car it is passing. The radar looks forward only, so the car being passed is followed by reckoning once it is alongside, and traffic coming up behind in the passing lane is not looked for.
 
 Reverse is a gear like the others: each car has its gearbox's own reverse ratio, and the gearbox only changes direction at a standstill. On the keyboard, hold Down after the car has stopped to back up, and Up to stop and go forwards again.
+
+### Scenario levels
+
+Short scripted tests of the driving, on a flat straight track at noon (`src/sim/scenario.py`). Any collision fails a level; it is passed by reaching the finish in time.
+
+| Level | What happens |
+| --- | --- |
+| `cones` | cones, barrels and a bin, at the edge of the lane, in it and on the centre line |
+| `crossing` | someone crosses well ahead, a bicycle crosses, someone steps out and stands in the lane, someone runs out late |
+| `crowd` | sixty people crossing back and forth; the car edges through as they let it |
+
+People never walk into the side of the car: near it, nobody steps closer.
+
+```bash
+python -m tools.scenarios                  # drive and score every level
+python -m tools.scenarios crowd --watch    # watch the planner drive one
+python -m src.game --scenario crossing     # drive it yourself (S hands over)
+```
 
 Not there yet: deliberate lane changes and cut-ins (traffic only changes lanes where its route does), people waiting for the walk signal (they cross on gaps in traffic), hazard lights, and headlights that light the road (lamps glow at night but cast no beam).
 

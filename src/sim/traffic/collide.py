@@ -35,6 +35,8 @@ _SITES = {
     "tree": ("tree", 0.22, 3.0),
     "bench": ("furniture", 0.55, 0.9),
     "bin": ("furniture", 0.30, 1.0),
+    "cone": ("furniture", 0.20, 0.72),
+    "barrel": ("furniture", 0.27, 1.0),
 }
 _ACTOR_KIND = {VEHICLE: "vehicle", PERSON: "person", CYCLIST: "cyclist"}
 _ACTOR_HEIGHT = {VEHICLE: 1.4, PERSON: 1.6, CYCLIST: 1.7}

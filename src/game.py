@@ -8,6 +8,7 @@ helper.  The script is intentionally small – all simulation details live in
 ``environment.py``.
 """
 
+import argparse
 import os
 
 import numpy as np
@@ -57,14 +58,21 @@ def _start_openpilot():
         return None
 
 
-def main() -> None:
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description="Drive in SPINOUT.")
+    parser.add_argument("--scenario", help="drive a scenario level instead of a random world "
+                        "(cones, crossing or crowd; see src/sim/scenario.py)")
+    args = parser.parse_args(argv)
+    env_cfg = dict(DEFAULT_GAME_ENV_CFG)
+    if args.scenario:
+        env_cfg["scenario"] = args.scenario
     _prefer_native_display()
     pygame.init()
     screen = splash.open_window()
     pygame.display.set_caption("SPINOUT")
 
     # The loading screen plays while the world is built.
-    env, obs = splash.run(screen, env_cfg=DEFAULT_GAME_ENV_CFG)
+    env, obs = splash.run(screen, env_cfg=env_cfg)
 
     # A wheel or stick reports its real position; a keyboard ramps from zero.
     env.manual_override_absolute = has_joystick()

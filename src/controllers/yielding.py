@@ -20,6 +20,8 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 
 _VEHICLE = 4
+_THING = 7
+_WHAT = {_VEHICLE: "a crossing vehicle", _THING: "something in the road"}
 
 
 @dataclass
@@ -27,7 +29,10 @@ class YieldGains:
     """When and how the car gives way.
 
       horizon: how far ahead in time each is carried on [s]
-      band: half-width of the car's path, with air either side [m]
+      band: half-width of the car's path, with air either side, for whoever
+        may move into it [m]
+      still: the same for what stands still, which the line goes round (see
+        ``around.py``): stopped for only where the car does not fit past [m]
       gap: how far short of them the front of the car stops [m]
       before: the car carries on if it will be past this long before they get there [s]
       after: ...or they will be out of its path this long before it gets there [s]
@@ -44,6 +49,7 @@ class YieldGains:
 
     horizon: float = 5.0
     band: float = 1.5
+    still: float = 0.92 + 0.4
     gap: float = 3.0
     before: float = 1.5
     after: float = 1.0
@@ -114,8 +120,9 @@ class Yielder:
         cap: Optional[float] = None
         worst = 0.0
         for i in np.flatnonzero(consider):
-            half = g.band + float(u.across[i])
             b, c = float(u.beside[i]), float(u.cross[i])
+            still = abs(c) < 0.05 and abs(float(u.speed[i])) < 0.3
+            half = (g.still if still else g.band) + float(u.across[i])
             # When it is across the car's path.
             if abs(c) < 0.05:
                 if abs(b) > half:
@@ -140,8 +147,8 @@ class Yielder:
             needed = v * v / (2.0 * max(stop, 0.3))
             if needed > worst:
                 worst = needed
-                self.reason = ("braking hard for " if needed > g.emergency else "giving way to ") + (
-                    "a crossing vehicle" if u.kind[i] == _VEHICLE else "someone in the road")
+                verb = "braking hard for " if needed > g.emergency else ("stopping for " if u.kind[i] == _THING else "giving way to ")
+                self.reason = verb + _WHAT.get(int(u.kind[i]), "someone in the road")
             if needed > g.emergency:
                 ask = -min(needed * 1.15, g.max_brake)
                 cap = ask if cap is None else min(cap, ask)

@@ -398,6 +398,11 @@ class Environment:
         self.camera_mode = 0
         self._last_car_camera_mode = 0
         self.wind_vectors_enabled = False
+        self.scenario = None
+        if self.cfg.get("scenario"):
+            # A scenario level is driven in the dry, at noon.
+            for key, value in (("weather", "dry"), ("precipitation", "none"), ("sun_time_hours", 12.0)):
+                self.cfg.setdefault(key, value)
 
         self._set_status(0.2, "Generating terrain...")
         if self.cfg.get("flat"):
@@ -465,9 +470,10 @@ class Environment:
             self._set_status(0.5, "Laying roads...")
             # ``world`` in the config picks the layout ("country", "crossroad",
             # "interchange" or "town"); left out, the seed decides.
+            scenario = self.cfg.get("scenario")
             self.world = build_world(
                 self.rng,
-                template=self.cfg.get("world"),
+                template="track" if scenario else self.cfg.get("world"),
                 road_type=self.road_type,
                 road_friction=ROAD_TYPES[self.road_type]["friction"] * weather_mod,
                 road_color=ROAD_TYPES[self.road_type]["color"],
@@ -476,6 +482,11 @@ class Environment:
                 color=t["color"],
                 friction=t["friction"] * weather_mod,
             )
+            if scenario:
+                from .scenario import Scenario
+
+                self.scenario = Scenario(str(scenario), self.world, seed=int(self.cfg.get("seed") or 0))
+                self.scenario.furnish(self.world)
             self.terrain = self.world.terrain
             self.plan = self.world.plan
             rp = self.world.route.drive_line
@@ -550,6 +561,7 @@ class Environment:
 
         self.crash = None
         self.traffic = None
+        self.props = None
         self.crash_penalties = {**CRASH_PENALTIES, **(self.cfg.get("crash_penalties") or {})}
         world = getattr(self, "world", None)
         self.obstacles = Obstacles.of(world, self.buildings) if self.cfg.get("collisions", True) else None
@@ -557,6 +569,13 @@ class Environment:
             return
         # Its own stream of chance, so that traffic leaves the world as it would have been.
         seed = int(world.look_seed)
+        scenario = getattr(self, "scenario", None)
+        if scenario is not None:
+            # A level brings its own people and things, and nothing else.
+            self.traffic = Traffic(world, traffic_config({"vehicles": 0, "walkers": 0}, None), seed=seed)
+            scenario.attach(self.traffic)
+            self.props = scenario
+            return
         config = traffic_config(self.cfg.get("traffic"), np.random.default_rng([seed, 811]))
         if config is not None:
             self.traffic = Traffic(world, config, seed=seed)
@@ -656,6 +675,8 @@ class Environment:
             # moving it several times for one picture only made the next one late.
             self._traffic_owed = self.__dict__.get("_traffic_owed", 0.0) + self.dt
             if self.__dict__.get("_steps_to_come", 0) <= 0:
+                if getattr(self, "scenario", None) is not None:
+                    self.scenario.step(self, self._traffic_owed)
                 self.traffic.step(self._traffic_owed, self.time, Ego(position, velocity, yaw, length, width))
                 self._traffic_owed = 0.0
         if not self.cfg.get("collisions", True):

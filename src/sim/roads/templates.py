@@ -8,6 +8,7 @@ keeps the hills and bends; the templates add what crosses or leaves that road.
   crossroad    that road plus one or two side roads crossing or joining it
   interchange  a highway with a diamond interchange over (or under) a cross road
   town         a grid of streets with signals and stop signs
+  track        a flat, straight two-lane road for scenario tests (never drawn at random)
 """
 
 from __future__ import annotations
@@ -259,6 +260,20 @@ def country(rng, convention: Convention = US, **terrain_kwargs):
     if landform == "ridge" and spec.lanes < 2:
         spec.lanes = 2
     road = network.add_edge(winding_road(terrain, rng, spec), spec, name="main road")
+    network.entries = [(road.id, 1)]
+    return terrain, network
+
+
+def track(rng, convention: Convention = US, lanes: int = 2, length: float = 760.0, **terrain_kwargs):
+    """A flat, straight road down the middle of the map: the ground for scenario tests."""
+    terrain_kwargs.pop("relief", None)
+    terrain = make_terrain(200.0, length + 40.0, rng, relief=0.0, **terrain_kwargs)
+    network = RoadNetwork(template="track")
+    spec = random_spec(rng, lanes=lanes)
+    spec.speed_mph, spec.embankment = 30, 0.0
+    middle = 0.5 * terrain.width
+    path = [(middle, float(z)) for z in np.arange(20.0, length + 20.0 + 1e-6, 2.0)]
+    road = network.add_edge(path, spec, name="track")
     network.entries = [(road.id, 1)]
     return terrain, network
 
@@ -539,6 +554,7 @@ BUILDERS: Dict[str, Callable] = {
     "crossroad": crossroad,
     "interchange": interchange,
     "town": town,
+    "track": track,
 }
 
 

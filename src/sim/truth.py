@@ -29,8 +29,10 @@ import numpy as np
 from .carmodel import mount_pose
 from .traffic.sim import VEHICLE
 
-#: Kinds, as the radar reports them: vehicle, person, cyclist (and still things in the road).
-ROAD_USERS = (4, 5, 6)
+#: Kind of things standing in the road: cones, barrels, bins (see :mod:`src.sim.scenario`).
+THING = 7
+#: Kinds, as the radar reports them: vehicle, person, cyclist, and things standing in the road.
+ROAD_USERS = (4, 5, 6, THING)
 
 
 @dataclass
@@ -242,4 +244,4 @@ class TruthView:
                      half_len=hl, half_wid=hw, heading=heading)
 
 
-__all__ = ["FairPlay", "Known", "ROAD_USERS", "TruthView", "boxes_of"]
+__all__ = ["FairPlay", "Known", "ROAD_USERS", "THING", "TruthView", "boxes_of"]

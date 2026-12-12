@@ -10,7 +10,7 @@ import numpy as np
 
 from src.sim.carmodel import mount_pose
 from src.sim.control_api import TelemetrySnapshot
-from src.sim.truth import ROAD_USERS, FairPlay, TruthView
+from src.sim.truth import ROAD_USERS, THING, FairPlay, TruthView
 
 from .yielding import Users
 
@@ -40,6 +40,8 @@ class FollowGains:
       widen: how much wider that gets per metre ahead (path error)
       k_gap / k_speed: m/s^2 per metre of gap error and per m/s of closing speed
       comfort_decel: braking the car plans around [m/s^2]
+      ease: slowing for the lead starts once it takes this much braking; any
+        less and the car may still close up on it, from a standstill too [m/s^2]
       oncoming: something coming the other way faster than this is not a lead [m/s]
     """
 
@@ -50,6 +52,7 @@ class FollowGains:
     k_gap: float = 0.22
     k_speed: float = 0.75
     comfort_decel: float = 2.5
+    ease: float = 0.3
     oncoming: float = 2.0
 
 
@@ -166,7 +169,8 @@ class LeadFinder:
         self.users = Users(uid=users.uid, kind=users.kind, ahead=users.centre_ahead, beside=middle,
                            along=users.half_len * cos + users.half_wid * sin, across=reach,
                            speed=along_line, cross=across_line)
-        mine = (np.abs(beside) < g.corridor + g.widen * ahead) & (speed > -g.oncoming)
+        # Things standing in the road are gone round or stopped short of, not followed.
+        mine = (np.abs(beside) < g.corridor + g.widen * ahead) & (speed > -g.oncoming) & (users.kind != THING)
         if not mine.any():
             return None
         i = int(np.flatnonzero(mine)[np.argmin(ahead[mine])])
@@ -211,7 +215,9 @@ def follow_accel(lead: Lead, v: float, gains: FollowGains) -> float:
         # Come down to its speed by the time the gap is the one wanted behind it...
         room = lead.distance - (g.standstill + g.time_gap * lead_v)
         if room > 0.5:
-            accel = min(accel, -(v - lead_v) ** 2 / (2.0 * room))
+            brake = (v - lead_v) ** 2 / (2.0 * room)
+            if brake >= g.ease:
+                accel = min(accel, -brake)
         # ...and never be unable to stop behind it, should it stop.
         needed = -(v * v - lead_v * lead_v) / (2.0 * max(lead.distance - g.standstill, 0.3))
         if needed < -g.comfort_decel:

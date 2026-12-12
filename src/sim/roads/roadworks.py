@@ -105,25 +105,36 @@ def closure_markers(built, closure: Closure, convention: Convention = US) -> Lis
 
 def build_roadworks(built, convention: Convention = US) -> np.ndarray:
     """Cones and barrels of every closure, as ``x y z nx ny nz r g b a`` triangles."""
-    from .streetscape import _lathe
-
     parts = []
     for closure in getattr(built.network, "closures", []):
         b = built.edges[closure.edge]
         for s, offset, kind in closure_markers(built, closure, convention):
             x, z = b.edge.offset_point(s, offset)
             base = np.array([x, b.surface_height(s, offset) + 0.01, z])
-            if kind == "cone":
-                parts.append(_lathe(base, [(0.2, 0.0), (0.2, 0.035)], 4, RUBBER, turn=0.785))
-                parts.append(_lathe(base, [(0.14, 0.035), (0.09, 0.36)], 7, ORANGE))
-                parts.append(_lathe(base, [(0.09, 0.36), (0.07, 0.5)], 7, WHITE))
-                parts.append(_lathe(base, [(0.07, 0.5), (0.03, 0.72), (0.0, 0.72)], 7, ORANGE))
-            else:
-                bands = [(0.0, 0.3, ORANGE), (0.3, 0.45, WHITE), (0.45, 0.65, ORANGE), (0.65, 0.8, WHITE), (0.8, 1.0, ORANGE)]
-                for y0, y1, colour in bands:
-                    parts.append(_lathe(base, [(0.27, y0), (0.26, y1)], 8, colour))
-                parts.append(_lathe(base, [(0.26, 1.0), (0.0, 1.02)], 8, ORANGE))
+            parts.append(cone(base) if kind == "cone" else barrel(base))
     return np.vstack(parts).astype("f4") if parts else np.zeros((0, 10), dtype="f4")
 
 
-__all__ = ["CLOSURE_TAPER", "plan_closures", "closure_markers", "build_roadworks", "network_seed"]
+def cone(base) -> np.ndarray:
+    """A traffic cone standing at ``base``, as triangles."""
+    from .streetscape import _lathe
+
+    return np.vstack([
+        _lathe(base, [(0.2, 0.0), (0.2, 0.035)], 4, RUBBER, turn=0.785),
+        _lathe(base, [(0.14, 0.035), (0.09, 0.36)], 7, ORANGE),
+        _lathe(base, [(0.09, 0.36), (0.07, 0.5)], 7, WHITE),
+        _lathe(base, [(0.07, 0.5), (0.03, 0.72), (0.0, 0.72)], 7, ORANGE),
+    ])
+
+
+def barrel(base) -> np.ndarray:
+    """A striped roadworks barrel standing at ``base``, as triangles."""
+    from .streetscape import _lathe
+
+    bands = [(0.0, 0.3, ORANGE), (0.3, 0.45, WHITE), (0.45, 0.65, ORANGE), (0.65, 0.8, WHITE), (0.8, 1.0, ORANGE)]
+    parts = [_lathe(base, [(0.27, y0), (0.26, y1)], 8, colour) for y0, y1, colour in bands]
+    parts.append(_lathe(base, [(0.26, 1.0), (0.0, 1.02)], 8, ORANGE))
+    return np.vstack(parts)
+
+
+__all__ = ["CLOSURE_TAPER", "barrel", "build_roadworks", "closure_markers", "cone", "network_seed", "plan_closures"]
