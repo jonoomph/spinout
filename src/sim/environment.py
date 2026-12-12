@@ -1048,6 +1048,10 @@ class Environment:
                 if kind == "green":
                     continue
             bars.append((stop.s + setback, kind))
+        # Short of someone in the way: where the front of the car will stop.
+        for stop in speed_plan.hazards.values():
+            if stop.s + nose >= s_now + nose:
+                bars.append((stop.s + nose, "stop"))
         terrain = self.terrain
         route = self.world.route if getattr(self, "world", None) is not None else None
         if route is None:
@@ -1173,7 +1177,7 @@ class Environment:
             return None
         parts = [f"Plan: {target.speed * 2.23694:.0f} mph"]
         status = planner.speed.status
-        names = {"stop_sign": "stop sign", "signal": "signal", "end": "end of route"}
+        names = {"stop_sign": "stop sign", "signal": "signal", "end": "end of route", "yield": "someone in the way"}
         if status.phase == "stopped":
             what = names.get(status.stop_kind, "stop")
             wait = f" {status.wait_remaining:.0f}s" if status.wait_remaining > 0.2 else ""

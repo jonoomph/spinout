@@ -64,7 +64,8 @@ class StopPoint:
     """A place on the route where the car may have to stop.
 
       s: station the centre of the car stops at [m]
-      kind: ``"stop_sign"``, ``"signal"`` or ``"end"`` (end of the route)
+      kind: ``"stop_sign"``, ``"signal"``, ``"end"`` (end of the route) or
+        ``"yield"`` (short of someone in the car's way; see ``set_hazards``)
       dwell: how long to stand still before moving on [s], counted from
         when the car is all but stopped; it is rolling half a second after
       state_fn: for a signal, ``state_fn(time)`` returns ``"red"``,
@@ -407,8 +408,31 @@ class SpeedPlanner:
         self._active_key: tuple = ()
         self._hold_s: Optional[float] = None
         self.replans = 0
+        #: Stops short of road users in the way, by who they are (see :meth:`set_hazards`).
+        self.hazards: dict = {}
+        self._hazards_moved = False
 
     # ------------------------------------------------------------------
+
+    def set_hazards(self, stations: dict) -> None:
+        """Where to stop short of road users in the car's way: ``{who: station}``.
+
+        Given afresh each control period: a stop is kept while it is given, moved
+        with it, and gone (the car may go) once it is not.  The plan is redrawn
+        when one appears, goes, or moves by more than half a metre.
+        """
+        for who in list(self.hazards):
+            if who not in stations:
+                del self.hazards[who]
+                self._hazards_moved = True
+        for who, s in stations.items():
+            p = self.hazards.get(who)
+            if p is None:
+                self.hazards[who] = StopPoint(s=float(s), kind="yield", dwell=0.0, ref=who)
+                self._hazards_moved = True
+            elif abs(p.s - float(s)) > 0.5:
+                p.s = float(s)
+                self._hazards_moved = True
 
     def set_route(
         self,
@@ -428,6 +452,8 @@ class SpeedPlanner:
         self._active_key = ()
         self._hold_s = None
         self.replans = 0
+        self.hazards = {}
+        self._hazards_moved = False
 
     @property
     def ready(self) -> bool:
@@ -465,6 +491,8 @@ class SpeedPlanner:
             if p.kind == "signal" and not self._signal_wants_stop(p, s_now, v_now, time):
                 continue
             active.append(p)
+        # Road users in the way: every one ahead, however far it is.
+        active.extend(p for p in self.hazards.values() if p.s >= s_now - self.STOP_TOLERANCE_M)
         return active
 
     def _release_stops(self, active: List[StopPoint], s_now: float, v_now: float, time: float) -> bool:
@@ -477,7 +505,7 @@ class SpeedPlanner:
             if p.arrived_at is None:
                 p.arrived_at = time
             waited = time - p.arrived_at
-            if p.kind == "end":
+            if p.kind in ("end", "yield"):
                 continue
             if p.kind == "signal":
                 # ``_active_stops`` drops a green signal; this one is not green.
@@ -522,7 +550,8 @@ class SpeedPlanner:
 
         key = tuple(id(p) for p in active)
         profile = self.profile
-        need = profile.empty or key != self._active_key
+        need = profile.empty or key != self._active_key or self._hazards_moved
+        self._hazards_moved = False
         v0, a0 = v_now, 0.0
         if not need:
             remaining = profile.end_s - s_now

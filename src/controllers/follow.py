@@ -12,6 +12,8 @@ from src.sim.carmodel import mount_pose
 from src.sim.control_api import TelemetrySnapshot
 from src.sim.truth import ROAD_USERS, FairPlay, TruthView
 
+from .yielding import Users
+
 
 @dataclass(frozen=True)
 class Lead:
@@ -87,17 +89,21 @@ class LeadFinder:
         self.truth = TruthView(fair)
         #: Every road user ahead, as ``(ahead, left of the driving line, speed, kind)`` arrays.
         self.seen = None
+        #: The same, by their middles and sizes, for giving way (see ``yielding.py``).
+        self.users: Optional[Users] = None
 
     def reset(self) -> None:
         self.truth.reset()
-        self.seen = None
+        self.seen = self.users = None
 
     @staticmethod
-    def _beside_line(env, pose, ahead: np.ndarray, left: np.ndarray) -> Optional[np.ndarray]:
+    def _beside_line(env, pose, ahead: np.ndarray, left: np.ndarray,
+                     normals: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
         """How far left of the driving line each point is, from the line itself [m].
 
         ``pose`` is the ``(position, forward, right, up)`` the points are
-        given from.  The line is the planner's, as far ahead as anything is,
+        given from; ``normals``, if given, gets the line's left-pointing
+        normal by each, in the car's frame as ``(ahead, left)`` parts.  The line is the planner's, as far ahead as anything is,
         so a car on a bend 150 m away is placed in its own lane and not where
         a line carried on straight from the end of the short preview would be.
         None where the planner cannot say.
@@ -124,11 +130,15 @@ class LeadFinder:
         # less on a bend, never more.
         expect = s0 + ahead
         window = 20.0 + 0.5 * np.abs(ahead)
-        beside = _beside_line_points(points[:, [0, 1, 2, 3]], stations, where, expect, window)
+        world_normals = None if normals is None else np.full((len(ahead), 2), np.nan)
+        beside = _beside_line_points(points[:, [0, 1, 2, 3]], stations, where, expect, window, world_normals)
+        if normals is not None:
+            normals[:, 0] = world_normals @ fwd
+            normals[:, 1] = -(world_normals @ rgt)
         return None if np.isnan(beside).all() else beside
 
     def find(self, env, telemetry: TelemetrySnapshot, dt: float) -> Optional[Lead]:
-        self.seen = None
+        self.seen = self.users = None
         if env is None or getattr(env, "car", None) is None:
             return None
         known = self.truth.look(env)
@@ -138,13 +148,24 @@ class LeadFinder:
         g = self.gains
         ahead = np.maximum(users.ahead, 0.1)
         # Sideways from the line: its middle, then its near side.
-        middle = self._beside_line(env, mount_pose(env.car, "radar"), users.centre_ahead, users.centre_left)
+        normals = np.full((len(users), 2), np.nan)
+        middle = self._beside_line(env, mount_pose(env.car, "radar"), users.centre_ahead, users.centre_left, normals)
         fallback = users.centre_left - path_offset(telemetry, users.centre_ahead)
         middle = fallback if middle is None else np.where(np.isnan(middle), fallback, middle)
-        reach = users.half_len * np.abs(np.sin(users.heading)) + users.half_wid * np.abs(np.cos(users.heading))
+        # Their motion across the line where they are, and along it (on a bend
+        # the line there is not the way the car points).
+        lost = np.isnan(normals[:, 0])
+        normals[lost] = (0.0, 1.0)
+        across_line = users.speed * normals[:, 0] + users.cross * normals[:, 1]
+        along_line = users.speed * normals[:, 1] - users.cross * normals[:, 0]
+        sin, cos = np.abs(np.sin(users.heading)), np.abs(np.cos(users.heading))
+        reach = users.half_len * sin + users.half_wid * cos
         beside = np.where(np.abs(middle) <= reach, 0.0, middle - np.sign(middle) * reach)
         speed = users.speed
         self.seen = (ahead, beside, speed, users.kind.astype(float))
+        self.users = Users(uid=users.uid, kind=users.kind, ahead=users.centre_ahead, beside=middle,
+                           along=users.half_len * cos + users.half_wid * sin, across=reach,
+                           speed=along_line, cross=across_line)
         mine = (np.abs(beside) < g.corridor + g.widen * ahead) & (speed > -g.oncoming)
         if not mine.any():
             return None
@@ -154,13 +175,14 @@ class LeadFinder:
 
 
 def _beside_line_points(points: np.ndarray, stations: np.ndarray, where: np.ndarray,
-                        expect: np.ndarray, window: np.ndarray) -> np.ndarray:
+                        expect: np.ndarray, window: np.ndarray, normals: Optional[np.ndarray] = None) -> np.ndarray:
     """Signed distance (left-positive) of each of ``where`` from a line.
 
     ``points`` is ``(n, 4)``: x, z and the left-pointing normal of the line at
     each of ``stations``.  Each point is measured from the nearest part of the
     line within ``window`` of the station it is expected at (a road can pass
-    near itself further on).  NaN where there is no line near enough.
+    near itself further on).  NaN where there is no line near enough.  With
+    ``normals`` (``(len(where), 2)``), the line's normal there is written into it.
     """
     out = np.full(len(where), np.nan)
     for i, (p, s_exp, w) in enumerate(zip(where, expect, window)):
@@ -171,6 +193,8 @@ def _beside_line_points(points: np.ndarray, stations: np.ndarray, where: np.ndar
         d = cand[:, :2] - p[None, :]
         j = int(np.argmin(np.einsum("ij,ij->i", d, d)))
         out[i] = float(np.dot(p - cand[j, :2], cand[j, 2:4]))
+        if normals is not None:
+            normals[i] = cand[j, 2:4]
     return out
 
 

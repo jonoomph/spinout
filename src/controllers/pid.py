@@ -11,6 +11,7 @@ import numpy as np
 from .controller import BaseController
 from .avoid import AvoidGains, Evader
 from .follow import FollowGains, Lead, LeadFinder, follow_accel
+from .yielding import YieldGains, Yielder
 from .longitudinal import SpeedController, SpeedGains
 from .overtake import PassGains, Passer, RouteAhead
 from src.sim.control_api import DriverCommand, TelemetrySnapshot
@@ -504,6 +505,7 @@ class PIDDriveController(PIDSteeringController):
         follow_gains: Optional[FollowGains] = None,
         avoid_gains: Optional[AvoidGains] = None,
         pass_gains: Optional[PassGains] = None,
+        yield_gains: Optional[YieldGains] = None,
     ) -> None:
         super().__init__(gains, steer_limit=steer_limit, control_rate_hz=control_rate_hz)
         self.name = "pid-drive"
@@ -512,6 +514,7 @@ class PIDDriveController(PIDSteeringController):
         self.leads = LeadFinder(follow_gains)
         self.evader = Evader(avoid_gains)
         self.passer = Passer(pass_gains)
+        self.yielder = Yielder(yield_gains)
         self._road: Optional[RouteAhead] = None
         self._signalled = ""
         self.lead: Optional[Lead] = None
@@ -523,8 +526,10 @@ class PIDDriveController(PIDSteeringController):
         self.speed.reset()
         self.leads.reset()
         self.evader.reset()
+        self.yielder.reset()
         self._shift_line(0.0)
         self._end_pass()
+        self._give_way({})
         self.lead, self.following = None, False
 
     def disable(self) -> None:  # type: ignore[override]
@@ -532,6 +537,7 @@ class PIDDriveController(PIDSteeringController):
         self.evader.reset()
         self._shift_line(0.0)
         self._end_pass()
+        self._give_way({})
 
     def _end_pass(self) -> None:
         self.passer.reset()
@@ -570,6 +576,25 @@ class PIDDriveController(PIDSteeringController):
                 side = change[0]
         self._signal(side)
 
+    def _give_way(self, stops) -> None:
+        """Put the stops short of road users in the way into the speed plan."""
+        planner = getattr(getattr(self, "_env", None), "_planner", None)
+        if planner is None or planner._last_projection is None:
+            return
+        s = float(planner._last_projection[0])
+        planner.speed.set_hazards({who: s + ahead for who, ahead in stops.items()})
+
+    def _yield(self, telemetry: TelemetrySnapshot) -> Optional[float]:
+        """Stop short of whoever will be in the car's path; brake at once if it must."""
+        planner = getattr(self._env, "_planner", None)
+        if planner is None or planner._last_projection is None:
+            return None
+        s = float(planner._last_projection[0])
+        want = planner._speed_limit_at(s) * float(planner.comfort.limit_factor)
+        stops, cap = self.yielder.step(self.leads.users, telemetry.state.v_ego, want)
+        self._give_way(stops)
+        return cap
+
     def _shift_line(self, shift: float) -> None:
         planner = getattr(getattr(self, "_env", None), "_planner", None)
         if planner is not None:
@@ -588,6 +613,7 @@ class PIDDriveController(PIDSteeringController):
         shift, room = self.evader.step(self.leads.seen, telemetry.state.v_ego, side, dt)
         self._shift_line(shift)
         self._pass(telemetry, dt)
+        brake_now = self._yield(telemetry)
         if manual.throttle > self.pedal_deadband or manual.brake > self.pedal_deadband:
             # The driver has the pedals; start afresh when they let go.
             self.speed.reset()
@@ -597,6 +623,8 @@ class PIDDriveController(PIDSteeringController):
             follow = follow_accel(self.lead, telemetry.state.v_ego, self.leads.gains)
         if room is not None:
             follow = room if follow is None else min(follow, room)
+        if brake_now is not None:
+            follow = brake_now if follow is None else min(follow, brake_now)
         throttle, brake = self.speed.step(telemetry, getattr(self._env, "car", None), dt, follow)
         self.following = follow is not None and follow <= self.speed.last_request + 1e-6
         return DriverCommand(steer=command.steer, throttle=throttle, brake=brake)
