@@ -402,3 +402,17 @@ def test_lane_line_labels_land_on_the_painted_lines(camera_env):
     # but far more do than just beside the lines.
     assert hits / total > 0.3
     assert hits > 4 * misses
+
+
+def test_a_lane_change_to_pass_is_the_intent():
+    from src.sim.device import INTENTS
+    from src.sim.lane_move import LaneMove
+
+    env = _env("country", 1)
+    _run(env, 2.0)
+    device = Device(env)
+    s = float(env._planner._last_projection[0])
+    env._planner.lane_move = LaneMove(start_s=s + 40.0, width=3.5, length=80.0)
+    frame = device.read(images=False, labels=False)
+    assert INTENTS[int(np.argmax(frame.intent))] == "lane_change_left"
+    assert frame.intent_distance == pytest.approx(40.0, abs=2.0)

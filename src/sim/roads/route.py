@@ -29,7 +29,7 @@ TURN_EASE = 1.0        # m a turn starts before, and ends after, the corner itse
 CLOSURE_MARGIN = 75.0  # m to be out of a closed lane before its closure (cones start 45 m ahead)
 LANE_SETTLE = 60.0     # m to be in the right lane before a turn or exit
 END_MARGIN = 12.0      # m before the end of the road where the route stops
-STOP_DWELL = 1.5       # s to wait at a stop sign
+STOP_DWELL = 1.0       # s to wait at a stop sign once stopped (it stands about 1.5 s in all)
 ROAD_SMOOTHING = 12    # passes of the 1-2-1 average along the line (about a 2.5 m Gaussian on roads)
 SMOOTH_TURNS = True    # junction turns too (points 0.5 m apart: about a 1 m Gaussian)
 INTENT_REACH = 300.0   # m ahead at which a coming maneuver becomes the route intent
@@ -100,6 +100,11 @@ class Route:
     # Each move into another lane: ``{"s", "end_s", "side", "reason"}``,
     # side "left" or "right", reason "turn", "exit", "closure" or "route".
     lane_changes: List[dict] = field(default_factory=list)
+    # Sideways step [m, left-positive] from the driving line to the next lane
+    # over on the passing side (the left where traffic keeps right) that runs
+    # the same way and is open; 0 where there is none (one lane, a turn, a
+    # lane change, a closure).
+    pass_shift: np.ndarray = field(default_factory=lambda: np.zeros(0))
     legs: List[Tuple[int, int, float, float]] = field(default_factory=list)
     # Painted lines and pavement edges beside each point, as world (x, y, z):
     # ``lines[i]`` is left far, left near, right near, right far of the lane
@@ -180,6 +185,7 @@ class _Builder:
         self.roll: List[np.ndarray] = []
         self.mph: List[np.ndarray] = []
         self.markings: List[np.ndarray] = []
+        self.passing: List[np.ndarray] = []
         self.road_chunk: List[bool] = []                # a stretch of road, not a turn or taper
         self.marks: List[Tuple[int, int, dict]] = []   # (chunk, index in chunk, stop)
         self.maneuvers: List[Tuple[int, dict]] = []     # (chunk, maneuver)
@@ -285,7 +291,8 @@ class _Builder:
             roll = -np.sign(off) * pitch
         starts, limits = edge_speed_limits(self.built, b, self.terrain)
         mph = limits[np.clip(np.searchsorted(starts, s_edge, side="right") - 1, 0, len(limits) - 1)]
-        chunk = self._add(pts, height, roll, mph, self._markings(b, d, s_edge, off, pitch, centre))
+        chunk = self._add(pts, height, roll, mph, self._markings(b, d, s_edge, off, pitch, centre),
+                          self._passing(dist, off, lanes, spec.lane_width, closed))
         for a, e, o0, o1, why in moves:
             if abs(o1 - o0) < 0.5 * spec.lane_width:
                 continue
@@ -296,6 +303,18 @@ class _Builder:
             self.marks.append((chunk, int(np.argmin(np.abs(dist - stop_dist))), stop))
         self.legs.append((b.edge.id, d, float(s_a), float(s_b)))
         return float(off[-1])
+
+    def _passing(self, dist, off, lanes, width, closed) -> np.ndarray:
+        """Step to the open lane on the passing side at each point, or 0."""
+        side = 1.0 if self.convention.drive_side == "right" else -1.0
+        lanes = np.asarray(lanes, dtype=float)
+        off = np.asarray(off, dtype=float)
+        target = off + side * width
+        centred = np.min(np.abs(off[:, None] - lanes[None, :]), axis=1) < 0.3
+        there = np.min(np.abs(target[:, None] - lanes[None, :]), axis=1) < 0.3
+        for c0, c1, lane in closed:
+            there &= ~((dist >= c0 - CLOSURE_MARGIN) & (dist <= c1 + 15.0) & (np.abs(target - lane) < 0.3))
+        return np.where(centred & there, side * width, 0.0)
 
     def _markings(self, b: BuiltEdge, d: int, s_edge, off, pitch, centre) -> np.ndarray:
         """Lane lines and pavement edges beside a stretch of road, ``(n, 6, 3)``.
@@ -322,8 +341,9 @@ class _Builder:
             out[ok, k, 0], out[ok, k, 1], out[ok, k, 2] = pts[ok, 0], y[ok], pts[ok, 1]
         return out
 
-    def _add(self, pts, height, roll, mph, markings=None) -> int:
+    def _add(self, pts, height, roll, mph, markings=None, passing=None) -> int:
         self.road_chunk.append(markings is not None)
+        self.passing.append(np.zeros(len(pts)) if passing is None else np.asarray(passing, dtype=float))
         self.markings.append(
             np.full((len(pts), 6, 3), np.nan) if markings is None else np.asarray(markings, dtype=float)
         )
@@ -380,6 +400,7 @@ class _Builder:
         index = np.cumsum(keep) - 1  # new index of every old point
         pts, height, roll, mph = pts[keep], height[keep], roll[keep], mph[keep]
         markings = np.concatenate(self.markings)[keep]
+        passing = np.concatenate(self.passing)[keep]
         on_road = np.concatenate([np.full(len(c), r) for c, r in zip(self.pts, self.road_chunk)])[keep]
         # Roads are polylines, so a lane sampled from one turns a little at
         # some points and not at all at others.  Averaging each point with its
@@ -423,7 +444,7 @@ class _Builder:
         lane_changes.sort(key=lambda item: item["s"])
         stops.sort(key=lambda item: item["s"])
         return Route(points=pts, s=s, height=height, roll=roll, mph=mph, stops=stops,
-                     maneuvers=maneuvers, lane_changes=lane_changes, legs=self.legs,
+                     maneuvers=maneuvers, lane_changes=lane_changes, pass_shift=passing, legs=self.legs,
                      lines=markings[:, :4], edges=markings[:, 4:])
 
 

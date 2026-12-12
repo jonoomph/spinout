@@ -49,7 +49,7 @@ import numpy as np
 
 from .carmodel import car_model
 from .control_api import DriverCommand
-from .roads.route import INTENTS
+from .roads.route import INTENT_REACH, INTENTS
 
 # The times and distances at which openpilot's driving model reports its
 # path and lane lines: 33 points, bunched up close.
@@ -306,7 +306,13 @@ class Device:
         if route is None or projection is None:
             onehot[0] = 1.0
             return onehot, float("nan")
-        name, distance = route.intent_at(float(projection[0]))
+        s = float(projection[0])
+        name, distance = route.intent_at(s)
+        # A lane change to pass (or back after) counts as one, whichever comes first.
+        move = getattr(self.env._planner, "lane_move", None)
+        change = move.changing(s, reach=INTENT_REACH) if move is not None else None
+        if change is not None and (name == "none" or change[1] < distance):
+            name, distance = "lane_change_" + change[0], change[1]
         onehot[INTENTS.index(name)] = 1.0
         return onehot, distance
 

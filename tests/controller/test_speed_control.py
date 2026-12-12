@@ -91,7 +91,7 @@ def test_drive_is_comfortable(stop_sign_drive):
     accel, jerk = _smooth_accel_and_jerk(rows, env.dt)
     assert accel.max() < limits.accel + 0.25
     assert accel.min() > -limits.decel - 0.25
-    assert np.abs(jerk).max() < 2.0
+    assert np.abs(jerk).max() < limits.jerk + 1.0
 
 
 def test_drive_never_uses_both_pedals(stop_sign_drive):

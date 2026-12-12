@@ -40,9 +40,12 @@ class ComfortLimits:
       signal_reaction: pause between a light turning green and pulling away [s]
     """
 
-    accel: float = 1.3
-    decel: float = 1.6
-    jerk: float = 1.0
+    # Firm enough to stop and pull away as a person does (about 0.2 g, and
+    # 2 m/s^3 to get there): gentler, the car crept the last metres to a stop
+    # sign and took over a second to get rolling again.
+    accel: float = 1.8
+    decel: float = 2.0
+    jerk: float = 2.0
     lat_accel: float = 2.0
     hard_decel: float = 6.0
     jerk_blend: float = 0.4
@@ -62,7 +65,8 @@ class StopPoint:
 
       s: station the centre of the car stops at [m]
       kind: ``"stop_sign"``, ``"signal"`` or ``"end"`` (end of the route)
-      dwell: how long to stand still before moving on [s]
+      dwell: how long to stand still before moving on [s], counted from
+        when the car is all but stopped; it is rolling half a second after
       state_fn: for a signal, ``state_fn(time)`` returns ``"red"``,
         ``"yellow"`` or ``"green"``
       ref: whatever the world uses to identify the sign or signal
@@ -70,7 +74,7 @@ class StopPoint:
 
     s: float
     kind: str = "stop_sign"
-    dwell: float = 1.5
+    dwell: float = 1.0
     state_fn: Optional[Callable[[float], str]] = None
     ref: object = None
     # Live state, managed by :class:`SpeedPlanner`.

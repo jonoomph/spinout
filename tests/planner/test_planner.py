@@ -202,3 +202,26 @@ def test_smoothed_path_reduces_heading_discontinuity_on_coarse_s_curve():
     )
 
     assert smooth_max_step < raw_max_step * 0.2
+
+
+def test_a_lane_move_shows_in_the_line_the_error_and_the_preview():
+    from src.sim.lane_move import LaneMove
+
+    planner = PlannerPreviewer()
+    line = [(0.0, float(z)) for z in range(0, 400, 5)]
+    planner.set_plan(line, [{"start_s": 0.0, "end_s": 400.0, "speed_mph": 40}], {})
+    planner.lane_move = LaneMove(start_s=50.0, width=3.5, length=80.0)
+    here = (0.0, 0.0, 20.0)
+    # Not yet moving over: on the line.  Ahead, the line is a lane over.
+    assert abs(planner.immediate_target(here, 15.0, 0.0).lateral_error) < 1e-6
+    points = planner.driving_line_points(140.0, 150.0)
+    assert all(abs(p[4] - 3.5) < 1e-6 for p in points)
+    # Half way over, the car (still on the road line) is to the right of the line.
+    mid = planner.immediate_target((0.0, 0.0, 90.0), 15.0, 0.0)
+    assert mid.lateral_error == pytest.approx(-1.75, abs=0.05)
+    # The preview bends left then right as it goes over.
+    preview = planner.preview((0.0, 0.0, 40.0), 15.0)
+    assert max(preview.curvature) > 1e-3 and min(preview.curvature) < -1e-3
+    # A new plan forgets it.
+    planner.set_plan(line, [{"start_s": 0.0, "end_s": 400.0, "speed_mph": 40}], {})
+    assert planner.lane_move is None

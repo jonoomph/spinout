@@ -12,6 +12,7 @@ from .controller import BaseController
 from .avoid import AvoidGains, Evader
 from .follow import FollowGains, Lead, LeadFinder, follow_accel
 from .longitudinal import SpeedController, SpeedGains
+from .overtake import PassGains, Passer, RouteAhead
 from src.sim.control_api import DriverCommand, TelemetrySnapshot
 
 # Feedforward lead time.  The car's yaw response lags the steering input by a
@@ -483,6 +484,10 @@ class PIDDriveController(PIDSteeringController):
     matches its speed and keeps a time gap behind it, down to a standstill.
     ``lead`` is what it is following, if anything.
 
+    Held up by a slower car where there is an open lane beside it and nothing
+    on the route coming up, it signals, moves over, passes and comes back
+    (:mod:`~src.controllers.overtake`).
+
     While the driver presses a pedal the driver's pedals are used instead.
     """
 
@@ -498,6 +503,7 @@ class PIDDriveController(PIDSteeringController):
         pedal_deadband: float = 0.02,
         follow_gains: Optional[FollowGains] = None,
         avoid_gains: Optional[AvoidGains] = None,
+        pass_gains: Optional[PassGains] = None,
     ) -> None:
         super().__init__(gains, steer_limit=steer_limit, control_rate_hz=control_rate_hz)
         self.name = "pid-drive"
@@ -505,6 +511,9 @@ class PIDDriveController(PIDSteeringController):
         self.pedal_deadband = pedal_deadband
         self.leads = LeadFinder(follow_gains)
         self.evader = Evader(avoid_gains)
+        self.passer = Passer(pass_gains)
+        self._road: Optional[RouteAhead] = None
+        self._signalled = ""
         self.lead: Optional[Lead] = None
         #: True while the lead, not the plan, sets the car's speed.
         self.following = False
@@ -515,12 +524,51 @@ class PIDDriveController(PIDSteeringController):
         self.leads.reset()
         self.evader.reset()
         self._shift_line(0.0)
+        self._end_pass()
         self.lead, self.following = None, False
 
     def disable(self) -> None:  # type: ignore[override]
         super().disable()
         self.evader.reset()
         self._shift_line(0.0)
+        self._end_pass()
+
+    def _end_pass(self) -> None:
+        self.passer.reset()
+        planner = getattr(getattr(self, "_env", None), "_planner", None)
+        if planner is not None:
+            planner.lane_move = None
+        self._signal("")
+
+    def _signal(self, side: str) -> None:
+        """Work the indicator for a pass (and leave alone one set by anyone else)."""
+        env = getattr(self, "_env", None)
+        if env is None or not hasattr(env, "set_turn_signal") or side == self._signalled:
+            return
+        if side or getattr(env, "turn_signal", "") == self._signalled:
+            env.set_turn_signal(side)
+        self._signalled = side
+
+    def _pass(self, telemetry: TelemetrySnapshot, dt: float) -> None:
+        """Pull out round a slow car, or come back, as the passer decides."""
+        env = self._env
+        planner = getattr(env, "_planner", None)
+        route = getattr(getattr(env, "world", None), "route", None)
+        if planner is None or route is None or planner._last_projection is None:
+            return
+        if self._road is None or self._road.route is not route:
+            self._road = RouteAhead(route)
+        s = float(planner._last_projection[0])
+        want = planner._speed_limit_at(s) * float(planner.comfort.limit_factor)
+        move = self.passer.step(s=s, v=telemetry.state.v_ego, want=want, lead=self.lead,
+                                seen=self.leads.seen, road=self._road, line_shift=planner.line_shift, dt=dt)
+        planner.lane_move = move
+        side = ""
+        if move is not None:
+            change = move.changing(s, reach=max(3.0 * telemetry.state.v_ego, 30.0))
+            if change is not None:
+                side = change[0]
+        self._signal(side)
 
     def _shift_line(self, shift: float) -> None:
         planner = getattr(getattr(self, "_env", None), "_planner", None)
@@ -539,6 +587,7 @@ class PIDDriveController(PIDSteeringController):
         side = float(getattr(getattr(world, "convention", None), "side_sign", -1.0))
         shift, room = self.evader.step(self.leads.seen, telemetry.state.v_ego, side, dt)
         self._shift_line(shift)
+        self._pass(telemetry, dt)
         if manual.throttle > self.pedal_deadband or manual.brake > self.pedal_deadband:
             # The driver has the pedals; start afresh when they let go.
             self.speed.reset()

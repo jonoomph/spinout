@@ -337,3 +337,21 @@ def test_exits_keep_to_the_kerb_side_in_either_convention():
                     assert maneuver["side"] == kerb
                     found = True
         assert found, convention
+
+
+def test_passing_lane_is_known_along_the_route():
+    seen_one = False
+    for template in ("crossroad", "interchange", "country", "town"):
+        for seed in range(3):
+            route = world_for(template, seed).route
+            assert route.pass_shift.shape == route.s.shape
+            on = route.pass_shift != 0.0
+            # Where traffic keeps right, the passing lane is a lane width to the left.
+            assert np.all(route.pass_shift[on] > 2.4) and np.all(route.pass_shift[on] < 4.5)
+            seen_one |= bool(on.any())
+            # Never through a junction turn.
+            for maneuver in route.maneuvers:
+                if maneuver["kind"] in ("left", "right"):
+                    inside = (route.s > maneuver["s"] + 1.0) & (route.s < maneuver["end_s"] - 1.0)
+                    assert not on[inside].any(), (template, seed, maneuver)
+    assert seen_one
