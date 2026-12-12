@@ -38,6 +38,12 @@ class AvoidGains:
       people_gap / people_pass: passing speed, over the person's own, for
         each clear gap between the car's side and them [m] -> [m/s]
       people_decel: firmest braking asked for to be at that speed in time [m/s^2]
+      oncoming_margin: air wanted between the car and the near side of one coming
+        the other way [m]
+      oncoming_least: smallest move made for oncoming traffic; less, and the car
+        keeps its line, as a driver does for a car close by in its own lane [m]
+      oncoming_settle: how long the need must last before the car moves (one
+        stray radar return is not a car over the line) [s]
     """
 
     car_half: float = 0.92
@@ -54,6 +60,9 @@ class AvoidGains:
     people_gap: Tuple[float, ...] = (0.3, 1.0, 2.0, 3.0)
     people_pass: Tuple[float, ...] = (3.0, 6.0, 10.0, 14.0)
     people_decel: float = 2.5
+    oncoming_margin: float = 0.3
+    oncoming_least: float = 0.4
+    oncoming_settle: float = 0.4
 
 
 # Half-widths taken for what the radar reports: vehicles, people, cyclists.
@@ -68,10 +77,12 @@ class Evader:
         self.gains = gains or AvoidGains()
         self.shift = 0.0            # where the line is now, metres left of the road's own line
         self._quiet = 0.0
+        self._oncoming_for = 0.0       # how long oncoming traffic has wanted room
         self.reason = ""
 
     def reset(self) -> None:
         self.shift, self._quiet, self.reason = 0.0, 0.0, ""
+        self._oncoming_for = 0.0
 
     def step(self, seen, v: float, side: float, dt: float) -> Tuple[float, Optional[float]]:
         """Move the line for this control period.
@@ -89,7 +100,9 @@ class Evader:
         cap: Optional[float] = None
         reason = ""
         oncoming_near = False
-        if seen is not None and len(seen[0]):
+        if seen is None or not len(seen[0]):
+            self._oncoming_for = 0.0
+        else:
             ahead, left, speed, kind = (np.asarray(a, dtype=float) for a in seen)
             left = left + self.shift            # from the road's line, not the moved one
             half = np.array([_HALF.get(int(k), 1.0) for k in kind])
@@ -99,10 +112,23 @@ class Evader:
             coming = speed < -1.0
             meet = ahead / np.maximum(v - speed, 0.1)
             oncoming_near = bool(np.any(coming & (ahead < 110.0)))
-            for i in np.where(coming & (meet < g.horizon) & (out > -1.0) & (out < clear))[0]:
-                need = float(clear[i] - out[i])
-                if need > own:
-                    own, reason = need, "making room for oncoming traffic"
+            # The radar puts a car at its nearest return, which for one coming the
+            # other way is its near side, not its middle: room is reckoned from that.
+            # (Taken as the middle, every car keeping to its own lane on an ordinary
+            # road looked to be over the line, and the car edged off for all of them.)
+            side_clear = g.car_half + g.oncoming_margin
+            # Only traffic really coming down the other lane: a car creeping round
+            # a corner at a junction is waited for, not edged away from.
+            onrushing = speed < -4.0
+            room = 0.0
+            for i in np.where(onrushing & (meet < g.horizon) & (out > -1.0) & (out < side_clear))[0]:
+                room = max(room, float(side_clear - out[i]))
+            # A little is not worth moving for, and a glimpse is not a car over the line.
+            self._oncoming_for = self._oncoming_for + dt if room >= g.oncoming_least else 0.0
+            if self._oncoming_for >= g.oncoming_settle or (room > 0.0 and abs(self.shift) > 0.05
+                                                           and "oncoming" in self.reason):
+                if room > own:
+                    own, reason = room, "making room for oncoming traffic"
             # Things standing or dawdling at the edge of the lane: go round them, a little.
             closing = v - speed
             near = ~coming & (closing > 2.0) & (ahead < max(22.0, 3.0 * v)) & (np.abs(left) < clear) & (np.abs(left) > 0.75)

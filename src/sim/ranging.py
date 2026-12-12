@@ -525,9 +525,17 @@ class Radar:
                                     np.floor(moving[order] / 0.5)])
             _, first = np.unique(keys, axis=0, return_index=True)
             order = order[np.sort(first)]
+        # A moving car is one object end to end, even a long one seen at an angle
+        # (split, the returns off the back of its side made a second car beside
+        # the first, nearer the line); two moving cars are never closer than a
+        # car's length and a gap.
+        along_moving, across_moving = max(gate[0], 6.5), max(gate[1], 2.0)
         for (x, y, _, kind), speed in zip(points[order], moving[order]):
+            on_the_move = abs(speed) > 1.0
+            along = along_moving if on_the_move else gate[0]
+            across = across_moving if on_the_move else gate[1]
             for obj in objects:
-                if x - obj[0] < gate[0] and abs(y - obj[1]) < gate[1] and abs(speed - obj[3]) < 1.0:
+                if x - obj[0] < along and abs(y - obj[1]) < across and abs(speed - obj[3]) < 1.0:
                     break
             else:
                 objects.append([float(x), float(y), float(kind), float(speed)])

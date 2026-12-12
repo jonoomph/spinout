@@ -35,11 +35,12 @@ def test_nothing_about_leaves_the_line_alone():
 
 def test_moves_to_its_own_side_for_an_oncoming_car_over_the_line_and_returns():
     evader = Evader()
-    cap = _run(evader, _seen((50.0, 1.4, -12.0, 4)), v=8.0)
+    # The radar has the oncoming car at its near side, 0.5 m left of the line.
+    cap = _run(evader, _seen((50.0, 0.5, -12.0, 4)), v=8.0)
     # Enough that the two pass with air between them, on the right, and no further.
-    clear = evader.gains.car_half + 1.0 + evader.gains.margin
+    clear = evader.gains.car_half + evader.gains.oncoming_margin
     assert evader.shift < 0.0
-    assert abs(-evader.shift - (clear - 1.4)) < 0.1
+    assert abs(-evader.shift - (clear - 0.5)) < 0.1
     assert cap is None and "oncoming" in evader.reason
     # It is gone: the line stays put a moment, then comes back.
     held = evader.shift
@@ -62,19 +63,20 @@ def test_it_moves_over_smoothly():
 
 def test_a_second_car_keeps_it_over():
     evader = Evader()
-    _run(evader, _seen((40.0, 1.2, -12.0, 4)), v=8.0)
+    _run(evader, _seen((40.0, 0.6, -12.0, 4)), v=8.0)
     over = evader.shift
+    assert over < -0.3
     _run(evader, None, seconds=0.6)                      # the first has passed
-    _run(evader, _seen((45.0, 1.2, -12.0, 4)), v=8.0)    # and here is the next
+    _run(evader, _seen((45.0, 0.6, -12.0, 4)), v=8.0)    # and here is the next
     assert evader.shift <= over + 0.05
 
 
 def test_slows_when_squeezing_by_and_stops_when_there_is_no_room():
     evader = Evader()
-    assert _run(evader, _seen((70.0, 1.0, -15.0, 4)), v=20.0) == -1.5
+    assert _run(evader, _seen((70.0, 0.5, -15.0, 4)), v=20.0) == -1.5
     # Dead ahead and coming: moving over as far as it may is not enough.
     evader = Evader()
-    cap = _run(evader, _seen((60.0, -0.6, -10.0, 4)), v=12.0)
+    cap = _run(evader, _seen((60.0, -0.9, -10.0, 4)), v=12.0)
     assert cap == -3.5 and abs(evader.shift) == evader.gains.max_shift
     assert "no room" in evader.reason
 
@@ -130,3 +132,22 @@ def test_the_planner_carries_the_shift_into_the_line_and_the_error():
     assert moved.road_lateral_error == planner.immediate_target(here, 10.0, 0.0).road_lateral_error
     points = planner.driving_line_points(40.0, 60.0)
     assert all(abs(p[4] + 1.5) < 1e-9 for p in points)
+
+
+def test_an_oncoming_car_in_its_own_lane_on_an_ordinary_road_is_left_alone():
+    """Lanes of 3 m: its near side, which is what the radar sees, is about 2 m off the line."""
+    evader = Evader()
+    for near_side in (2.0, 2.4, 2.9):
+        assert _run(evader, _seen((25.0, near_side, -12.0, 4)), v=12.0) is None
+        assert evader.shift == 0.0 and evader.reason == ""
+
+
+def test_a_glimpse_or_a_close_car_in_its_own_lane_does_not_move_it():
+    evader = Evader()
+    # Near side 1.0 m off the line: 0.2 m of room wanted, too little to move for.
+    assert _run(evader, _seen((30.0, 1.0, -12.0, 4)), v=12.0) is None
+    assert evader.shift == 0.0
+    # One stray return well over the line, then gone.
+    evader.step(_seen((40.0, 0.0, -12.0, 4)), 12.0, RIGHT, 0.1)
+    _run(evader, None, seconds=1.0)
+    assert evader.shift == 0.0 and evader.reason == ""
