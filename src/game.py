@@ -26,6 +26,8 @@ from src.sim.controls import (
 DEFAULT_GAME_ENV_CFG = {
     "render_fps": 60,
     "physics_hz": 300,
+    # Other road users: anything from empty roads to a busy town, well or badly driven.
+    "traffic": "random",
 }
 
 
@@ -57,12 +59,10 @@ def _start_openpilot():
 def main() -> None:
     _prefer_native_display()
     pygame.init()
-    display_info = pygame.display.Info()
-    width, height = display_info.current_w, display_info.current_h
-    screen = pygame.display.set_mode((width, height), pygame.DOUBLEBUF)
+    screen = splash.open_window()
     pygame.display.set_caption("SPINOUT")
 
-    # Show the animated splash screen while the environment initialises.
+    # The loading screen plays while the world is built.
     env, obs = splash.run(screen, env_cfg=DEFAULT_GAME_ENV_CFG)
 
     # A wheel or stick reports its real position; a keyboard ramps from zero.
@@ -135,6 +135,9 @@ def main() -> None:
         openpilot.stack.close()
     print("episode_cost:", info.get("episode_cost"))
     print("reason:", info.get("reason"))
+    crash = info.get("crash")
+    if crash:
+        print(f"crash: hit a {crash['kind']} at {crash['speed'] * 2.237:.0f} mph (penalty {crash['penalty']:.0f})")
     pygame.quit()
 
 

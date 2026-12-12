@@ -58,6 +58,8 @@ class Furniture:
     signs: List[Sign] = field(default_factory=list)
     posts: np.ndarray = field(default_factory=lambda: np.zeros((0, 7), dtype="f4"))
     heads: List[SignalHead] = field(default_factory=list)
+    # Where each signal's pole stands: x, y, z of its foot.
+    poles: List[Tuple[float, float, float]] = field(default_factory=list)
     signal_static: np.ndarray = field(default_factory=lambda: np.zeros((0, 10), dtype="f4"))
     programs: Dict[int, object] = field(default_factory=dict)
     # Lamps that are simply on: street lights and tunnel lights (``x y z r g b a``).
@@ -209,12 +211,14 @@ def _signal_heads(placer: _Placer, furniture: Furniture, junction, static: List[
         head = signals.build_signal_head(spec, origin3, facing, sign_set=convention.sign_set)
         static.append(np.asarray(head["static"], dtype="f4"))
         base = (float(pole_xz[0]), ground, float(pole_xz[1]))
+        furniture.poles.append(base)
         span_to = None
         if spec.mount == "span_wire":
             # The wire's second pole stands across the road on the other kerb,
             # never out in the lanes.
             other = far_xz
             span_to = (float(other[0]), placer.ground(other[0], other[1], level + 1.0), float(other[1]))
+            furniture.poles.append(span_to)
         static.append(np.asarray(signals.build_signal_mount(spec, base, [origin3], span_to=span_to), dtype="f4"))
         furniture.heads.append(SignalHead(junction.id, approach.group, spec, head["lamps"], origin3))
 

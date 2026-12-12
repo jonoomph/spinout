@@ -1,0 +1,443 @@
+"""Drawing traffic: every vehicle and person in a handful of draw calls.
+
+Each different mesh is sent to the GPU once, with every pose it will ever take
+(a turn of the wheels, a walking stride, a running stride, a turn of the
+pedals) baked into one texture of bone matrices.  From then on a frame costs
+one small buffer of per-instance numbers (where, which way, what colours,
+which two poses to blend) and one instanced draw per mesh; nothing is posed
+on the CPU.
+
+:func:`mesh_of` makes the vertex and pose data and needs no GPU.
+:class:`ActorRenderer` owns the GPU side, and draws the same instances either
+lit (the game view and the cameras) or as distances (radar and lidar).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+from ..actors.mesh import Part, wheel_pose
+from ..actors.people import build_person, build_rider, pose_person, pose_rider
+from ..actors.vehicles import build_vehicle
+from .sim import CYCLIST, Model, Traffic
+
+MAX_BONES = 48
+WHEEL_ROWS = 32          # poses in one turn of a wheel
+STRIDE_ROWS = 24         # poses in one walking or running stride
+PEDAL_ROWS = 48          # poses in one turn of the cranks
+PEDAL_GEARING = 3        # turns of a bicycle's wheels to one of its cranks
+INSTANCE_FLOATS = 19
+INSTANCE_FORMAT = "3f 3f 3f 3f 3f 1f 1f 2f /i"
+INSTANCE_NAMES = ("i_pos", "i_rot", "i_paint", "i_second", "i_anim", "i_brake", "i_fade", "i_id")
+MAX_INSTANCES = 192      # of one mesh
+
+# Tags: how a vertex takes its colour.
+PLAIN, FIRST, SECOND, HEADLIGHT, TAILLIGHT = 0.0, 1.0, 2.0, 4.0, 5.0
+
+
+@dataclass
+class ActorMesh:
+    """One mesh ready for the GPU.
+
+    ``vertices`` is ``(n, 12)``: x y z, normal, r g b a, tag, bone.
+    ``poses`` is ``(rows, bones, 3, 4)``.  ``wheel_radius`` and ``cycle``
+    say how the pose advances with distance: ``"wheel"`` meshes turn one row
+    set per wheel turn, ``"pedal"`` ones per turn of the cranks, and
+    ``"stride"`` ones hold a walk, a run and a standing pose.
+    """
+
+    vertices: np.ndarray
+    poses: np.ndarray
+    cycle: str
+    wheel_radius: float = 0.34
+
+
+def _tagged(model, first: Part, second: Optional[Part]) -> np.ndarray:
+    tri = np.asarray(model.triangles, dtype="f4")
+    parts = np.asarray(model.parts)
+    out = np.zeros((len(tri), 12), dtype="f4")
+    out[:, :10] = tri
+    out[:, 11] = np.asarray(model.bones)
+    for part, tag in ((first, FIRST), (second, SECOND)):
+        if part is None:
+            continue
+        chosen = parts == int(part)
+        if not chosen.any():
+            continue
+        # Keep only how light or dark each vertex is; its colour comes with the instance.
+        light = tri[chosen, 6:9].mean(axis=1)
+        typical = float(np.median(light))
+        shade = np.clip(light / typical, 0.45, 1.5) if typical > 0.03 else np.ones_like(light)
+        out[chosen, 6:9] = shade[:, None]
+        out[chosen, 10] = tag
+    out[parts == int(Part.HEADLIGHT), 10] = HEADLIGHT
+    out[parts == int(Part.TAILLIGHT), 10] = TAILLIGHT
+    return out
+
+
+def _rows(matrices: List[np.ndarray]) -> np.ndarray:
+    return np.asarray(matrices, dtype="f4")[:, :, :3, :]
+
+
+def mesh_of(model: Model) -> Tuple[ActorMesh, Optional[ActorMesh]]:
+    """The mesh of ``model``, and of its trailer if it pulls one."""
+    turn = 2.0 * math.pi
+    if model.kind == "person":
+        body = build_person(model.people[0])
+        pace = model.people[0].walk_speed
+        poses = [pose_person(body, "walk", k / STRIDE_ROWS, pace) for k in range(STRIDE_ROWS)]
+        poses += [pose_person(body, "run", k / STRIDE_ROWS) for k in range(STRIDE_ROWS)]
+        poses.append(pose_person(body, "stand"))
+        return ActorMesh(_tagged(body, Part.TOP, Part.BOTTOM), _rows(poses), "stride"), None
+    vehicle = build_vehicle(model.spec)
+    radius = float(model.spec.wheel_radius)
+    if model.kind in ("bicycle", "cyclist"):
+        rider = build_rider(vehicle, model.people[0])
+        poses = [pose_rider(rider, turn * k / PEDAL_ROWS, PEDAL_GEARING * turn * k / PEDAL_ROWS) for k in range(PEDAL_ROWS)]
+        return ActorMesh(_tagged(rider, Part.PAINT, Part.TOP), _rows(poses), "pedal", radius), None
+    if model.kind == "motorcycle":
+        rider = build_rider(vehicle, *model.people)
+        poses = [pose_rider(rider, turn * k / WHEEL_ROWS) for k in range(WHEEL_ROWS)]
+        return ActorMesh(_tagged(rider, Part.PAINT, Part.TOP), _rows(poses), "wheel", radius), None
+    poses = [wheel_pose(vehicle, turn * k / WHEEL_ROWS) for k in range(WHEEL_ROWS)]
+    mesh = ActorMesh(_tagged(vehicle, Part.PAINT, Part.CARGO), _rows(poses), "wheel", radius)
+    trailer = None
+    if vehicle.trailer is not None:
+        t = vehicle.trailer
+        poses = [wheel_pose(t, turn * k / WHEEL_ROWS) for k in range(WHEEL_ROWS)]
+        trailer = ActorMesh(_tagged(t, Part.PAINT, Part.CARGO), _rows(poses), "wheel", float(model.trailer.wheel_radius))
+    return mesh, trailer
+
+
+def pose_rows(mesh: ActorMesh, travelled: np.ndarray, gait: Optional[np.ndarray] = None) -> np.ndarray:
+    """``(n, 3)`` first row, second row and blend for instances of ``mesh``.
+
+    ``travelled`` is metres rolled for wheels and pedals, and strides walked
+    for people, whose ``gait`` is 0 standing, 1 walking, 2 running.
+    """
+    if mesh.cycle == "stride":
+        at = (travelled % 1.0) * STRIDE_ROWS
+        whole = np.floor(at)
+        base = np.where(gait == 2, STRIDE_ROWS, 0)
+        first, second = base + whole % STRIDE_ROWS, base + (whole + 1) % STRIDE_ROWS
+        still = gait == 0
+        return np.column_stack([np.where(still, 2 * STRIDE_ROWS, first), np.where(still, 2 * STRIDE_ROWS, second),
+                                np.where(still, 0.0, at - whole)])
+    rows = PEDAL_ROWS if mesh.cycle == "pedal" else WHEEL_ROWS
+    turns = travelled / (2.0 * math.pi * mesh.wheel_radius) / (PEDAL_GEARING if mesh.cycle == "pedal" else 1)
+    at = (turns % 1.0) * rows
+    whole = np.floor(at)
+    return np.column_stack([whole % rows, (whole + 1) % rows, at - whole])
+
+
+VERTEX = """
+#version 330
+in vec3 in_vert;
+in vec3 in_normal;
+in vec4 in_color;
+in float in_tag;
+in float in_bone;
+
+in vec3 i_pos;
+in vec3 i_rot;        // yaw, pitch, roll
+in vec3 i_paint;
+in vec3 i_second;
+in vec3 i_anim;       // first pose row, second pose row, blend
+in float i_brake;
+in float i_fade;
+in vec2 i_id;         // kind, slot (for radar and lidar)
+
+uniform sampler2D poses;
+uniform mat4 mvp;
+uniform float mirror_y;       // -1 draws the reflection in a floor at y = 0
+uniform float lamps_on;
+uniform vec3 light_dir;
+uniform vec3 light_color;
+uniform vec3 cam_pos;
+uniform float wetness;
+uniform float ambient_k;
+uniform vec3  headlight_pos0;
+uniform vec3  headlight_pos1;
+uniform vec3  headlight_dir;
+uniform float headlight_intensity;
+uniform float headlight_range;
+
+out vec4 color;
+out float dist;
+out vec3 v_pos;
+out float v_fade;
+flat out float v_kind;
+
+mat4 bone(float row) {
+    int x = int(in_bone + 0.5) * 3;
+    int y = int(row + 0.5);
+    return transpose(mat4(texelFetch(poses, ivec2(x, y), 0), texelFetch(poses, ivec2(x + 1, y), 0),
+                          texelFetch(poses, ivec2(x + 2, y), 0), vec4(0.0, 0.0, 0.0, 1.0)));
+}
+
+void main() {
+    mat4 pose = bone(i_anim.x) * (1.0 - i_anim.z) + bone(i_anim.y) * i_anim.z;
+    vec3 p = (pose * vec4(in_vert, 1.0)).xyz;
+    vec3 n = mat3(pose) * in_normal;
+
+    float cy = cos(i_rot.x), sy = sin(i_rot.x);
+    float cp = cos(i_rot.y), sp = sin(i_rot.y);
+    float cr = cos(-i_rot.z), sr = sin(-i_rot.z);
+    mat3 yaw = mat3(cy, 0.0, -sy, 0.0, 1.0, 0.0, sy, 0.0, cy);
+    mat3 pitch = mat3(1.0, 0.0, 0.0, 0.0, cp, sp, 0.0, -sp, cp);
+    mat3 roll = mat3(cr, sr, 0.0, -sr, cr, 0.0, 0.0, 0.0, 1.0);
+    mat3 turn = yaw * pitch * roll;
+    vec3 world = turn * p + i_pos;
+    vec3 N = normalize(turn * n);
+    world.y *= mirror_y;
+    N.y *= mirror_y;
+    gl_Position = mvp * vec4(world, 1.0);
+
+    vec3 base = in_color.rgb;
+    if (in_tag > 0.5 && in_tag < 1.5) base = i_paint * in_color.r;
+    else if (in_tag > 1.5 && in_tag < 2.5) base = i_second * in_color.r;
+
+    vec3 L = normalize(light_dir);
+    float NdotL = max(dot(N, L), 0.0);
+    float w = clamp(wetness, 0.0, 1.0);
+    vec3 albedo = base * mix(1.0, 0.85, w);
+    vec3 lambert = albedo * (ambient_k + 0.75 * NdotL) * light_color;
+
+    vec3 Hdir = normalize(headlight_dir);
+    float hl = 0.0;
+    for (int i = 0; i < 2; ++i) {
+        vec3 toL = world - ((i == 0) ? headlight_pos0 : headlight_pos1);
+        float distL = length(toL);
+        if (distL < headlight_range && distL > 0.001) {
+            float spot = max(dot(toL / distL, Hdir), 0.0);
+            float att = pow(max(0.0, 1.0 - distL / headlight_range), 2.0);
+            hl += spot * att * max(abs(dot(N, Hdir)), 0.25);
+        }
+    }
+    lambert += albedo * (headlight_intensity * hl);
+
+    vec3 V = normalize(cam_pos - world);
+    float spec = pow(max(dot(V, reflect(-L, N)), 0.0), 16.0) * (0.15 + 0.25 * w);
+    vec3 col = lambert + spec * light_color;
+    // Lamps give their own light: headlights when lit, tail lights dimly, brake lights brightly.
+    if (in_tag > 3.5 && in_tag < 4.5) col = max(col, base * lamps_on);
+    if (in_tag > 4.5) col = max(col, base * (0.45 * lamps_on + 1.0 * i_brake));
+
+    color = vec4(min(col, vec3(1.0)), in_color.a);
+    v_fade = i_fade;
+    dist = length(world - cam_pos);
+    v_pos = world;
+    v_kind = i_id.x + 32.0 * i_id.y;
+}
+"""
+
+# For radar and lidar: the same as ``ranging.py``'s, with which actor it is in the fourth number.
+RANGE_FRAGMENT = """
+#version 330
+in vec3 v_pos;
+flat in float v_kind;
+uniform vec3 origin;
+out vec4 hit;
+void main() {
+    vec3 ray = v_pos - origin;
+    vec3 n = normalize(cross(dFdx(v_pos), dFdy(v_pos)));
+    if (dot(n, ray) > 0.0) n = -n;
+    hit = vec4(length(ray), n.x, n.y, v_kind + (n.z < 0.0 ? 16.0 : 0.0));
+}
+"""
+
+
+class ActorRenderer:
+    """Meshes on the GPU and the instances of them to draw.
+
+    ``programs`` maps a name to a fragment shader; each is linked with the
+    vertex shader above, and :meth:`draw` takes the name.
+    """
+
+    def __init__(self, ctx, fragments: Dict[str, str]) -> None:
+        self.ctx = ctx
+        self.programs = {name: ctx.program(vertex_shader=VERTEX, fragment_shader=source)
+                         for name, source in fragments.items()}
+        self.meshes: List[ActorMesh] = []
+        self._vbos: list = []
+        self._instances: list = []
+        self._vaos: List[Dict[str, object]] = []
+        self._counts: List[int] = []
+        self._base: List[int] = []
+        self._poses = None
+        self.velocity = np.zeros((1, 3))          # of each slot, for radar: slot 0 is anything still
+        self.kinds = np.zeros(1, dtype=np.int64)
+
+    def load(self, meshes: List[ActorMesh]) -> None:
+        """Send ``meshes`` to the GPU, replacing whatever was there."""
+        self.release(programs=False)
+        self.meshes = list(meshes)
+        rows = sum(len(m.poses) for m in meshes)
+        table = np.zeros((max(rows, 1), MAX_BONES * 3, 4), dtype="f4")
+        at = 0
+        for mesh in meshes:
+            bones = mesh.poses.shape[1]
+            if bones > MAX_BONES:
+                raise ValueError(f"a mesh has {bones} bones; at most {MAX_BONES} can be drawn")
+            table[at:at + len(mesh.poses), :bones * 3] = mesh.poses.reshape(len(mesh.poses), bones * 3, 4)
+            self._base.append(at)
+            at += len(mesh.poses)
+            vbo = self.ctx.buffer(np.ascontiguousarray(mesh.vertices, dtype="f4").tobytes())
+            inst = self.ctx.buffer(reserve=MAX_INSTANCES * INSTANCE_FLOATS * 4, dynamic=True)
+            vaos = {}
+            for name, program in self.programs.items():
+                wanted = [(vbo, "3f 3f 4f 1f 1f", "in_vert", "in_normal", "in_color", "in_tag", "in_bone"),
+                          (inst, INSTANCE_FORMAT, *INSTANCE_NAMES)]
+                vaos[name] = self.ctx.vertex_array(program, _present(program, wanted))
+            self._vbos.append(vbo)
+            self._instances.append(inst)
+            self._vaos.append(vaos)
+            self._counts.append(0)
+        self._poses = self.ctx.texture((MAX_BONES * 3, table.shape[0]), 4, table.tobytes(), dtype="f4")
+        import moderngl
+
+        self._poses.filter = (moderngl.NEAREST, moderngl.NEAREST)
+
+    def set_instances(self, mesh: int, data: np.ndarray) -> None:
+        """What to draw of mesh ``mesh``: ``(n, 19)`` rows of position, yaw pitch roll, first
+        colour, second colour, pose rows and blend (see :func:`pose_rows`), brake, fade, kind, slot."""
+        data = np.asarray(data, dtype="f4").reshape(-1, INSTANCE_FLOATS)[:MAX_INSTANCES]
+        if len(data):
+            data = data.copy()
+            data[:, 12:14] += self._base[mesh]
+            self._instances[mesh].write(data.tobytes())
+        self._counts[mesh] = len(data)
+
+    def draw(self, name: str, mvp: np.ndarray, uniforms: Optional[dict] = None) -> None:
+        """Draw every instance with program ``name``; ``mvp`` as a ``(4, 4)`` array."""
+        import moderngl
+
+        if self._poses is None or not any(self._counts):
+            return
+        program = self.programs[name]
+        program["mvp"].write(np.asarray(mvp, dtype="f4").T.tobytes())
+        defaults = {"mirror_y": 1.0, "lamps_on": 0.0, **(uniforms or {})}
+        for key, value in defaults.items():
+            if key in program:
+                program[key].value = value
+        self._poses.use(5)
+        if "poses" in program:
+            program["poses"].value = 5
+        for vaos, count in zip(self._vaos, self._counts):
+            if count:
+                vaos[name].render(moderngl.TRIANGLES, instances=count)
+
+    def release(self, programs: bool = True) -> None:
+        for vaos in self._vaos:
+            for vao in vaos.values():
+                vao.release()
+        for item in (*self._vbos, *self._instances, *([self._poses] if self._poses is not None else [])):
+            item.release()
+        self._vbos, self._instances, self._vaos, self._counts, self._base, self._poses = [], [], [], [], [], None
+        if programs:
+            for program in self.programs.values():
+                program.release()
+            self.programs = {}
+
+
+def _present(program, content):
+    """``content`` without the attributes the linker dropped from ``program``, their bytes skipped."""
+    sizes = {"f": 4}
+    out = []
+    for buffer, layout, *names in content:
+        per_instance = layout.endswith("/i")
+        fields = layout.replace("/i", "").split()
+        parts, kept = [], []
+        for spec, name in zip(fields, names):
+            if name in program:
+                parts.append(spec)
+                kept.append(name)
+            else:
+                parts.append(f"{int(spec[:-1]) * sizes[spec[-1]]}x")
+        if kept:
+            out.append((buffer, " ".join(parts) + (" /i" if per_instance else ""), *kept))
+    return out
+
+
+class TrafficView:
+    """The meshes of a :class:`Traffic` and, each step, the instances near the car."""
+
+    def __init__(self, traffic: Traffic) -> None:
+        self.traffic = traffic
+        self.meshes: List[ActorMesh] = []
+        self.mesh_index: List[int] = []           # of each of traffic's models
+        self.trailer_index: Dict[int, int] = {}
+        for k, model in enumerate(traffic.models):
+            mesh, trailer = mesh_of(model)
+            self.mesh_index.append(len(self.meshes))
+            self.meshes.append(mesh)
+            if trailer is not None:
+                self.trailer_index[k] = len(self.meshes)
+                self.meshes.append(trailer)
+        self.velocity = np.zeros((1, 3))
+        self.kinds = np.zeros(1, dtype=np.int64)
+
+    def instances(self, centre, radius: float = 320.0) -> Dict[int, np.ndarray]:
+        """Instance rows by mesh for everything within ``radius`` of ``centre`` (x, y, z).
+
+        Also sets ``velocity[slot]`` and ``kinds[slot]`` for what radar and
+        lidar then report; slot 0 is the still world.
+        """
+        t = self.traffic
+        cx, cz = float(centre[0]), float(centre[2])
+        out: Dict[int, List[np.ndarray]] = {}
+        velocity, kinds = [np.zeros((1, 3))], [np.zeros(1, dtype=np.int64)]
+        slot = 1
+
+        def add(mesh_ids, x, y, z, yaw, pitch, roll, paint, second, travelled, gait, brake, klass, vx, vz):
+            nonlocal slot
+            n = len(x)
+            if not n:
+                return
+            rows = np.zeros((n, INSTANCE_FLOATS), dtype="f4")
+            rows[:, 0], rows[:, 1], rows[:, 2] = x, y, z
+            rows[:, 3], rows[:, 4], rows[:, 5] = yaw, pitch, roll
+            rows[:, 6:9], rows[:, 9:12] = paint, second
+            rows[:, 15], rows[:, 16] = brake, 1.0
+            rows[:, 17] = klass
+            rows[:, 18] = slot + np.arange(n)
+            slot += n
+            velocity.append(np.column_stack([vx, np.zeros(n), vz]))
+            kinds.append(np.asarray(klass, dtype=np.int64))
+            for mesh_id in np.unique(mesh_ids):
+                chosen = mesh_ids == mesh_id
+                rows[chosen, 12:15] = pose_rows(self.meshes[mesh_id], travelled[chosen], None if gait is None else gait[chosen])
+                out.setdefault(int(mesh_id), []).append(rows[chosen])
+
+        if t.n:
+            near = np.where(t.active & (np.abs(t.x - cx) < radius) & (np.abs(t.z - cz) < radius))[0]
+            mesh_ids = np.asarray(self.mesh_index)[t.model[near]]
+            add(mesh_ids, t.x[near], t.y[near], t.z[near], t.yaw[near], t.pitch[near], t.roll[near], t.paint[near],
+                t.paint2[near], t.odo[near], None, t.brake_light[near], t.klass[near], t.vx[near], t.vz[near])
+            if self.trailer_index:
+                index, x, y, z, yaw, pitch = t.trailers()
+                keep = np.isin(index, near)
+                index, x, y, z, yaw, pitch = index[keep], x[keep], y[keep], z[keep], yaw[keep], pitch[keep]
+                mesh_ids = np.array([self.trailer_index[int(t.model[i])] for i in index], dtype=np.int64)
+                add(mesh_ids, x, y, z, yaw, pitch, t.roll[index], t.paint[index], t.paint2[index], t.odo[index], None,
+                    t.brake_light[index], t.klass[index], t.vx[index], t.vz[index])
+        if t.wn:
+            near = np.where((np.abs(t.wx - cx) < radius) & (np.abs(t.wz - cz) < radius))[0]
+            mesh_ids = np.asarray(self.mesh_index)[t.wmodel[near]]
+            moving = t.wspeed[near] > 0.05
+            gait = np.where(moving, np.where(t.wrun[near], 2, 1), 0)
+            cyclist = t.wklass[near] == CYCLIST
+            travelled = np.where(cyclist, t.wodo[near], t.wphase[near])
+            zeros = np.zeros(len(near))
+            add(mesh_ids, t.wx[near], t.wy[near], t.wz[near], t.wyaw[near], zeros, zeros, t.wtop[near], t.wbottom[near],
+                travelled, gait, zeros, t.wklass[near], t.wvx[near], t.wvz[near])
+        self.velocity = np.concatenate(velocity)
+        self.kinds = np.concatenate(kinds)
+        return {mesh_id: np.concatenate(rows) for mesh_id, rows in out.items()}
+
+
+__all__ = ["ActorMesh", "ActorRenderer", "RANGE_FRAGMENT", "TrafficView", "VERTEX", "mesh_of", "pose_rows"]

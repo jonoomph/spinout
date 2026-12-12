@@ -158,8 +158,14 @@ class SpeedController:
             self._model_car = car
         return self._model
 
-    def step(self, telemetry: TelemetrySnapshot, car, dt: float) -> tuple[float, float]:
-        """Return ``(throttle, brake)`` for this control period."""
+    def step(self, telemetry: TelemetrySnapshot, car, dt: float, follow: Optional[float] = None
+             ) -> tuple[float, float]:
+        """Return ``(throttle, brake)`` for this control period.
+
+        ``follow`` is the most the car may accelerate to keep its gap to what
+        is ahead (see :mod:`~src.controllers.follow`); the plan is followed up
+        to that.
+        """
 
         g = self.gains
         model = self.model_for(car)
@@ -193,7 +199,9 @@ class SpeedController:
             self._accel += (1.0 - g.accel_filter) * (raw - self._accel)
         self._prev_v = v
 
-        if self.holding:
+        # Stopped behind something that is not moving off: stand on the brake.
+        queued = follow is not None and follow <= 0.0 and abs(v) < g.hold_speed
+        if self.holding or queued:
             self._integral = 0.0
             throttle_goal, brake_goal = 0.0, g.hold_brake
             self.last_request = 0.0
@@ -209,6 +217,8 @@ class SpeedController:
                 hardest = min(min(fut.long_accel), -1.0) if fut.long_accel else -1.0
                 if needed < g.stop_takeover * hardest:
                     request = min(request, needed)
+            if follow is not None:
+                request = min(request, follow)
             request = max(-g.max_decel, min(g.max_accel, request))
             # Trim until the car really accelerates as requested: this absorbs
             # hills the pitch does not explain, wind, and pedal model error.
@@ -234,7 +244,7 @@ class SpeedController:
         brake_goal = max(0.0, min(1.0, brake_goal))
 
         t_step = g.throttle_rate * dt
-        b_step = (g.hold_rate if self.holding else g.brake_rate) * dt
+        b_step = (g.hold_rate if self.holding or queued else g.brake_rate) * dt
         self._throttle += max(-2.0 * t_step, min(t_step, throttle_goal - self._throttle))
         self._brake += max(-b_step, min(b_step, brake_goal - self._brake))
         if self._brake > 1e-3:

@@ -20,10 +20,10 @@ Everything spatial is in the frame of ``device.py``: x forward, y to the
 right, z down, in metres, with the origin at the sensor.
 
 What they see is what stands in the world: buildings, bridges, trees, lamps,
-cones, signs and signals.  The radar ignores the road and the ground, and
-anything it meets at a glancing angle, as a real one gets little back from
-them.  There is no other traffic in the simulator yet, so nothing it reports
-is moving.
+cones, signs and signals, and the traffic moving through it: vehicles, people
+and cyclists.  The radar ignores the road and the ground, and anything it
+meets at a glancing angle, as a real one gets little back from them; what it
+reports of a moving vehicle or person includes how fast it is drawing away.
 """
 
 from __future__ import annotations
@@ -37,8 +37,8 @@ import numpy as np
 from .carmodel import mount_pose
 
 # What a return came off.
-GROUND, STRUCTURE, BUILDING, SIGN = 0, 1, 2, 3
-KIND_NAMES = ("ground", "structure", "building", "sign")
+GROUND, STRUCTURE, BUILDING, SIGN, VEHICLE, PERSON, CYCLIST = 0, 1, 2, 3, 4, 5, 6
+KIND_NAMES = ("ground", "structure", "building", "sign", "vehicle", "person", "cyclist")
 
 _VERTEX = """
 #version 330
@@ -83,6 +83,8 @@ class RangeRenderer:
         self._vbo = self._vao = None
         self._targets: dict = {}
         self.vertex_count = 0
+        # The world velocity (x, y, z) of what each pixel of the last render met.
+        self.velocities = np.zeros((0, 0, 0, 3))
 
     @classmethod
     def of(cls, env) -> "RangeRenderer":
@@ -92,6 +94,37 @@ class RangeRenderer:
         return mine
 
     # -- the world as bare triangles ------------------------------------------
+
+    #: Side of the squares of ground the world is kept in [m].
+    CELL = 48.0
+
+    def _draw_world(self, position, forward, tan_h: float, far: float) -> None:
+        """Draw the squares of the world that a view from ``position`` along ``forward`` can see."""
+        import moderngl
+
+        first, count, centre, reach = self._cells
+        if not len(first):
+            return
+        to = centre - np.array([position[0], position[2]])
+        dist = np.hypot(to[:, 0], to[:, 1])
+        seen = dist - reach < far
+        level = math.hypot(forward[0], forward[2])
+        if level > 0.5:                                   # a view up or down sees all round
+            along = (to[:, 0] * forward[0] + to[:, 1] * forward[2]) / (level * np.maximum(dist, 1e-6))
+            off = np.arccos(np.clip(along, -1.0, 1.0))
+            # Wider than the view by a margin, for the roll and pitch of the car.
+            wide = math.atan(tan_h) + 0.15 + np.arcsin(np.clip(reach / np.maximum(dist, 1e-6), 0.0, 1.0))
+            seen &= (dist <= reach) | (off < wide)
+        run_first = run_count = None
+        for a, n in zip(first[seen], count[seen]):         # neighbours in the buffer go in one call
+            if run_first is not None and run_first + run_count == a:
+                run_count += n
+                continue
+            if run_first is not None:
+                self._vao.render(moderngl.TRIANGLES, vertices=int(run_count), first=int(run_first))
+            run_first, run_count = a, n
+        if run_first is not None:
+            self._vao.render(moderngl.TRIANGLES, vertices=int(run_count), first=int(run_first))
 
     def world_vertices(self) -> np.ndarray:
         """Everything solid in the world: ``(n, 4)`` x y z and kind."""
@@ -124,6 +157,19 @@ class RangeRenderer:
                 item.release()
         data = self.world_vertices()
         self.vertex_count = len(data)
+        # Kept in squares of ground, so a view draws only the squares it can see:
+        # a radar looks at a small slice of a town, not the whole of it.
+        triangles = data[: len(data) // 3 * 3].reshape(-1, 3, 4)
+        cell = np.floor(triangles[:, :, [0, 2]].mean(axis=1) / self.CELL).astype(np.int64)
+        order = np.lexsort((cell[:, 1], cell[:, 0]))
+        triangles, cell = triangles[order], cell[order]
+        data = triangles.reshape(-1, 4)
+        starts = np.flatnonzero(np.r_[True, np.any(cell[1:] != cell[:-1], axis=1)]) if len(cell) else np.zeros(0, int)
+        ends = np.r_[starts[1:], len(cell)]
+        centre = (cell[starts] + 0.5) * self.CELL if len(starts) else np.zeros((0, 2))
+        reach = np.array([np.hypot(*(triangles[a:b][:, :, [0, 2]].reshape(-1, 2) - c).T).max()
+                          for a, b, c in zip(starts, ends, centre)])
+        self._cells = (starts * 3, (ends - starts) * 3, centre, reach)
         self._vbo = self.ctx.buffer(data.tobytes())
         self._vao = self.ctx.vertex_array(self.program, [(self._vbo, "3f 1f", "in_vert", "in_kind")])
         self._built_for = key
@@ -141,6 +187,17 @@ class RangeRenderer:
         normal of the surface met, its kind, and the rays' unit directions,
         all in the world's axes; row 0 is the lowest.
         """
+        return self.finish(self.start(position, views, tan_h, tan_v, size, far))
+
+    def start(self, position, views, tan_h: float, tan_v: float, size: Tuple[int, int], far: float,
+              wait: bool = True) -> dict:
+        """Draw what :meth:`render` returns, for :meth:`finish` to read.
+
+        Reading the picture back at once makes the program wait for the
+        graphics card to catch up, which in the middle of a frame costs the
+        game several milliseconds.  With ``wait`` false the picture is left on
+        the card, to be collected by :meth:`finish` some frames later for free.
+        """
         import moderngl
 
         self._ensure_world()
@@ -153,6 +210,8 @@ class RangeRenderer:
             )
         target = self._targets[key]
         ctx, scene = self.ctx, self.env.render_ctx
+        sync = getattr(self.env, "_sync_traffic", None)
+        actors = sync() if sync is not None else None
         position = np.asarray(position, dtype=float)
         near = 0.2
         proj = np.zeros((4, 4))
@@ -173,18 +232,42 @@ class RangeRenderer:
                 view[:3, 3] = -view[:3, :3] @ position
                 self.program["mvp"].write((proj @ view).astype("f4").T.tobytes())
                 target.viewport = (k * width, 0, width, height)
-                self._vao.render(moderngl.TRIANGLES)
-            raw = np.frombuffer(target.read(components=4, dtype="f4", alignment=1), dtype="f4")
+                self._draw_world(position, np.asarray(forward, dtype=float), tan_h, far)
+                if actors is not None:
+                    actors.draw("range", proj @ view, {"origin": tuple(float(v) for v in position)})
+            if wait:
+                raw = target.read(components=4, dtype="f4", alignment=1)
+            else:
+                raw = self.ctx.buffer(reserve=key[0] * key[1] * 16)
+                target.read_into(raw, components=4, dtype="f4", alignment=1)
         finally:
             ctx.enable(moderngl.BLEND)
             ctx.wireframe = was_wire
             ctx.screen.use()
             ctx.viewport = (0, 0, scene.width, scene.height)
-        raw = raw.reshape(height, len(views), width, 4).transpose(1, 0, 2, 3)
+        velocity = None if actors is None or len(actors.velocity) < 2 else np.array(actors.velocity)
+        return {"raw": raw, "views": [tuple(np.array(axis, dtype=float) for axis in view) for view in views],
+                "size": (width, height), "tan": (tan_h, tan_v), "far": far, "velocity": velocity}
+
+    def finish(self, started: dict):
+        """What :meth:`render` returns, of a picture drawn by :meth:`start`."""
+        raw, views, velocity, far = started["raw"], started["views"], started["velocity"], started["far"]
+        (width, height), (tan_h, tan_v) = started["size"], started["tan"]
+        if not isinstance(raw, bytes):
+            raw, buffer = raw.read(), raw
+            buffer.release()
+        raw = np.frombuffer(raw, dtype="f4").reshape(height, len(views), width, 4).transpose(1, 0, 2, 3)
         ranges = raw[..., 0].astype(float)
-        flag = raw[..., 3]
+        # The fourth number holds what it is, which way its normal faces, and which
+        # moving thing it is (0 for the still world).
+        slot = np.floor(raw[..., 3] / 32.0)
+        flag = raw[..., 3] - 32.0 * slot
         back = flag >= 16.0
         kinds = (flag - 16.0 * back).astype(np.uint8)
+        if velocity is not None:
+            self.velocities = velocity[np.clip(slot.astype(np.int64), 0, len(velocity) - 1)]
+        else:
+            self.velocities = np.zeros(raw.shape[:3] + (3,))
         nx, ny = raw[..., 1].astype(float), raw[..., 2].astype(float)
         nz = np.sqrt(np.clip(1.0 - nx * nx - ny * ny, 0.0, 1.0)) * np.where(back, -1.0, 1.0)
         normals = np.stack([nx, ny, nz], axis=-1)
@@ -392,6 +475,7 @@ class Radar:
         self._tracks = [RadarTrack(slot) for slot in range(cfg.tracks)]
         self._time: Optional[float] = None
         self._found = 0
+        self._speeds = np.zeros(0)
 
     def pose(self):
         """``(position, forward, right, up)`` of the radar in the world."""
@@ -403,39 +487,107 @@ class Radar:
         position, forward, right, up = self.pose()
         tan_h = math.tan(math.radians(cfg.fov_deg) / 2.0)
         tan_v = math.tan(math.radians(cfg.vertical_fov_deg) / 2.0)
-        ranges, normals, kinds, directions = RangeRenderer.of(self.env).render(
-            position, [(forward, right, up)], tan_h, tan_v, cfg.beams, cfg.max_range)
+        renderer = RangeRenderer.of(self.env)
+        started = renderer.start(position, [(forward, right, up)], tan_h, tan_v, cfg.beams, cfg.max_range)
+        return self._returns(started, (forward, right, up))
+
+    def _returns(self, started: dict, axes) -> np.ndarray:
+        cfg = self.config
+        forward, right, up = axes
+        renderer = RangeRenderer.of(self.env)
+        ranges, normals, kinds, directions = renderer.finish(started)
         r, n, k, d = ranges[0], normals[0], kinds[0], directions[0]
-        seen = (r > 0.0) & (k != GROUND) & (-(d * n).sum(axis=-1) >= cfg.min_return)
+        # A vehicle or a person is seen whatever angle it is met at: there is always
+        # some corner of it to send the beam back.
+        seen = (r > 0.0) & (k != GROUND) & ((k >= VEHICLE) | (-(d * n).sum(axis=-1) >= cfg.min_return))
         hit = d[seen] * r[seen][:, None]
+        # How fast each is moving along the radar's own line, for ``read``.
+        self._speeds = renderer.velocities[0][seen] @ forward
         return np.column_stack([hit @ forward, hit @ right, -(hit @ up), k[seen]])
 
     @staticmethod
-    def cluster(points: np.ndarray, gate: Tuple[float, float]) -> np.ndarray:
+    def cluster(points: np.ndarray, gate: Tuple[float, float], speeds: Optional[np.ndarray] = None) -> np.ndarray:
         """Returns grouped into objects: ``(m, 3)`` long_dist, lat_dist, kind,
-        nearest first.  Each object is reported at its nearest return."""
+        nearest first.  Each object is reported at its nearest return.
+
+        With ``speeds`` (one for each point: how fast it moves along the
+        radar's line) a fourth column gives each object's, and returns moving
+        at different speeds are kept apart however close they are.
+        """
         objects: List[List[float]] = []
-        for x, y, _, kind in points[np.argsort(points[:, 0])]:
+        order = np.argsort(points[:, 0], kind="stable")
+        moving = np.zeros(len(points)) if speeds is None else np.asarray(speeds, dtype=float)
+        if len(order) > 32:
+            # Hundreds of returns come off the same few surfaces: of those within
+            # half a metre of each other (far inside the gate) the nearest stands for all.
+            near = points[order]
+            keys = np.column_stack([np.floor(near[:, 0] / 0.5), np.floor(near[:, 1] / 0.5), near[:, 3],
+                                    np.floor(moving[order] / 0.5)])
+            _, first = np.unique(keys, axis=0, return_index=True)
+            order = order[np.sort(first)]
+        for (x, y, _, kind), speed in zip(points[order], moving[order]):
             for obj in objects:
-                if x - obj[0] < gate[0] and abs(y - obj[1]) < gate[1]:
+                if x - obj[0] < gate[0] and abs(y - obj[1]) < gate[1] and abs(speed - obj[3]) < 1.0:
                     break
             else:
-                objects.append([float(x), float(y), float(kind)])
-        return np.asarray(objects, dtype=float).reshape(-1, 3)
+                objects.append([float(x), float(y), float(kind), float(speed)])
+        out = np.asarray(objects, dtype=float).reshape(-1, 4)
+        return out if speeds is not None else out[:, :3]
 
     def read(self) -> RadarScan:
+        _, forward, _, _ = self.pose()
+        return self._scan(self.returns(), float(self.env.time), float(np.dot(self.env.car.body.vel, forward)))
+
+    def poll(self) -> Optional[RadarScan]:
+        """The scan asked for the last time this was called, and ask for another.
+
+        For use inside the game's own loop, where :meth:`read` would hold the
+        frame up waiting for the graphics card.  The scan is as old as the
+        time between calls (its ``time`` says when it was taken); None the
+        first time.
+        """
         cfg = self.config
-        now = float(self.env.time)
+        self._collect()                                     # if no frame was drawn in between
+        scan, self._ready = getattr(self, "_ready", None), None
+        position, forward, right, up = self.pose()
+        started = RangeRenderer.of(self.env).start(
+            position, [(forward, right, up)], math.tan(math.radians(cfg.fov_deg) / 2.0),
+            math.tan(math.radians(cfg.vertical_fov_deg) / 2.0), cfg.beams, cfg.max_range, wait=False)
+        self._asked = (started, (forward, right, up), float(self.env.time),
+                       float(np.dot(self.env.car.body.vel, forward)))
+        # Collected just before a frame is drawn, a frame after it was asked
+        # for: by then the graphics card has it ready and nothing waits.
+        asked_at = int(getattr(self.env, "step_count", 0))
+
+        def later() -> None:
+            if self._asked is None or self._asked[0] is not started:
+                return
+            if int(getattr(self.env, "step_count", 0)) <= asked_at + 1:
+                self.env.__dict__.setdefault("_before_render", []).append(later)
+            else:
+                self._collect()
+
+        self.env.__dict__.setdefault("_before_render", []).append(later)
+        return scan
+
+    def _collect(self) -> None:
+        asked, self._asked = getattr(self, "_asked", None), None
+        if asked is None:
+            return
+        started, axes, when, own_speed = asked
+        points = self._returns(started, axes)
+        if when <= float(self.env.time):                    # else the drive was started again
+            self._ready = self._scan(points, when, own_speed)
+
+    def _scan(self, points: np.ndarray, now: float, own_speed: float) -> RadarScan:
+        cfg = self.config
         if self._time is not None and now < self._time:      # the drive was started again
             self._tracks = [RadarTrack(slot) for slot in range(cfg.tracks)]
             self._time = None
         dt = cfg.rate_hz ** -1 if self._time is None else now - self._time
         self._time = now
-        points = self.returns()
-        objects = self.cluster(points, cfg.gate)
-        _, forward, _, _ = self.pose()
-        # Nothing out there moves, so everything closes at the car's own speed.
-        rel_speed = -float(np.dot(self.env.car.body.vel, forward))
+        objects = self.cluster(points, cfg.gate, self._speeds)
+        # What stands still closes at the car's own speed; what moves, at the difference.
         # What matters most is what is nearest the car's own path.
         objects = objects[np.argsort(objects[:, 0] + 4.0 * np.abs(objects[:, 1]))] if len(objects) else objects
         free = list(range(len(objects)))
@@ -450,7 +602,7 @@ class Radar:
                 best = min(near, key=lambda i: abs(objects[i, 0] - expected) + abs(objects[i, 1] - track.lat_dist))
                 free.remove(best)
                 track.long_dist, track.lat_dist, track.kind = objects[best, 0], objects[best, 1], int(objects[best, 2])
-                track.rel_speed, track.missed = rel_speed, 0
+                track.rel_speed, track.missed = float(objects[best, 3]) - own_speed, 0
             else:
                 # Hold an object lost for a scan or two where it should be by now.
                 track.missed += 1
@@ -460,13 +612,13 @@ class Radar:
         empty = [t for t in self._tracks if not t.valid]
         for i, track in zip(free[:cfg.tracks], empty):
             track.long_dist, track.lat_dist, track.kind = objects[i, 0], objects[i, 1], int(objects[i, 2])
-            track.rel_speed, track.valid, track.new, track.missed = rel_speed, True, True, 0
+            track.rel_speed, track.valid, track.new, track.missed = float(objects[i, 3]) - own_speed, True, True, 0
             self._found += 1
             track.uid = self._found
         return RadarScan(now, [RadarTrack(**vars(t)) for t in self._tracks], points)
 
 
 __all__ = [
-    "GROUND", "STRUCTURE", "BUILDING", "SIGN", "KIND_NAMES", "Lidar", "LidarConfig", "LidarScan", "Radar",
+    "GROUND", "STRUCTURE", "BUILDING", "SIGN", "VEHICLE", "PERSON", "CYCLIST", "KIND_NAMES", "Lidar", "LidarConfig", "LidarScan", "Radar",
     "RadarConfig", "RadarScan", "RadarTrack", "RangeRenderer",
 ]

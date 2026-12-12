@@ -531,6 +531,128 @@ class Environment:
         self.episode_cost = 0.0
         self.termination_reason = None
         self._realtime_anchor = None
+        self._setup_traffic()
+
+    def _setup_traffic(self) -> None:
+        """Other road users, and everything the car can crash into.
+
+        ``cfg["traffic"]``: ``None`` (empty roads), ``"random"``, a density
+        from 0 to 1, or a mapping of :class:`~src.sim.traffic.TrafficConfig`
+        fields.  ``cfg["collisions"]`` (default on) ends the drive when the
+        car touches a vehicle, a person, a building, a post, a sign or a tree,
+        at the cost given in ``cfg["crash_penalties"]``.
+        """
+        from .traffic import Traffic, traffic_config
+        from .traffic.collide import CRASH_PENALTIES, Obstacles
+
+        self.crash = None
+        self.traffic = None
+        self.crash_penalties = {**CRASH_PENALTIES, **(self.cfg.get("crash_penalties") or {})}
+        world = getattr(self, "world", None)
+        self.obstacles = Obstacles.of(world, self.buildings) if self.cfg.get("collisions", True) else None
+        if world is None:
+            return
+        # Its own stream of chance, so that traffic leaves the world as it would have been.
+        seed = int(world.look_seed)
+        config = traffic_config(self.cfg.get("traffic"), np.random.default_rng([seed, 811]))
+        if config is not None:
+            self.traffic = Traffic(world, config, seed=seed)
+
+    def _sign_image(self, key):
+        """The face of a sign, ``key`` = (kind, look seed, text); each is drawn once per world."""
+        cache = self.__dict__.setdefault("_sign_images", {})
+        if cache.get("world") is not self.world:
+            cache.clear()
+            cache["world"] = self.world
+        if key not in cache:
+            from .signs.build import generate_sign
+
+            cache[key] = generate_sign(key[0], seed=key[1], text=key[2],
+                                       sign_set=self.world.convention.sign_set).convert("RGBA")
+        return cache[key]
+
+    def prepare_renderer(self) -> None:
+        """Do what :meth:`init_renderer` can without the GPU: road meshes, sign faces, traffic's meshes.
+
+        Safe to call from another thread, so a loading screen can keep moving
+        while it runs; :meth:`init_renderer` then has little left to do.
+        """
+        world = getattr(self, "world", None)
+        if world is None:
+            return
+        world.road_vertices()
+        for sign in world.furniture.signs:
+            self._sign_image((sign.kind, world.look_seed + sign.seed % 8, sign.text))
+        if self.traffic is not None:
+            from .traffic.render import TrafficView
+
+            view = self.__dict__.get("_traffic_view")
+            if view is None or view.traffic is not self.traffic:
+                self._traffic_view = TrafficView(self.traffic)
+
+    def _sync_traffic(self):
+        """Traffic's renderer with this step's instances in it, or None when there is none to draw.
+
+        The meshes are made the first time; after that a step costs one small
+        buffer per mesh, however many views are then drawn of it.
+        """
+        if self.traffic is None or getattr(self, "render_ctx", None) is None:
+            return None
+        from .shaders import fragment_shader_lit
+        from .traffic.render import RANGE_FRAGMENT, ActorRenderer, TrafficView
+
+        ctx = self.render_ctx.ctx
+        actors = self.__dict__.get("_actor_renderer")
+        if actors is None or actors.ctx is not ctx:
+            actors = self._actor_renderer = ActorRenderer(ctx, {"lit": fragment_shader_lit, "range": RANGE_FRAGMENT})
+            self._traffic_drawn = None
+        view = self.__dict__.get("_traffic_view")
+        if view is None or view.traffic is not self.traffic:
+            view = self._traffic_view = TrafficView(self.traffic)
+            self._traffic_drawn = None
+        if self._traffic_drawn is None or self._traffic_drawn[0] is not view:
+            actors.load(view.meshes)
+            self._traffic_drawn = (view, None)
+        if self._traffic_drawn[1] != self.step_count:
+            rows = view.instances(self.car.body.pos)
+            for mesh in range(len(view.meshes)):
+                actors.set_instances(mesh, rows.get(mesh, ()))
+            actors.velocity, actors.kinds = view.velocity, view.kinds
+            self._traffic_drawn = (view, self.step_count)
+        return actors
+
+    def _draw_traffic(self, mvp) -> None:
+        actors = self._sync_traffic()
+        if actors is None:
+            return
+        scene = self.render_ctx
+        program = actors.programs["lit"]
+        scene._apply_common_uniforms(program)
+        dark = float(np.clip(1.0 - float(getattr(scene, "sun_intensity", 1.0)) / 0.35, 0.0, 1.0))
+        actors.draw("lit", mvp, {"noise_scale": 0.0, "terrain_mode": 0, "lamps_on": dark})
+
+    def _ego_box(self):
+        """The car as traffic and collisions see it: position, velocity, heading, size."""
+        body = self.car.body
+        forward = body.rot.rotate(np.array([0.0, 0.0, 1.0]))
+        size = self.car.dimensions
+        return body.pos, body.vel, math.atan2(forward[0], forward[2]), float(size["length"]), float(size["width"]), \
+            float(size["height"])
+
+    def _step_traffic(self):
+        """Move traffic on one step; the :class:`~src.sim.traffic.collide.Hit` if the car has struck something."""
+        if self.traffic is None and self.obstacles is None:
+            return None
+        from .traffic import Ego
+        from .traffic.collide import find_hit
+
+        position, velocity, yaw, length, width, height = self._ego_box()
+        if self.traffic is not None:
+            self.traffic.step(self.dt, self.time, Ego(position, velocity, yaw, length, width))
+        if not self.cfg.get("collisions", True):
+            return None
+        return find_hit(position, velocity, yaw, 0.5 * length, 0.5 * width, position[1] - self.car.cg_height_m,
+                        height, self.obstacles, self.traffic)
 
     def _set_surface(self, weather: str, terrain_type: str) -> None:
         """Update terrain/weather without regenerating the world."""
@@ -1057,6 +1179,10 @@ class Environment:
             parts.append("slowing")
         elif status.phase == "accelerating":
             parts.append("speeding up")
+        lead = getattr(self._controller, "lead", None) if self._controller_following_last_step else None
+        if lead is not None and getattr(self._controller, "following", False):
+            what = {5: "person", 6: "cyclist"}.get(lead.kind, "vehicle")
+            parts.append(f"following {what} {lead.distance:.0f} m ahead at {max(lead.speed, 0.0) * 2.23694:.0f} mph")
         route = self.world.route if getattr(self, "world", None) is not None else None
         projection = planner._last_projection
         if route is not None and projection is not None:
@@ -1255,6 +1381,9 @@ class Environment:
             and surface.get_flags() == _GL_WINDOW[1]
         )
         if not reuse:
+            # Asked for by name: left to itself a Wayland window gets 16 bits of
+            # depth, too coarse to place a car on the ground a street away.
+            pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, 24)
             surface = pygame.display.set_mode(
                 (self.width, self.height), pygame.OPENGL | pygame.DOUBLEBUF
             )
@@ -1321,9 +1450,7 @@ class Environment:
                 key = (sign.kind, world.look_seed + sign.seed % 8, sign.text)
                 tex = textures.get(key)
                 if tex is None:
-                    img = generate_sign(
-                        sign.kind, seed=key[1], text=sign.text, sign_set=world.convention.sign_set
-                    ).convert("RGBA")
+                    img = self._sign_image(key)
                     tex = ctx.texture(img.size, 4, img.tobytes())
                     tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
                     textures[key] = tex
@@ -1376,6 +1503,11 @@ class Environment:
         from .car import collect_car_vertices
         from .hud import render_hud
         from .utils import compute_mvp
+
+        # Work left for the quiet moment before a frame (see ``Radar.poll``).
+        waiting, self._before_render = self.__dict__.get("_before_render") or (), []
+        for collect in waiting:
+            collect()
 
         car_dir = self.car.body.rot.rotate(np.array([0, 0, 1]))
         car_up_vec = self.car.body.rot.rotate(np.array([0, 1, 0]))
@@ -1503,6 +1635,7 @@ class Environment:
         self.render_ctx.render_billboards(self._signs_in_view(), mvp)
         if getattr(self, "building_vao", None) is not None:
             self.render_ctx.render_lit_mesh(self.building_vao, mvp, noise_scale=getattr(self, "building_noise", 0.0))
+        self._draw_traffic(mvp)
 
         if not onboard:
             # The car: as wire with its tyres and shocks, or painted (B).
@@ -1811,6 +1944,11 @@ class Environment:
         obs = self._get_obs()
 
         step_cost = self.dt
+        hit = self._step_traffic()
+        if hit is not None:
+            self.crash = {"kind": hit.kind, "penalty": float(self.crash_penalties.get(hit.kind, 0.0)),
+                          "speed": hit.speed, "position": hit.position, "uid": hit.uid}
+            step_cost += self.crash["penalty"]
         self.episode_cost += step_cost
 
         terminated = False
@@ -1824,7 +1962,7 @@ class Environment:
         ):
             terminated = True
             self.termination_reason = "off_terrain"
-        elif getattr(self.car, "is_upside_down", False):
+        elif hit is not None or getattr(self.car, "is_upside_down", False):
             terminated = True
             self.termination_reason = "crash"
 
@@ -1849,6 +1987,10 @@ class Environment:
         }
         if self._controller is not None and self._controller.enabled:
             info["controller"] = self._controller.name
+        if hit is not None:
+            info["crash"] = dict(self.crash)
+        if self.traffic is not None:
+            info["traffic"] = self.traffic.summary()
         if terminated:
             info["reason"] = self.termination_reason
         elif truncated:

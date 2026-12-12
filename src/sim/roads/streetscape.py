@@ -11,7 +11,7 @@ get none of it.  Everything here is for the eye only: nothing is solid.
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -264,8 +264,13 @@ def _corner(terrain, built: BuiltNetwork, b: BuiltEdge, grids: Dict[int, _EdgeGr
     return [_strip(foot, top, KERB), paving, _strip(edge_line, edge_line - drop, KERB)]
 
 
-def _furnish(terrain, grid: _EdgeGrid, b: BuiltEdge, side: float, lo: float, hi: float, rng, lit, glow) -> None:
-    """Lamps, trees, benches and bins along one stretch of sidewalk."""
+def _furnish(terrain, grid: _EdgeGrid, b: BuiltEdge, side: float, lo: float, hi: float, rng, lit, glow,
+             sites: Optional[list] = None) -> None:
+    """Lamps, trees, benches and bins along one stretch of sidewalk.
+
+    ``sites`` collects where each stands, as ``(kind, x, y, z)``.
+    """
+    sites = [] if sites is None else sites
     edge = b.edge
     half = edge.spec.half_width
 
@@ -283,10 +288,12 @@ def _furnish(terrain, grid: _EdgeGrid, b: BuiltEdge, side: float, lo: float, hi:
             verts, lamp = street_lamp(base, inward, rng)
             lit.append(verts)
             glow.append(lamp)
+            sites.append(("lamp", *base))
             if rng.random() < 0.3:
                 spot = stand(at + 1.6, 0.8)
                 if spot is not None:
                     lit.append(litter_bin(spot))
+                    sites.append(("bin", *spot))
         between = at + 0.5 * LAMP_SPACING + float(rng.uniform(-3.0, 3.0))
         if between < hi - 2.0:
             roll = rng.random()
@@ -294,10 +301,12 @@ def _furnish(terrain, grid: _EdgeGrid, b: BuiltEdge, side: float, lo: float, hi:
                 spot = stand(between, float(rng.uniform(1.2, 1.7)))
                 if spot is not None:
                     lit.append(street_tree(spot, rng))
+                    sites.append(("tree", *spot))
             if rng.random() < 0.25:
                 spot = stand(between + float(rng.uniform(3.0, 6.0)), SIDEWALK_WIDTH - 1.6)
                 if spot is not None and between + 6.0 < hi:
                     lit.append(bench(spot, inward))
+                    sites.append(("bench", *spot))
         at += LAMP_SPACING + float(rng.uniform(-4.0, 4.0))
 
 
@@ -327,10 +336,12 @@ def _tunnel_lights(b: BuiltEdge, rng, lit, glow) -> None:
 # ---------------------------------------------------------------------------
 
 
-def build_streetscape(terrain, built: BuiltNetwork, seed: int = 0) -> Tuple[np.ndarray, np.ndarray]:
+def build_streetscape(terrain, built: BuiltNetwork, seed: int = 0,
+                      sites: Optional[list] = None) -> Tuple[np.ndarray, np.ndarray]:
     """Sidewalks, street furniture and tunnel lights of a network.
 
-    The same ``seed`` always gives the same streets.
+    The same ``seed`` always gives the same streets.  ``sites``, if given,
+    collects where each lamp, tree, bench and bin stands as ``(kind, x, y, z)``.
     """
     network = built.network
     rng = np.random.default_rng(int(seed) + 7717)
@@ -345,7 +356,7 @@ def build_streetscape(terrain, built: BuiltNetwork, seed: int = 0) -> Tuple[np.n
             for side in (-1.0, 1.0):
                 for lo, hi in open_stretches(built, b, side):
                     lit += _sidewalk(grid, b, side, lo, hi)
-                    _furnish(terrain, grid, b, side, lo, hi, rng, lit, glow)
+                    _furnish(terrain, grid, b, side, lo, hi, rng, lit, glow, sites)
             for arc in _corner_arcs(built, b):
                 lit += _corner(terrain, built, b, grids, arc)
     lit_all = np.vstack(lit).astype("f4") if lit else np.zeros((0, 10), dtype="f4")

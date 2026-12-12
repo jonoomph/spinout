@@ -9,6 +9,7 @@ from typing import Optional
 import numpy as np
 
 from .controller import BaseController
+from .follow import FollowGains, Lead, LeadFinder, follow_accel
 from .longitudinal import SpeedController, SpeedGains
 from src.sim.control_api import DriverCommand, TelemetrySnapshot
 
@@ -476,6 +477,11 @@ class PIDDriveController(PIDSteeringController):
     planned speed and acceleration: slowing for bends, stopping at stop signs
     and red lights, and pulling away again gently.
 
+    It is also an adaptive cruise control: the radar picks out whatever is
+    ahead in the car's path (:mod:`~src.controllers.follow`), and the car
+    matches its speed and keeps a time gap behind it, down to a standstill.
+    ``lead`` is what it is following, if anything.
+
     While the driver presses a pedal the driver's pedals are used instead.
     """
 
@@ -489,15 +495,22 @@ class PIDDriveController(PIDSteeringController):
         steer_limit: float = 1.0,
         control_rate_hz: float = 10.0,
         pedal_deadband: float = 0.02,
+        follow_gains: Optional[FollowGains] = None,
     ) -> None:
         super().__init__(gains, steer_limit=steer_limit, control_rate_hz=control_rate_hz)
         self.name = "pid-drive"
         self.speed = SpeedController(speed_gains)
         self.pedal_deadband = pedal_deadband
+        self.leads = LeadFinder(follow_gains)
+        self.lead: Optional[Lead] = None
+        #: True while the lead, not the plan, sets the car's speed.
+        self.following = False
 
     def reset(self) -> None:  # type: ignore[override]
         super().reset()
         self.speed.reset()
+        self.leads.reset()
+        self.lead, self.following = None, False
 
     def step(self, telemetry: TelemetrySnapshot, manual: DriverCommand) -> DriverCommand:
         command = super().step(telemetry, manual)
@@ -507,7 +520,11 @@ class PIDDriveController(PIDSteeringController):
             # The driver has the pedals; start afresh when they let go.
             self.speed.reset()
             return command
-        throttle, brake = self.speed.step(
-            telemetry, getattr(self._env, "car", None), max(self.dt or 0.1, 1e-6)
-        )
+        dt = max(self.dt or 0.1, 1e-6)
+        self.lead = self.leads.find(self._env, telemetry, dt)
+        follow = None
+        if self.lead is not None:
+            follow = follow_accel(self.lead, telemetry.state.v_ego, self.leads.gains)
+        throttle, brake = self.speed.step(telemetry, getattr(self._env, "car", None), dt, follow)
+        self.following = follow is not None and follow <= self.speed.last_request + 1e-6
         return DriverCommand(steer=command.steer, throttle=throttle, brake=brake)

@@ -1,0 +1,883 @@
+"""Traffic: vehicles on the roads and people on the sidewalks, without physics.
+
+    traffic = Traffic(world, TrafficConfig(density=0.6), seed=3)
+    traffic.step(dt, time, ego)          # once per simulation step
+
+Each vehicle is a point on a route of its own (see ``paths.py``) with a speed
+and a sideways offset; everything about all of them is held in arrays and
+moved together.  A few times a second each one looks along its route for
+whatever is, or soon will be, in its way (another vehicle, the player's car,
+a person, a stop line) and from then on follows the nearest with the
+"intelligent driver" car-following rule.  Its driver's traits (``actors/
+traits.py``) set how fast, how close, how attentive and how law-abiding it is.
+
+People walk the sidewalks of a town, wait for a gap, and cross.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+from ..actors.people import PersonSpec, random_cyclist, random_group, random_motorcyclist, random_person_spec, stride_length
+from ..actors.traits import MIXES, random_cyclist_traits, random_driver, random_walker
+from ..actors.vehicles import CAR_PAINTS, FLEET_PAINTS, VEHICLE_MIX, VehicleSpec, _paint, random_vehicle_spec
+from .paths import PathTable, Sidewalks, build_paths, build_sidewalks
+
+# What a thing is, as radar and lidar report it (continuing ``ranging.py``'s kinds).
+VEHICLE, PERSON, CYCLIST = 4, 5, 6
+
+PERCEIVE_EVERY = 3                    # steps between one driver's looks at the road
+LOOK_STEP = 4.0                       # metres between the points looked at
+LOOK_COUNT = 18
+AHEAD = np.array([0.0, 0.7, 1.4, 2.1])   # seconds ahead others are expected at
+LIMIT_AHEAD = np.arange(0.0, 260.0, 10.0)   # metres ahead the speed limit is read at
+CROSSING_COS = math.cos(math.radians(35.0))
+NEAR_EGO = 150.0                      # metres within which a collision between others is acted out
+WALK, WAIT, CROSS, STAND = 0, 1, 2, 3
+GRAVITY = 9.81
+
+
+@dataclass
+class TrafficConfig:
+    """How much traffic, and how well it behaves.
+
+      density: 0 (empty roads) to 1 (busy); sets the counts below when they are left out
+      vehicles, walkers: how many of each
+      mix: ``"calm"``, ``"normal"`` or ``"chaotic"``: how common bad driving is
+      vehicle_models, walker_models: how many different meshes are drawn
+        (each is repainted for every vehicle or person that uses it)
+    """
+
+    density: float = 0.5
+    vehicles: Optional[int] = None
+    walkers: Optional[int] = None
+    mix: str = "normal"
+    vehicle_models: int = 14
+    walker_models: int = 12
+
+
+def traffic_config(value, rng) -> Optional[TrafficConfig]:
+    """A :class:`TrafficConfig` from what a config file may say: ``None``/``False``
+    (no traffic), ``True``, ``"random"``, a density, or a mapping of fields."""
+    if value is None or value is False:
+        return None
+    if isinstance(value, TrafficConfig):
+        return value
+    if value is True:
+        return TrafficConfig()
+    if value == "random":
+        # A fifth of drives have the road to themselves; the rest run from one car to a crowd.
+        density = 0.0 if rng.random() < 0.2 else float(rng.beta(1.2, 1.6))
+        mix = str(rng.choice(["calm", "normal", "chaotic"], p=[0.25, 0.55, 0.20]))
+        return TrafficConfig(density=density, mix=mix)
+    if isinstance(value, (int, float)):
+        return TrafficConfig(density=float(value))
+    return TrafficConfig(**dict(value))
+
+
+@dataclass
+class Model:
+    """One mesh of traffic and what the simulation needs to know of it."""
+
+    kind: str
+    klass: int
+    length: float
+    width: float
+    height: float
+    spec: Optional[VehicleSpec] = None
+    people: Tuple[PersonSpec, ...] = ()
+    trailer: Optional[VehicleSpec] = None
+    hitch: float = 0.0                 # where a trailer couples, along the vehicle from its middle
+    rear: float = 0.0                  # how far behind its middle the back of it all is
+    mass_kg: float = 1500.0
+
+
+@dataclass
+class Ego:
+    """The player's car as traffic sees it."""
+
+    position: np.ndarray               # x, y, z
+    velocity: np.ndarray               # x, y, z
+    yaw: float
+    length: float = 4.6
+    width: float = 1.8
+
+
+def stride_rate(person: PersonSpec, gait: str, speed: float) -> float:
+    """Strides a second ``person`` takes at ``speed``, so that their feet do not slide."""
+    body = SimpleNamespace(spec=person, rig={"hip_y": (0.50 if person.age == "child" else 0.53) * person.height})
+    return speed / stride_length(body, gait, speed)
+
+
+def vehicle_model(seed: int, kind: str) -> Model:
+    """A vehicle of ``kind`` (with its rider, on two wheels) as traffic holds it."""
+    return _vehicle_model(seed, kind)
+
+
+def person_model(seed: int) -> Model:
+    """Someone on foot."""
+    person = random_person_spec(seed)
+    return Model("person", PERSON, 0.5, 0.5, person.height, people=(person,), mass_kg=75.0 * person.build)
+
+
+def _vehicle_model(seed: int, kind: str) -> Model:
+    if kind == "motorcycle":
+        spec, rider, passenger = random_motorcyclist(seed)
+        people = (rider,) + ((passenger,) if passenger is not None else ())
+        return Model(kind, VEHICLE, spec.length, 0.8, 1.7, spec, people, rear=0.5 * spec.length, mass_kg=spec.mass_kg + 80.0)
+    if kind == "bicycle":
+        spec, rider = random_cyclist(seed)
+        return Model(kind, CYCLIST, spec.length, 0.6, 1.75, spec, (rider,), rear=0.5 * spec.length, mass_kg=90.0)
+    spec = random_vehicle_spec(seed, kind)
+    model = Model(kind, VEHICLE, spec.length, spec.width, spec.height, spec, rear=0.5 * spec.length, mass_kg=spec.mass_kg)
+    if spec.trailer is not None:
+        model.trailer = spec.trailer
+        model.hitch = -0.5 * spec.length + (1.5 if spec.opts["axles"] == 3 else 0.9) + 0.15
+        model.rear = -model.hitch + spec.trailer.length - 0.95
+        model.mass_kg += spec.trailer.mass_kg
+    return model
+
+
+class Traffic:
+    """All the vehicles and people of a world.  See the module docstring."""
+
+    def __init__(self, world, config: Optional[TrafficConfig] = None, seed: int = 0) -> None:
+        self.config = config = config or TrafficConfig()
+        if config.mix not in MIXES:
+            raise ValueError(f"unknown mix {config.mix!r}; choose from {tuple(MIXES)}")
+        self.world = world
+        self.rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, 5501])
+        self.seed = int(seed)
+        self.paths: PathTable = build_paths(world, seed)
+        self.sidewalks: Optional[Sidewalks] = build_sidewalks(world)
+        self.side = float(world.convention.side_sign)        # -1 where traffic keeps right
+        self.width, self.height = float(world.terrain.width), float(world.terrain.height)
+        self.time = 0.0
+        self.tick = 0
+        self.events: List[dict] = []                         # what went wrong lately, for labels
+
+        town = world.network.template == "town"
+        roads = world.network.total_length()
+        count = config.vehicles
+        if count is None:
+            count = int(round(float(np.clip(config.density, 0.0, 1.0)) * min(64.0, roads / 60.0)))
+            if config.density > 0.0:
+                count = max(count, 1)
+        walkers = config.walkers
+        if walkers is None:
+            walkers = 0 if self.sidewalks is None else int(round(config.density * min(56.0, self.sidewalks.total / 55.0)))
+        self._models(int(count), int(walkers), town)
+        self._init_vehicles(int(count))
+        self._init_walkers(int(walkers) if self.sidewalks is not None else 0)
+        self._ego = Ego(np.array([-1e6, 0.0, -1e6]), np.zeros(3), 0.0)
+        self._placed_all = False
+
+    # -- what there is --------------------------------------------------------
+
+    def _models(self, vehicles: int, walkers: int, town: bool) -> None:
+        rng = self.rng
+        mix = dict(VEHICLE_MIX)
+        mix["bicycle"] = 0.05 if town else 0.015
+        if town:
+            mix["semi"] *= 0.4
+        kinds = list(mix)
+        weights = np.array([mix[k] for k in kinds])
+        self.models: List[Model] = []
+        for _ in range(min(vehicles, self.config.vehicle_models)):
+            kind = kinds[int(rng.choice(len(kinds), p=weights / weights.sum()))]
+            self.models.append(_vehicle_model(int(rng.integers(1 << 30)), kind))
+        self.vehicle_models = len(self.models)
+        # People: singles, and now and then someone on a bicycle.
+        self.walker_models: List[int] = []
+        for k in range(min(walkers, self.config.walker_models)):
+            seed = int(rng.integers(1 << 30))
+            if k % 6 == 5:
+                spec, rider = random_cyclist(seed)
+                model = Model("cyclist", CYCLIST, spec.length, 0.6, 1.75, spec, (rider,), mass_kg=90.0)
+            else:
+                person = random_person_spec(seed)
+                model = Model("person", PERSON, 0.5, 0.5, person.height, people=(person,), mass_kg=75.0 * person.build)
+            self.walker_models.append(len(self.models))
+            self.models.append(model)
+
+    def _init_vehicles(self, n: int) -> None:
+        self.n = n
+        f = lambda value=0.0: np.full(n, value, dtype=float)
+        self.route, self.model = np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.int64)
+        self.active = np.zeros(n, dtype=bool)
+        self.s, self.v, self.acc, self.lat, self.lat_bias = f(), f(), f(), f(), f()
+        self.x, self.y, self.z, self.yaw, self.pitch, self.roll = f(), f(), f(), f(), f(), f()
+        self.vx, self.vz = f(), f()
+        self.odo = f()                                        # metres rolled, for turning the wheels
+        self.paint, self.paint2 = np.zeros((n, 3)), np.zeros((n, 3))
+        self.half_len, self.rear, self.half_wid = f(2.3), f(2.3), f(0.9)
+        self.klass = np.full(n, VEHICLE, dtype=np.int64)
+        # What each driver last saw: the gap to and speed of what it follows, and the
+        # nearest thing it must stop for.
+        self.lead_gap, self.lead_v, self.wall, self.v0 = f(1e3), f(), f(1e3), f(10.0)
+        self.lead_side, self.oncoming, self.stuck, self.push = f(), np.zeros(n, dtype=bool), f(), f()
+        self.stop_wall = f(1e3)
+        self.next_stop = np.zeros(n, dtype=np.int64)
+        self.dwell, self.runs_red = f(-1.0), np.zeros(n, dtype=bool)
+        self.glance, self.phantom, self.swerve = f(), f(), f()
+        self.crashed, self.retry, self.pull = f(), f(), f()
+        self.brake_light = np.zeros(n, dtype=bool)
+        self.wander_phase = self.rng.uniform(0.0, 2.0 * math.pi, (n, 2))
+        self.trait: Dict[str, np.ndarray] = {name: f() for name in (
+            "offset", "accel", "decel", "max_brake", "corner", "headway", "min_gap", "reaction", "wander",
+            "wander_period", "glance_rate", "glance_s", "phantom_rate", "rolling", "red_run", "cap", "distraction")}
+        self.stop_mode = np.zeros(n, dtype=np.int64)          # 0 full, 1 rolling, 2 run
+        self.profile: List[str] = ["ordinary"] * n
+        self.uid = np.arange(n, dtype=np.int64)
+        self._next_uid = n
+        for i in range(n):
+            self.model[i] = int(self.rng.integers(self.vehicle_models))
+            m = self.models[self.model[i]]
+            self.half_len[i], self.rear[i], self.half_wid[i], self.klass[i] = 0.5 * m.length, m.rear, 0.5 * m.width, m.klass
+        # Discs standing in for each vehicle (and its trailer) when others look for it.
+        owner, offset = [], []
+        for i in range(n):
+            reach = self.half_len[i] + self.rear[i]
+            count = max(2, int(math.ceil(reach / (2.0 * self.half_wid[i] * 1.3))) + 1)
+            for off in np.linspace(self.half_len[i] - self.half_wid[i], -self.rear[i] + self.half_wid[i], count):
+                owner.append(i)
+                offset.append(off)
+        self.disc_owner = np.asarray(owner, dtype=np.int64)
+        self.disc_off = np.asarray(offset, dtype=float)
+        self.disc_x, self.disc_z = np.zeros(len(owner)), np.zeros(len(owner))
+
+    def _new_driver(self, i: int) -> None:
+        rng = self.rng
+        seed = int(rng.integers(1 << 30))
+        m = self.models[self.model[i]]
+        t = self.trait
+        if m.kind == "bicycle":
+            c = random_cyclist_traits(seed, m.people[0], self.config.mix)
+            values = dict(offset=0.0, accel=1.0, decel=1.8, max_brake=4.5, corner=0.25, headway=1.2, min_gap=1.0,
+                          reaction=0.9, wander=c.wobble_m, wander_period=5.0, glance_rate=0.3, glance_s=0.6,
+                          phantom_rate=0.0, rolling=2.5, red_run=1.0 - c.stops_at_red, cap=c.cruise_mps, distraction=0.0)
+            self.stop_mode[i] = 0 if rng.random() < c.stops_at_signs else 1
+            self.profile[i] = c.profile
+            self.lat_bias[i] = self.side * 1.3
+        else:
+            d = random_driver(seed, m.kind, self.config.mix)
+            # Nobody cruises more than ten miles an hour either side of the limit.
+            values = dict(offset=float(np.clip(d.speed_offset_mph, -10.0, 9.0)) * 0.44704, accel=d.accel_mps2, decel=d.decel_mps2,
+                          max_brake=d.max_brake_mps2, corner=d.corner_g, headway=d.headway_s, min_gap=d.min_gap_m,
+                          reaction=d.reaction_s, wander=d.wander_m, wander_period=d.wander_period_s,
+                          glance_rate=d.glance_per_min / 60.0, glance_s=d.glance_s,
+                          phantom_rate=d.phantom_brake_per_hour / 3600.0, rolling=d.rolling_mps,
+                          red_run=d.red_run_per_light, cap=1e3, distraction=d.distraction)
+            self.stop_mode[i] = {"full": 0, "rolling": 1, "run": 2}[d.stop_sign]
+            self.profile[i] = d.profile
+            self.lat_bias[i] = 0.25 * self.side if m.kind == "motorcycle" and rng.random() < 0.5 else 0.0
+        for name, value in values.items():
+            t[name][i] = value
+        spec = m.spec
+        table = FLEET_PAINTS if m.kind in ("van", "step_van", "box_truck") else CAR_PAINTS
+        if m.people:
+            # On two wheels: the machine's paint and the rider's top.
+            self.paint[i] = spec.paint if rng.random() < 0.3 else _paint(rng, CAR_PAINTS)[1]
+            self.paint2[i] = random_person_spec(seed).top
+        else:
+            self.paint[i] = spec.paint if rng.random() < 0.25 else _paint(rng, table)[1]
+            cargo = spec.trailer.opts["cargo"] if spec.trailer is not None else spec.opts.get("cargo", self.paint[i])
+            self.paint2[i] = cargo if rng.random() < 0.4 else _paint(rng, FLEET_PAINTS)[1]
+        self.uid[i] = self._next_uid
+        self._next_uid += 1
+
+    # -- placing --------------------------------------------------------------
+
+    def _place(self, i: int, first: bool) -> bool:
+        """Put vehicle ``i`` on a route clear of the player and of the others."""
+        rng, paths, ego = self.rng, self.paths, self._ego
+        borders = np.where(paths.at_border)[0]
+        for attempt in range(12):
+            if not first and len(borders) and attempt < 8:
+                r = int(borders[rng.integers(len(borders))])
+                s = self.rear[i] + 2.0
+            else:
+                r = int(rng.integers(paths.count))
+                s = float(rng.uniform(self.rear[i] + 2.0, max(self.rear[i] + 3.0, paths.length[r] - 40.0)))
+            if paths.length[r] < s + 30.0:
+                continue
+            x, z, _, _ = paths.sample(np.array([r]), np.array([s]))
+            x, z = float(x[0]), float(z[0])
+            if math.hypot(x - ego.position[0], z - ego.position[2]) < (45.0 if first else 90.0) + self.rear[i]:
+                continue
+            others = self.active.copy()
+            others[i] = False
+            if others.any():
+                clear = 9.0 + self.rear[i] + self.rear[others] + 0.5 * self.v[others]
+                if (np.hypot(self.x[others] - x, self.z[others] - z) < clear).any():
+                    continue
+            self.route[i], self.s[i] = r, s
+            self._new_driver(i)
+            i_, _ = paths.index(np.array([r]), np.array([s]))
+            limit = float(paths.limit[i_[0]])
+            self.v[i] = min(self.trait["cap"][i], max(3.0, 0.75 * (limit + self.trait["offset"][i]))) * (1.0 if first else 0.8)
+            self.acc[i] = self.lat[i] = self.swerve[i] = self.phantom[i] = self.glance[i] = self.crashed[i] = 0.0
+            self.stuck[i] = self.push[i] = 0.0
+            self.oncoming[i] = False
+            self.lead_gap[i] = self.wall[i] = self.stop_wall[i] = 1e3
+            self.dwell[i] = -1.0
+            stops = paths.stops[r]
+            self.next_stop[i] = next((k for k, stop in enumerate(stops) if stop.s > s + self.half_len[i]), len(stops))
+            self.runs_red[i] = rng.random() < self.trait["red_run"][i]
+            self.active[i] = True
+            self.x[i], self.z[i] = x, z
+            return True
+        self.active[i] = False
+        self.retry[i] = 1.5
+        self.x[i] = self.z[i] = -1e6
+        return False
+
+    # -- one step -------------------------------------------------------------
+
+    def step(self, dt: float, time: float, ego: Optional[Ego] = None) -> None:
+        """Move everything on by ``dt`` seconds; ``ego`` is the player's car."""
+        if ego is not None:
+            self._ego = ego
+        self.time = float(time)
+        if not self._placed_all:
+            for i in range(self.n):
+                self._place(i, True)
+            self._placed_all = True
+            self._poses()
+        if self.n:
+            self._events(dt)
+            # A third of the drivers look at the road each step, so the cost is even.
+            self._perceive(np.arange(self.tick % PERCEIVE_EVERY, self.n, PERCEIVE_EVERY))
+            if self.tick % PERCEIVE_EVERY == 0:
+                self._collisions()
+            self._stops(dt)
+            self._drive(dt)
+            self._poses()
+        if self.wn:
+            self._walk(dt)
+        self.tick += 1
+
+    def _events(self, dt: float) -> None:
+        rng, t = self.rng, self.trait
+        on = self.active & (self.crashed <= 0.0)
+        self.glance = np.maximum(self.glance - dt, 0.0)
+        self.phantom = np.maximum(self.phantom - dt, 0.0)
+        roll = rng.random((2, self.n))
+        look_away = on & (self.glance <= 0.0) & (roll[0] < t["glance_rate"] * dt)
+        self.glance[look_away] = t["glance_s"][look_away] * rng.uniform(0.6, 1.4, int(look_away.sum()))
+        brake = on & (self.phantom <= 0.0) & (roll[1] < t["phantom_rate"] * dt) & (self.v > 6.0)
+        if brake.any():
+            self.phantom[brake] = rng.uniform(1.0, 2.5, int(brake.sum()))
+            for i in np.where(brake)[0]:
+                self.events.append({"time": self.time, "kind": "phantom_brake", "uid": int(self.uid[i])})
+        waiting = ~self.active
+        if waiting.any():
+            self.retry[waiting] -= dt
+            for i in np.where(waiting & (self.retry <= 0.0))[0]:
+                self._place(int(i), False)
+
+    def _perceive(self, rows: np.ndarray) -> None:
+        """Drivers ``rows`` look along their routes: what to follow, what to give way to, how fast to go."""
+        paths, t, ego = self.paths, self.trait, self._ego
+        n = len(rows)
+        look = np.arange(LOOK_COUNT) * LOOK_STEP + 0.5 * LOOK_STEP
+        ps = (self.s[rows] + self.half_len[rows])[:, None] + look[None, :]
+        route = self.route[rows][:, None]
+        valid = ps < paths.length[self.route[rows]][:, None]
+        px, pz, _, pyaw = paths.sample(route, ps)
+        dir_x, dir_z = np.sin(pyaw), np.cos(pyaw)
+        lat = self.lat[rows][:, None]
+        px, pz = px - dir_z * lat, pz + dir_x * lat
+        v = self.v[rows][:, None]
+        accel, decel = t["accel"][rows][:, None], t["decel"][rows][:, None]
+
+        # Speed: the limit, the driver's own margin over it, and the bends ahead.
+        i_now, _ = paths.index(self.route[rows], self.s[rows])
+        i_look, _ = paths.index(route, ps)
+        bend_speed = np.sqrt(t["corner"][rows][:, None] * GRAVITY / np.maximum(paths.bend[i_look], 2e-4))
+        reach = np.sqrt(bend_speed ** 2 + 2.0 * decel * look[None, :])
+        # ...and a lower limit further on is slowed for before it is reached.
+        i_far, _ = paths.index(route, self.s[rows][:, None] + LIMIT_AHEAD[None, :])
+        posted = np.maximum(2.5, np.minimum(paths.limit[i_far] + t["offset"][rows][:, None], t["cap"][rows][:, None]))
+        # (The limit may change anywhere in the ten metres before a reading.)
+        room = np.maximum(LIMIT_AHEAD - 10.0, 0.0)[None, :]
+        cruise = np.sqrt(posted ** 2 + 1.6 * decel * room).min(axis=1)
+        self.v0[rows] = np.minimum(cruise, reach.min(axis=1))
+
+        # Everything that could be in the way, now and a little ahead: vehicles
+        # (as discs along their length), the player's car and people.
+        owner = self.disc_owner
+        qs = self.s[owner, None] + self.disc_off[:, None] + self.v[owner, None] * AHEAD[None, :]
+        qx, qz, _, qyaw = paths.sample(self.route[owner, None], qs)
+        qdx, qdz = np.sin(qyaw), np.cos(qyaw)
+        qx, qz = qx - qdz * self.lat[owner, None], qz + qdx * self.lat[owner, None]
+        gone = ~self.active[owner]
+        qx[gone], qz[gone] = -1e6, -1e6
+        self.disc_x, self.disc_z = qx[:, 0].copy(), qz[:, 0].copy()
+        e_fx, e_fz = math.sin(ego.yaw), math.cos(ego.yaw)
+        e_speed = math.hypot(ego.velocity[0], ego.velocity[2])
+        e_off = np.array([0.33, 0.0, -0.33]) * ego.length
+        ex = ego.position[0] + e_fx * e_off[:, None] + ego.velocity[0] * AHEAD[None, :]
+        ez = ego.position[2] + e_fz * e_off[:, None] + ego.velocity[2] * AHEAD[None, :]
+        if e_speed > 0.5:
+            e_fx, e_fz = ego.velocity[0] / e_speed, ego.velocity[2] / e_speed
+        wx = self.wx[:, None] + self.wvx[:, None] * AHEAD[None, :]
+        wz = self.wz[:, None] + self.wvz[:, None] * AHEAD[None, :]
+        ones = lambda count, value: np.full((count, len(AHEAD)), value)
+        ax = np.concatenate([qx, ex, wx])
+        az = np.concatenate([qz, ez, wz])
+        adx = np.concatenate([qdx, ones(3, e_fx), ones(self.wn, 0.0)])
+        adz = np.concatenate([qdz, ones(3, e_fz), ones(self.wn, 0.0)])
+        radius = np.concatenate([self.half_wid[owner], np.full(3, 0.5 * ego.width), self.wradius])
+        speed = np.concatenate([self.v[owner], np.full(3, e_speed), np.hypot(self.wvx, self.wvz)])
+        who = np.concatenate([owner, np.full(3, -1), np.full(self.wn, -2)])
+
+        # Pair each driver only with what is near enough to matter to it.
+        person = who == -2
+        lead_gap, lead_v, lead_side = np.full(n, 1e3), np.zeros(n), np.zeros(n)
+        wall, oncoming = np.full(n, 1e3), np.zeros(n, dtype=bool)
+        far = LOOK_COUNT * LOOK_STEP + self.half_len[rows][:, None] + 6.0 + speed[None, :] * AHEAD[-1]
+        apart = np.hypot(ax[None, :, 0] - self.x[rows][:, None], az[None, :, 0] - self.z[rows][:, None])
+        ri, oj = np.nonzero((apart < far) & (who[None, :] != rows[:, None]))
+        if len(ri):
+            pair = np.arange(len(ri))
+            starts = np.flatnonzero(np.r_[True, ri[1:] != ri[:-1]])       # pairs come grouped by driver
+            drivers = ri[starts]
+            px, pz, dir_x, dir_z, valid = px[ri], pz[ri], dir_x[ri], dir_z[ri], valid[ri]
+            rad, on_foot, their_speed, them = radius[oj], person[oj], speed[oj], who[oj]
+            reach_r = self.half_wid[rows][ri] + rad + 0.25 + 0.4 * on_foot
+            v = self.v[rows][ri]
+            root = np.maximum(2.0 * np.sqrt(t["accel"][rows] * t["decel"][rows]), 0.1)[ri]
+            headway, min_gap = t["headway"][rows][ri], t["min_gap"][rows][ri]
+            pair_wall = np.full(len(ri), 1e3)
+            for k, tau in enumerate(AHEAD):
+                rel_x = ax[oj, k][:, None] - px
+                rel_z = az[oj, k][:, None] - pz
+                along = rel_x * dir_x + rel_z * dir_z
+                side = rel_z * dir_x - rel_x * dir_z                              # left of the route is positive
+                hit = (np.abs(along) <= 0.5 * LOOK_STEP + 0.01) & (np.abs(side) < reach_r[:, None]) & valid
+                gap = np.where(hit, look[None, :] + along - rad[:, None], 1e3)
+                at = gap.argmin(axis=1)                                         # the sample it is met at
+                gap = gap[pair, at]
+                cos = adx[oj, k] * dir_x[pair, at] + adz[oj, k] * dir_z[pair, at]
+                if k == 0:
+                    # What is there now: follow it at the speed it is making along this route.
+                    v_obs = np.where(on_foot, 0.0, np.maximum(their_speed * cos, 0.0))
+                    want = min_gap + np.maximum(0.0, v * headway + v * (v - v_obs) / root)
+                    term = np.where(gap < 900.0, (want / np.maximum(gap, 0.3)) ** 2, 0.0)
+                    best = np.lexsort((-term, ri))[starts]                      # each driver's most pressing
+                    has = term[best] > 0.0
+                    lead_gap[drivers] = np.where(has, gap[best], 1e3)
+                    lead_v[drivers] = np.where(has, v_obs[best], 0.0)
+                    lead_side[drivers] = np.where(has, side[best, at[best]], 0.0)
+                    oncoming[drivers] = has & (cos[best] < -0.5) & ~on_foot[best]
+                else:
+                    # What will be there: give way to whatever crosses and gets there first, and to people.
+                    crossing = (cos < CROSSING_COS) | on_foot
+                    mine_time = gap / np.maximum(v, 2.0)
+                    both_slow = (v < 0.6) & (their_speed < 0.6)
+                    first = np.where(both_slow, them < rows[ri], tau < mine_time - 0.3)
+                    first = first | on_foot | ((them == -1) & (tau < mine_time + 0.3))
+                    pair_wall = np.minimum(pair_wall, np.where(crossing & first & (gap < 900.0), gap, 1e3))
+            wall[drivers] = np.minimum.reduceat(pair_wall, starts)
+        # A driver looking away keeps what it last saw.
+        seeing = (self.glance[rows] <= 0.0) & self.active[rows]
+        rows = rows[seeing]
+        self.lead_gap[rows], self.lead_v[rows] = lead_gap[seeing], lead_v[seeing]
+        self.lead_side[rows], self.wall[rows] = lead_side[seeing], wall[seeing]
+        self.oncoming[rows] = oncoming[seeing]
+
+    def _stops(self, dt: float) -> None:
+        """Stop signs and signals: the line each vehicle has to stop at, if any."""
+        paths, t, rng = self.paths, self.trait, self.rng
+        self.stop_wall[:] = 1e3
+        for i in np.where(self.active)[0]:
+            stops = paths.stops[self.route[i]]
+            k = int(self.next_stop[i])
+            if k >= len(stops):
+                continue
+            stop = stops[k]
+            gap = stop.s - (self.s[i] + self.half_len[i])
+            if gap > 90.0:
+                continue
+            passed = gap < -1.5
+            if stop.kind == "signal":
+                state = stop.state(self.time) if stop.state is not None else "green"
+                if state == "green" or self.runs_red[i] or gap < -0.3:
+                    pass
+                elif state == "yellow" and self.v[i] ** 2 / (2.0 * max(gap, 0.5)) > 1.3 * t["decel"][i]:
+                    pass                                         # too close to stop for it: carry on
+                else:
+                    self.stop_wall[i] = max(gap, 0.0)
+                if passed and state == "red" and self.runs_red[i]:
+                    self.events.append({"time": self.time, "kind": "ran_red_light", "uid": int(self.uid[i])})
+            elif self.stop_mode[i] == 2:
+                if passed:
+                    self.events.append({"time": self.time, "kind": "ran_stop_sign", "uid": int(self.uid[i])})
+            elif self.dwell[i] >= 0.0:
+                self.dwell[i] -= dt
+                if self.dwell[i] > 0.0:
+                    self.stop_wall[i] = max(gap, 0.0)
+                else:
+                    passed = True
+            else:
+                self.stop_wall[i] = max(gap, 0.0)
+                rolling = self.stop_mode[i] == 1
+                if (self.v[i] < 0.4 and gap < 3.0) or (rolling and self.v[i] < t["rolling"][i] and gap < 5.0):
+                    self.dwell[i] = 0.0 if rolling else float(rng.uniform(0.6, 2.2))
+            if passed:
+                self.next_stop[i] = k + 1
+                self.dwell[i] = -1.0
+                self.runs_red[i] = rng.random() < t["red_run"][i]
+
+    def _drive(self, dt: float) -> None:
+        t, paths = self.trait, self.paths
+        on = self.active
+        v = self.v
+        # Between looks, what was seen carries on as it was going.
+        self.lead_gap = np.maximum(self.lead_gap - (v - self.lead_v) * dt, 0.05)
+        self.wall = np.maximum(self.wall - v * dt, 0.0)
+        root = np.maximum(2.0 * np.sqrt(t["accel"] * t["decel"]), 0.1)
+        free = 1.0 - (v / np.maximum(self.v0, 0.5)) ** 4
+        # Over the speed it wants (the limit has dropped, a bend is coming): brake as it normally would.
+        free = np.where(v > self.v0, -(t["decel"] / np.maximum(t["accel"], 0.1)) * np.clip((v - self.v0) / 0.5, 0.0, 1.0), free)
+        want = t["min_gap"] + np.maximum(0.0, v * t["headway"] + v * (v - self.lead_v) / root)
+        follow = (want / np.maximum(self.lead_gap, 0.3)) ** 2
+        stop_want = np.maximum(0.0, v * 0.6 + v * v / root)
+        give_way = np.where(self.push > 0.0, 0.0, ((1.5 + stop_want) / np.maximum(self.wall, 0.3)) ** 2)
+        line = ((0.4 + stop_want) / np.maximum(self.stop_wall, 0.25)) ** 2
+        acc = t["accel"] * (free - np.maximum(follow, np.maximum(give_way, line)))
+        acc = np.where(self.phantom > 0.0, np.minimum(acc, -0.6 * t["max_brake"]), acc)
+        acc = np.where(self.crashed > 0.0, -3.5, acc)
+        acc = np.clip(acc, -t["max_brake"], t["accel"])
+        # Too close to stop: brake as hard as it can and pull away from what is ahead.
+        need = (v - self.lead_v).clip(min=0.0) ** 2 / (2.0 * np.maximum(self.lead_gap - 0.5, 0.2))
+        emergency = on & (need > 0.85 * t["max_brake"]) & (self.lead_gap < 40.0) & (self.crashed <= 0.0)
+        acc = np.where(emergency, -t["max_brake"], acc)
+        away = np.where(self.lead_side > 0.0, -1.0, 1.0)
+        # Nose to nose with something coming the other way: both keep to their own side to pass.
+        facing = on & self.oncoming & (self.lead_gap < 25.0) & (self.crashed <= 0.0)
+        away = np.where(facing, self.side, away)
+        self.swerve = np.where(emergency | facing, np.clip(self.swerve + away * 2.5 * dt, -1.9, 1.9),
+                               self.swerve * (1.0 - min(1.0, 0.25 * dt)))
+        self.brake_light = on & ((acc < -0.7) | ((v < 0.3) & (acc <= 0.0)))
+        self.acc = np.where(on, acc, 0.0)
+        self.v = np.where(on, np.maximum(v + self.acc * dt, 0.0), 0.0)
+        self.s = self.s + self.v * dt
+        self.odo = (self.odo + self.v * dt) % 1.0e4
+
+        # Sideways: the driver's drift in the lane, plus any swerve or pulling over.
+        period = np.maximum(t["wander_period"], 1.0)
+        drift = t["wander"] * (0.65 * np.sin(2.0 * math.pi * self.time / period + self.wander_phase[:, 0])
+                               + 0.35 * np.sin(2.0 * math.pi * self.time / (0.37 * period) + self.wander_phase[:, 1]))
+        target = self.lat_bias + drift * np.clip(v / 4.0, 0.0, 1.0) + self.swerve
+        # After a crash it eases towards the kerb while it is still rolling.
+        target = np.where(self.crashed > 0.0, self.pull, target)
+        rate = np.where(self.crashed > 0.0, np.minimum(1.2, 0.3 * v), 1.6) * dt
+        self.lat = self.lat + np.clip(target - self.lat, -rate, rate)
+
+        # Stuck with nothing to wait for (each waiting on the other): out of the player's
+        # sight start again somewhere else, in sight edge through.
+        held = on & (self.v < 0.2) & (self.stop_wall > 5.0) & (self.crashed <= 0.0)
+        self.stuck = np.where(held, self.stuck + dt, 0.0)
+        self.push = np.maximum(self.push - dt, 0.0)
+        ego = self._ego
+        for i in np.where(self.stuck > 40.0)[0]:
+            self.stuck[i] = 0.0
+            if math.hypot(self.x[i] - ego.position[0], self.z[i] - ego.position[2]) > 110.0:
+                self._place(int(i), False)
+            else:
+                self.push[i] = 5.0
+        # A crash near the player: stand a while, then clear away.
+        hit = self.crashed > 0.0
+        if hit.any():
+            self.crashed[hit] -= dt
+            for i in np.where(hit & (self.crashed <= 0.0))[0]:
+                self._place(int(i), False)
+        # The end of the route: start again somewhere else.
+        for i in np.where(on & (self.s + self.half_len > paths.length[self.route] - 2.0))[0]:
+            self._place(int(i), False)
+
+    def _poses(self) -> None:
+        paths = self.paths
+        x, z, y, yaw = paths.sample(self.route, self.s)
+        i, _ = paths.index(self.route, self.s)
+        ahead, _ = paths.index(self.route, self.s + 2.0)
+        behind, _ = paths.index(self.route, self.s - 2.0)
+        run = np.maximum(np.hypot(paths.x[ahead] - paths.x[behind], paths.z[ahead] - paths.z[behind]), 0.5)
+        self.pitch = -np.arctan2(paths.y[ahead] - paths.y[behind], run)
+        self.roll = paths.roll[i]
+        fx, fz = np.sin(yaw), np.cos(yaw)
+        self.x = np.where(self.active, x - fz * self.lat, -1e6)
+        self.z = np.where(self.active, z + fx * self.lat, -1e6)
+        self.y, self.yaw = y, yaw
+        self.vx, self.vz = fx * self.v, fz * self.v
+
+    def _collisions(self) -> None:
+        """Vehicles that have run into each other: near the player they stop and pull over."""
+        owner = self.disc_owner
+        if len(owner) < 2:
+            return
+        dx = self.disc_x[:, None] - self.disc_x[None, :]
+        dz = self.disc_z[:, None] - self.disc_z[None, :]
+        touch = np.hypot(dx, dz) < (self.half_wid[owner][:, None] + self.half_wid[owner][None, :]) * 0.85
+        touch &= (owner[:, None] < owner[None, :]) & self.active[owner][:, None] & self.active[owner][None, :]
+        if not touch.any():
+            return
+        ego = self._ego
+        for a, b in {(int(owner[i]), int(owner[j])) for i, j in zip(*np.where(touch))}:
+            near = math.hypot(self.x[a] - ego.position[0], self.z[a] - ego.position[2]) < NEAR_EGO
+            if not near:
+                continue                                       # far away, they sort themselves out
+            fresh = self.crashed[a] <= 0.0 or self.crashed[b] <= 0.0
+            for i, j in ((a, b), (b, a)):
+                if self.crashed[i] <= 0.0:
+                    self.crashed[i] = float(self.rng.uniform(25.0, 45.0))
+                    # Part of the way towards the kerb, not neatly out of the road.
+                    self.pull[i] = self.lat[i] + self.side * float(self.rng.uniform(0.7, 1.7))
+                # Ease apart along and across their own routes until they no longer overlap.
+                ux, uz = self.x[i] - self.x[j], self.z[i] - self.z[j]
+                size = math.hypot(ux, uz) or 1.0
+                fx, fz = math.sin(self.yaw[i]), math.cos(self.yaw[i])
+                push = 0.6 * PERCEIVE_EVERY / 60.0
+                self.s[i] += push * (ux * fx + uz * fz) / size
+                self.lat[i] += push * (uz * fx - ux * fz) / size
+            if fresh:
+                self.events.append({"time": self.time, "kind": "collision", "uids": (int(self.uid[a]), int(self.uid[b]))})
+
+    # -- people ---------------------------------------------------------------
+
+    def _init_walkers(self, count: int) -> None:
+        rng, walks = self.rng, self.sidewalks
+        leaders: List[dict] = []
+        people: List[dict] = []
+        while len(people) < count and self.walker_models:
+            model = self.walker_models[int(rng.integers(len(self.walker_models)))]
+            m = self.models[model]
+            lead = len(people)
+            people.append({"model": model, "leader": -1, "off": (0.0, 0.0)})
+            if m.klass == PERSON and rng.random() < 0.3:
+                # Company: others who keep to this one's side.
+                on_foot = [k for k in self.walker_models if self.models[k].klass == PERSON]
+                for _, spot in random_group(int(rng.integers(1 << 30)))[1:]:
+                    if len(people) < count:
+                        people.append({"model": on_foot[int(rng.integers(len(on_foot)))], "leader": lead, "off": spot})
+        self.wn = n = len(people)
+        f = lambda value=0.0: np.full(n, value, dtype=float)
+        self.wmodel = np.array([p["model"] for p in people], dtype=np.int64)
+        self.wleader = np.array([p["leader"] for p in people], dtype=np.int64)
+        self.woff = np.array([p["off"] for p in people], dtype=float).reshape(n, 2)
+        self.wklass = np.array([self.models[k].klass for k in self.wmodel], dtype=np.int64)
+        self.wradius = np.where(self.wklass == CYCLIST, 0.55, 0.32)
+        self.wstretch = np.zeros(n, dtype=np.int64)
+        self.ws, self.wacross, self.wdir, self.wtarget = f(), f(), f(1.0), f()
+        self.wstate = np.zeros(n, dtype=np.int64)
+        self.wtimer, self.wspeed, self.wphase, self.wrun = f(), f(), rng.random(n), np.zeros(n, dtype=bool)
+        self.wodo = f()
+        self.wx, self.wy, self.wz, self.wyaw = f(-1e6), f(), f(-1e6), f()
+        self.wvx, self.wvz = f(), f()
+        self.wtop, self.wbottom = np.zeros((n, 3)), np.zeros((n, 3))
+        self.wtrait = {name: f() for name in ("pace", "run", "gap", "looks", "hesitates", "runs", "jaywalk", "stands",
+                                              "wander", "rate", "run_rate", "waits")}
+        self.wprofile: List[str] = ["ordinary"] * n
+        self.wuid = np.arange(n, dtype=np.int64) + 100000
+        for i in range(n):
+            m = self.models[self.wmodel[i]]
+            person = m.people[0]
+            seed = int(rng.integers(1 << 30))
+            w = self.wtrait
+            if m.klass == CYCLIST:
+                c = random_cyclist_traits(seed, person, self.config.mix)
+                values = dict(pace=min(c.cruise_mps, 5.5), run=c.cruise_mps, gap=4.0, looks=1.0, hesitates=0.0, runs=0.0,
+                              jaywalk=0.0, stands=0.0, wander=c.wobble_m, rate=min(c.cruise_mps, 5.5) / 5.5, run_rate=1.0, waits=1.0)
+            else:
+                k = random_walker(seed, person, self.config.mix)
+                run = min(k.run_mps, 2.9 * k.walk_mps)
+                values = dict(pace=k.walk_mps, run=run, gap=k.gap_s, looks=k.looks, hesitates=k.hesitates, runs=k.runs_across,
+                              jaywalk=k.jaywalk_per_km / 1000.0, stands=k.stands_in_road_per_hour / 3600.0,
+                              wander=k.wander_m, rate=stride_rate(person, "walk", k.walk_mps),
+                              run_rate=stride_rate(person, "run", run), waits=k.waits_for_signal)
+                self.wprofile[i] = k.profile
+            for name, value in values.items():
+                w[name][i] = value
+            # Clothes: this model's own, or a fresh set on the same body.
+            fresh = random_person_spec(seed) if rng.random() < 0.7 else person
+            if m.klass == CYCLIST:
+                self.wtop[i], self.wbottom[i] = _paint(rng, CAR_PAINTS)[1], fresh.top
+            else:
+                self.wtop[i], self.wbottom[i] = fresh.top, fresh.bottom
+        for i in np.where(self.wleader < 0)[0]:
+            k = int(rng.integers(walks.count))
+            self.wstretch[i] = k
+            self.ws[i] = rng.uniform(walks.lo[k], walks.hi[k])
+            self.wdir[i] = rng.choice([-1.0, 1.0])
+            self.wacross[i] = walks.side[k] * (walks.half[k] + rng.uniform(2.1, 3.6))
+            self.wspeed[i] = self.wtrait["pace"][i]
+        if n:
+            self._walk(0.0)
+
+    def _walk(self, dt: float) -> None:
+        rng, walks, w = self.rng, self.sidewalks, self.wtrait
+        lead = self.wleader < 0
+        state, k = self.wstate, self.wstretch
+        walking, crossing = lead & (state == WALK), lead & (state == CROSS)
+        waiting, standing = lead & (state == WAIT), lead & (state == STAND)
+        pace = np.where(self.wrun, w["run"], w["pace"])
+        self.wspeed = np.where(walking | crossing, pace, 0.0)
+        self.ws = np.where(walking, self.ws + self.wdir * self.wspeed * dt, self.ws)
+        step = np.clip(self.wtarget - self.wacross, -self.wspeed * dt, self.wspeed * dt)
+        self.wacross = np.where(crossing, self.wacross + step, self.wacross)
+        self.wtimer = self.wtimer + dt
+
+        on_foot = self.wklass == PERSON
+        # The end of a stretch of sidewalk: turn back, or go to cross.
+        ended = walking & ((self.ws > walks.hi[k]) | (self.ws < walks.lo[k]))
+        chance = rng.random((3, self.wn))
+        jay = walking & on_foot & ~ended & (chance[0] < w["jaywalk"] * self.wspeed * dt)
+        for i in np.where(ended | jay)[0]:
+            self.ws[i] = float(np.clip(self.ws[i], walks.lo[k[i]], walks.hi[k[i]]))
+            across = int(walks.other[k[i]])
+            can = on_foot[i] and across >= 0 and walks.lo[across] + 1.0 < self.ws[i] < walks.hi[across] - 1.0
+            if can and (jay[i] or chance[1, i] < 0.45):
+                self.wstate[i], self.wtimer[i] = WAIT, 0.0
+                self.wtarget[i] = np.sign(self.wacross[i]) * (walks.half[k[i]] + 0.45)
+                if jay[i]:
+                    self.events.append({"time": self.time, "kind": "jaywalk", "uid": int(self.wuid[i])})
+            else:
+                self.wdir[i] = -self.wdir[i]
+        # Waiting: walk to the kerb, look, and go when there is a gap (or without looking).
+        to_kerb = np.clip(self.wtarget - self.wacross, -w["pace"] * dt, w["pace"] * dt)
+        self.wacross = np.where(waiting, self.wacross + to_kerb, self.wacross)
+        for i in np.where(waiting & (np.abs(self.wtarget - self.wacross) < 0.05) & (self.wtimer > 0.6))[0]:
+            if self.tick % 12 != i % 12:
+                continue
+            careless = rng.random() > w["looks"][i]
+            if careless or self.wtimer[i] > 30.0 or self._gap_at(self.wx[i], self.wz[i], w["gap"][i]):
+                other = int(walks.other[k[i]])
+                self.wstate[i] = CROSS
+                self.wrun[i] = rng.random() < w["runs"][i]
+                self.wtarget[i] = walks.side[other] * (walks.half[other] + rng.uniform(2.1, 3.6))
+                if careless:
+                    self.events.append({"time": self.time, "kind": "stepped_out", "uid": int(self.wuid[i])})
+        # Crossing: now and then stop in the road, or think better of it and turn back.
+        in_road = crossing & (np.abs(self.wacross) < walks.half[k] - 0.3)
+        stop = in_road & (chance[2] < w["stands"] * 40.0 * dt)
+        back = in_road & ~stop & (chance[1] < w["hesitates"] * 0.15 * dt)
+        for i in np.where(stop)[0]:
+            self.wstate[i], self.wtimer[i] = STAND, -float(rng.uniform(2.0, 8.0))
+            self.events.append({"time": self.time, "kind": "standing_in_road", "uid": int(self.wuid[i])})
+        for i in np.where(back)[0]:
+            self.wtarget[i] = -np.sign(self.wtarget[i]) * abs(self.wtarget[i])
+        self.wstate = np.where(standing & (self.wtimer >= 0.0), CROSS, self.wstate)
+        arrived = crossing & (np.abs(self.wtarget - self.wacross) < 0.03)
+        for i in np.where(arrived)[0]:
+            other = int(walks.other[k[i]])
+            if np.sign(self.wacross[i]) == walks.side[other]:
+                self.wstretch[i] = other
+            self.wstate[i], self.wrun[i] = WALK, False
+            self.wdir[i] = rng.choice([-1.0, 1.0])
+
+        # Where that puts everyone.
+        k = self.wstretch
+        sway = w["wander"] * np.sin(2.0 * math.pi * self.time / 6.0 + self.wuid)
+        x, z, dx, dz = walks.point(k, self.ws, self.wacross + np.where(state == WALK, sway, 0.0))
+        y = walks.height(k, self.ws, self.wacross)
+        moving_across = (self.wstate == CROSS) | ((self.wstate == WAIT) & (np.abs(self.wtarget - self.wacross) > 0.05))
+        sign = np.sign(self.wtarget - self.wacross)
+        hx = np.where(moving_across, -dz * sign, dx * self.wdir)
+        hz = np.where(moving_across, dx * sign, dz * self.wdir)
+        yaw = np.arctan2(hx, hz)
+        # Company keeps its place beside its leader.
+        follower = ~lead
+        if follower.any():
+            of = self.wleader[follower]
+            fx, fz = np.sin(yaw[of]), np.cos(yaw[of])
+            x[follower] = x[of] + fz * self.woff[follower, 0] + fx * self.woff[follower, 1]
+            z[follower] = z[of] - fx * self.woff[follower, 0] + fz * self.woff[follower, 1]
+            y[follower], yaw[follower] = y[of], yaw[of]
+            self.wstate[follower], self.wspeed[follower], self.wrun[follower] = self.wstate[of], self.wspeed[of], self.wrun[of]
+        turn = (yaw - self.wyaw + math.pi) % (2.0 * math.pi) - math.pi
+        self.wyaw = self.wyaw + (np.clip(turn, -5.0 * dt, 5.0 * dt) if dt > 0.0 else turn)
+        if dt > 0.0:
+            self.wvx, self.wvz = (x - self.wx) / dt, (z - self.wz) / dt
+            fresh = np.hypot(self.wvx, self.wvz) > 15.0
+            self.wvx[fresh] = self.wvz[fresh] = 0.0
+        self.wx, self.wy, self.wz = x, y, z
+        moving = self.wspeed > 0.05
+        rate = np.where(self.wrun, w["run_rate"], w["rate"])
+        self.wphase = np.where(moving, (self.wphase + rate * dt) % 1.0, self.wphase)
+        self.wodo = (self.wodo + self.wspeed * dt) % 1.0e4
+
+    def _gap_at(self, x: float, z: float, seconds: float) -> bool:
+        """Whether nothing on wheels will reach ``(x, z)`` within ``seconds``."""
+        ego = self._ego
+        px = np.append(self.x[self.active], ego.position[0])
+        pz = np.append(self.z[self.active], ego.position[2])
+        vx = np.append(self.vx[self.active], ego.velocity[0])
+        vz = np.append(self.vz[self.active], ego.velocity[2])
+        rx, rz = x - px, z - pz
+        dist = np.hypot(rx, rz)
+        speed = np.hypot(vx, vz)
+        closing = (vx * rx + vz * rz) / np.maximum(dist, 0.1)
+        miss = np.abs(rx * vz - rz * vx) / np.maximum(speed, 0.1)
+        danger = (closing > 0.5) & (dist < 6.0 + closing * seconds) & (miss < 6.0)
+        return not bool(danger.any())
+
+    # -- reading it -----------------------------------------------------------
+
+    def trailers(self):
+        """Pose of every coupled trailer: ``(vehicle index, x, y, z, yaw, pitch)`` arrays."""
+        has = np.array([self.models[k].trailer is not None for k in self.model], dtype=bool) & self.active \
+            if self.n else np.zeros(0, dtype=bool)
+        index = np.where(has)[0]
+        if not len(index):
+            return index, *(np.zeros(0) for _ in range(5))
+        hitch = np.array([self.models[self.model[i]].hitch for i in index])
+        length = np.array([self.models[self.model[i]].trailer.length for i in index])
+        slide = np.array([self.models[self.model[i]].trailer.opts["slide"] for i in index])
+        paths = self.paths
+        kx, kz, ky, kyaw = paths.sample(self.route[index], self.s[index] + hitch)
+        bogie = length - 1.57 - slide
+        bx, bz, by, byaw = paths.sample(self.route[index], self.s[index] + hitch - bogie)
+        lat = self.lat[index]
+        kx, kz = kx - np.cos(kyaw) * lat, kz + np.sin(kyaw) * lat
+        bx, bz = bx - np.cos(byaw) * lat, bz + np.sin(byaw) * lat
+        yaw = np.arctan2(kx - bx, kz - bz)
+        back = 0.5 * length - 0.95
+        pitch = -np.arctan2(ky - by, np.maximum(bogie, 1.0))
+        x, z = kx - np.sin(yaw) * back, kz - np.cos(yaw) * back
+        y = ky - (ky - by) * back / np.maximum(bogie, 1.0)
+        return index, x, y, z, yaw, pitch
+
+    def boxes(self) -> Dict[str, np.ndarray]:
+        """Everything that can be hit, as boxes on the ground.
+
+        ``x, z`` centre, ``y`` height of the ground under it, ``yaw``,
+        ``half_len``, ``half_wid``, ``vx, vz``, ``klass`` (:data:`VEHICLE`,
+        :data:`PERSON`, :data:`CYCLIST`) and ``uid``.  A semi is two boxes.
+        """
+        on = self.active if self.n else np.zeros(0, dtype=bool)
+        index, tx, ty, tz, tyaw, _ = self.trailers()
+        t_len = np.array([0.5 * self.models[self.model[i]].trailer.length for i in index])
+        cols = {
+            "x": [self.x[on], tx, self.wx], "z": [self.z[on], tz, self.wz], "y": [self.y[on], ty, self.wy],
+            "yaw": [self.yaw[on], tyaw, self.wyaw],
+            "half_len": [self.half_len[on], t_len, np.where(self.wklass == CYCLIST, 0.85, 0.3)],
+            "half_wid": [self.half_wid[on], np.full(len(index), 1.3), np.full(self.wn, 0.3)],
+            "vx": [self.vx[on], self.vx[index], self.wvx], "vz": [self.vz[on], self.vz[index], self.wvz],
+            "klass": [self.klass[on], np.full(len(index), VEHICLE), self.wklass],
+            "uid": [self.uid[on], self.uid[index], self.wuid],
+        }
+        return {name: np.concatenate(parts) for name, parts in cols.items()}
+
+    def summary(self) -> Dict[str, int]:
+        return {"vehicles": int(self.active.sum()) if self.n else 0, "people": int(self.wn), "models": len(self.models)}
+
+
+__all__ = ["CYCLIST", "Ego", "Model", "PERSON", "Traffic", "TrafficConfig", "VEHICLE", "person_model", "stride_rate",
+           "traffic_config", "vehicle_model"]

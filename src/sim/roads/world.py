@@ -41,6 +41,9 @@ class World:
     look_seed: int = 0
     # Sidewalks, lamps, trees and tunnel lights: ``x y z nx ny nz r g b a``.
     streetscape: Optional[np.ndarray] = None
+    # Things standing by the road that a car can hit: ``(kind, x, y, z)`` of each foot,
+    # kind one of lamp, tree, bench, bin.  Signs and signal poles are in ``furniture``.
+    sites: List[tuple] = field(default_factory=list)
     _meshes: Optional[Dict[str, np.ndarray]] = field(default=None, repr=False)
 
     def road_vertices(self) -> Dict[str, np.ndarray]:
@@ -209,14 +212,14 @@ def build_world(
     furniture = place_furniture(terrain, built, convention)
     world = World(terrain, network, built, route, plan, furniture, convention)
     world.look_seed = int(rng.integers(0, 2**30))
-    world.streetscape, furniture.glow = build_streetscape(terrain, built, world.look_seed)
+    world.streetscape, furniture.glow = build_streetscape(terrain, built, world.look_seed, world.sites)
     world.streetscape = np.concatenate([world.streetscape, build_roadworks(built, convention)])
     if buildings:
         from ..buildings import generate_network_buildings
 
         world.buildings = generate_network_buildings(terrain, built, rng)
     world.streetscape = np.concatenate(
-        [world.streetscape, build_trees(terrain, built, world.buildings, world.look_seed)]
+        [world.streetscape, build_trees(terrain, built, world.buildings, world.look_seed, sites_out=world.sites)]
     )
     return world
 

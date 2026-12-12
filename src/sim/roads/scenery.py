@@ -96,13 +96,18 @@ def tree_sites(terrain, built: BuiltNetwork, buildings: Optional[dict], rng, bud
 
 
 def build_trees(terrain, built: BuiltNetwork, buildings: Optional[dict] = None, seed: int = 0,
-                budget: int = TREE_BUDGET) -> np.ndarray:
-    """Every tree of a world as ``x y z nx ny nz r g b a`` triangles."""
+                budget: int = TREE_BUDGET, sites_out: Optional[list] = None) -> np.ndarray:
+    """Every tree of a world as ``x y z nx ny nz r g b a`` triangles.
+
+    ``sites_out``, if given, collects where each stands as ``("tree", x, y, z)``.
+    """
     rng = np.random.default_rng(int(seed) + 4409)
     sites = tree_sites(terrain, built, buildings, rng, budget)
     if not len(sites):
         return np.zeros((0, 10), dtype="f4")
     ground = np.array([float(terrain._height_from_grid(float(x), float(z))) for x, z in sites]) - 0.2
+    if sites_out is not None:
+        sites_out.extend(("tree", float(x), float(y), float(z)) for (x, z), y in zip(sites, ground))
     templates = _templates()
     # Woods lean one way or the other: mostly leafy, or mostly conifer.
     conifer_share = float(rng.choice([0.15, 0.3, 0.7]))

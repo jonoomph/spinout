@@ -37,8 +37,14 @@ Forget the bloated dependencies and high-fidelity rendering of other simulators�
 - **comma-style device output**  
   Two forward cameras, accelerometer, gyroscope, speed, and steering angle, with labels for the future path and lane lines, in openpilot's coordinate frame.
 
+- **Traffic and people**  
+  Anything from empty roads to dozens of cars, trucks, motorcycles and cyclists, with people on the sidewalks and crossing the street. Most behave; some speed, tailgate, run lights, drift in their lane or step out without looking.
+
+- **Crashes that count**  
+  Touching a vehicle, a person, a building, a post, a sign or a tree ends the drive with a penalty. Hitting a person costs the most.
+
 - **Radar and lidar**  
-  A forward radar that reports tracks as a car's does, and an optional spinning lidar, both cheap enough to run in real time.
+  A forward radar that reports tracks as a car's does, with the speed of each, and an optional spinning lidar, both cheap enough to run in real time.
 
 - **Simple car bodies**  
   Sedan, coupe, SUV and pickup shapes sized from each car's own dimensions, as wire or painted, with the camera, radar and lidar mounted where they would be.
@@ -59,6 +65,8 @@ python -m src.game
 ```
 
 Press `S` in the demo to toggle self-driving, or `O` to engage openpilot (see [Driving with openpilot](#driving-with-openpilot)).
+
+While the world is being built a loading screen plays: a car picked at random rolls out of the dark and settles on its springs, mirrored in a black floor, as people walk, run and cycle past in front of it. It is a different car and a different crowd every time.
 
 ## For Developers
 
@@ -107,7 +115,7 @@ Heights follow the car: the camera is 1.35 m up in the Corolla and 1.83 m in the
 
 ## Traffic vehicles and people
 
-`src/sim/actors` makes the vehicles and people that will fill the roads. They are not in the game yet: this is the set of assets and the knobs that vary them. Everything comes from a seed, so the same seed always gives the same car, person or driver.
+`src/sim/actors` makes the vehicles and people that fill the roads (see [Traffic](#traffic)), and the knobs that vary them. Everything comes from a seed, so the same seed always gives the same car, person or driver.
 
 ```python
 from src.sim.actors import random_vehicle_spec, build_vehicle, random_driver
@@ -123,13 +131,49 @@ person.posed(pose_person(person, "walk", 0.3))      # also "run" and "stand"
 
 - **Vehicles:** sedan, coupe, hatchback, wagon, crossover, SUV, minivan, pickup, van, step van, box truck (small to large), semi with a van, refrigerated, flatbed or tanker trailer, motorcycle (four types) and bicycle (four types).
 - **People:** children to elders, with their own height, build, clothes, hair, hats, bags and phones, and their own walk (stride, arm swing, bounce, stoop, limp, sway). Riders sit on bicycles and motorcycles and pedal.
-- **Behaviour:** each driver, walker and cyclist gets traits to drive a traffic model with. About 97% of drivers cruise within 10 mph of the limit; a few speed, crawl, roll through stop signs, run red lights, drift in their lane or look away.
+- **Behaviour:** each driver, walker and cyclist gets traits that the traffic model drives them by: how fast, how close, how attentive, how law-abiding.
 
 See them all on one page, with moving walk, run and pedalling cycles:
 
 ```bash
 python -m tools.actor_review --out debug/actor_review.html
 ```
+
+## Traffic
+
+Other road users are switched on with one setting. The game picks at random each time, from empty roads to a busy town, well or badly driven.
+
+```python
+env = Environment({"world": "town", "traffic": 0.6}, mode="eval")     # 0 empty .. 1 busiest
+env = Environment({"traffic": {"vehicles": 20, "walkers": 10, "mix": "chaotic"}})
+env = Environment({"traffic": "random"})                              # what the game does
+
+obs, reward, terminated, truncated, info = env.step(command)
+info["traffic"]         # {"vehicles": 20, "people": 10, ...}
+info.get("crash")       # {"kind": "person", "penalty": 1000.0, "speed": 8.2, ...} when the drive ends in one
+env.traffic.events      # what went wrong out there: ran_red_light, phantom_brake, jaywalk, collision, ...
+```
+
+- **How it moves.** Traffic has no physics. Each vehicle follows a route of its own through the same lanes, turns, stop lines and speed limits the player's car is given, and holds only a position along it, a speed and a sideways offset. Your car keeps its full physics at 300 Hz; traffic moves once per frame.
+- **Drivers.** They keep a gap to whatever is ahead (other traffic, your car, a person in the road), slow for bends and lower limits, give way to what crosses their path, and cruise within 10 mph of the limit. Each has its own traits, so some tailgate, roll or run stop signs, run red lights, weave when drunk, miss things while looking away, or brake for nothing. One that cannot stop in time brakes hard and swerves.
+- **People.** In towns they walk the sidewalks alone or in groups, wait for a gap and cross, sometimes without looking, sometimes running, sometimes stopping in the road. Some ride bicycles on the sidewalk; others ride in the road with the traffic.
+- **Crashes.** The drive ends (`reason` is `"crash"`) when your car touches anything, and the penalty is added to the cost of that step: a person or cyclist 1000, a vehicle 400, a building 300, a tree 250, a lamp post or signal pole 200, a sign 100, a bench or bin 60 (driving costs 1 a second). Change them with `"crash_penalties": {"sign": 20}`, or switch the check off with `"collisions": False`.
+- **Traffic hitting traffic.** Far from your car nothing happens and they sort themselves out. Within 150 m the two brake to a stop and ease part of the way to the kerb, where they stand for half a minute.
+- **Drawing.** A world makes at most 26 different meshes and repaints them for each vehicle and person. Every pose (wheels turning, a walking and a running stride, pedalling) is stored on the graphics card, so a frame costs one small buffer and one draw call per mesh. The cameras, radar and lidar all see the same traffic.
+
+Cost on a laptop's built-in graphics (AMD Radeon 780M) at 1280 x 720, town world, from `python -m tools.traffic_bench`. A frame has 16.7 ms at 60 frames a second, and the car's physics runs 5 steps in each:
+
+| Traffic | Vehicles | People | Whole frame | Slowest 1% | Moving traffic | Drawing traffic |
+| --- | --- | --- | --- | --- | --- | --- |
+| None | 0 | 0 | 9.9 ms | 12.2 ms | | |
+| Some | 26 | 22 | 11.4 ms | 14.5 ms | 0.8 ms | 0.6 ms |
+| Busiest | 64 | 56 | 12.2 ms | 15.5 ms | 1.4 ms | 0.6 ms |
+
+The meshes are about 1,500 triangles each, so nothing is swapped for a simpler shape with distance; traffic further than 320 m from the car is not drawn.
+
+The built-in driver (`S`) is an adaptive cruise control as well: its radar picks out the nearest vehicle, person or cyclist in the car's own path, and the car matches its speed, keeps a 1.6 s gap and queues down to a standstill (`src/controllers/follow.py`). The radar looks forward only, so it does not see traffic coming from the side at a junction.
+
+Not there yet: deliberate lane changes and cut-ins (traffic only changes lanes where its route does), people waiting for the walk signal (they cross on gaps in traffic), hazard lights, and headlights that light the road (lamps glow at night but cast no beam).
 
 ## Radar and lidar
 
@@ -143,8 +187,8 @@ Lidar(env, LidarConfig(channels=32, azimuths=720)).read().points()
 ```
 
 - **Radar:** 60 degrees wide, 200 m, 20 Hz, up to 16 tracks that keep their slot from scan to scan. It ignores the road and anything met at a glancing angle.
-- **Lidar:** 16 beams between -15 and +15 degrees, one reading per degree right round, 100 m, 10 Hz. Each return says what it came off (ground, structure, building, sign).
-- **No traffic yet.** What they see is buildings, bridges, trees, lamps, cones, signs and signals, so every radar track is standing still.
+- **Lidar:** 16 beams between -15 and +15 degrees, one reading per degree right round, 100 m, 10 Hz. Each return says what it came off (ground, structure, building, sign, vehicle, person, cyclist).
+- **Traffic:** both see every vehicle and person. A radar track's `rel_speed` is how fast that object is drawing away along the radar's line: a car ahead at your speed reads 0, a parked one or a building reads minus your speed.
 
 Cost on a laptop's built-in graphics (AMD Radeon 780M), town world, from `python -m tools.sensor_bench`:
 
@@ -235,7 +279,7 @@ The long-term goal: use Spinout to generate large amounts of simulated driving, 
 | ✅ | **2. Controller interface** | Controllers get vehicle state, path targets, and a preview of the road ahead; they return steer, throttle, and brake. |
 | ✅ | **3. Baseline driver** | A PID controller that steers along the lane and follows a speed plan, including stops at signs and signals. |
 | ⬜ | **4. Expert driver** | The hard, unsolved part: driving *well*, not just staying in the lane. Braking points, speed through corners, approach lines, engine braking vs. the brake pedal, stopping smoothly at a sign on a downhill, yielding to an aggressive driver. The PID only bootstraps this. |
-| 🟡 | **5. Richer worlds** | Intersections, traffic lights, stop signs, other traffic, cyclists, pedestrians, animals, and random static or moving obstacles. *Junctions, signals, and signs work today; nothing else moves on the road yet.* |
+| 🟡 | **5. Richer worlds** | Intersections, traffic lights, stop signs, other traffic, cyclists, pedestrians, animals, and random static or moving obstacles. *Junctions, signals, signs, traffic, cyclists and pedestrians work today; animals and loose obstacles do not yet.* |
 | 🟡 | **6. Driving dataset** | Record huge numbers of expert drives across random roads, conditions, and cars: video, sensors, and controls. *A recorder for camera frames, sensors, and labels exists; no dataset yet.* |
 | ⬜ | **7. Driving model** | Train a neural network that drives these random courses on its own, inside the simulator. |
 | ⬜ | **8. Sim-to-real video** | Close the gap between game-like renders and real camera footage, either with a more realistic renderer or by using AI video models to turn one simulated drive into many photo-real versions of the same road (different lighting, weather, surroundings). |
