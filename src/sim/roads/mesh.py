@@ -747,6 +747,9 @@ def _bridge(terrain, built: BuiltNetwork, b: BuiltEdge, grid: _EdgeGrid, i0: int
         parts.append(_lit(inner[:-1], top_in[:-1], inner[1:], top_in[1:], CONCRETE))
         parts.append(_lit(top_in[:-1], top_out[:-1], top_in[1:], top_out[1:], CONCRETE))
         parts.append(_lit(top_out[:-1], bottom[:-1], top_out[1:], bottom[1:], CONCRETE))
+        # The wall's two ends, so it is not hollow seen from the road leading on.
+        for i in (0, -1):
+            parts.append(_lit([inner[i]], [top_in[i]], [outer[i]], [top_out[i]], CONCRETE))
         bottoms.append(bottom)
     parts.append(_lit(bottoms[0][:-1], bottoms[1][:-1], bottoms[0][1:], bottoms[1][1:], CONCRETE_DARK))
     # Abutment walls where the bridge meets the ground.

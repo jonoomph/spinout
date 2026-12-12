@@ -38,7 +38,7 @@ AHEAD = np.array([0.0, 0.7, 1.4, 2.1])   # seconds ahead others are expected at
 LIMIT_AHEAD = np.arange(0.0, 260.0, 10.0)   # metres ahead the speed limit is read at
 CROSSING_COS = math.cos(math.radians(35.0))
 NEAR_EGO = 150.0                      # metres within which a collision between others is acted out
-WALK, WAIT, CROSS, STAND = 0, 1, 2, 3
+WALK, WAIT, CROSS, STAND, IDLE = 0, 1, 2, 3, 4     # IDLE: stopping a while in the yard
 GRAVITY = 9.81
 
 
@@ -154,7 +154,7 @@ class Traffic:
         self.rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, 5501])
         self.seed = int(seed)
         self.paths: PathTable = build_paths(world, seed)
-        self.sidewalks: Optional[Sidewalks] = build_sidewalks(world)
+        self.sidewalks: Optional[Sidewalks] = build_sidewalks(world, seed)
         self.side = float(world.convention.side_sign)        # -1 where traffic keeps right
         self.width, self.height = float(world.terrain.width), float(world.terrain.height)
         self.time = 0.0
@@ -170,7 +170,16 @@ class Traffic:
                 count = max(count, 1)
         walkers = config.walkers
         if walkers is None:
-            walkers = 0 if self.sidewalks is None else int(round(config.density * min(56.0, self.sidewalks.total / 55.0)))
+            walks = self.sidewalks
+            if walks is None or config.density <= 0.0:
+                walkers = 0
+            elif town:
+                # A town with traffic always has people about.
+                walkers = max(int(round((0.3 + 0.7 * config.density) * min(80.0, walks.total / 45.0))), 16)
+            else:
+                # Out of town: people at home, and on what sidewalk there is.
+                homes, paved = int(walks.yard.sum()), float(np.sum((walks.hi - walks.lo)[~walks.yard]))
+                walkers = int(np.clip(round((0.4 + 0.4 * config.density) * (homes + paved / 30.0)), min(6, 2 * walks.count), 36))
         self._models(int(count), int(walkers), town)
         self._init_vehicles(int(count))
         self._init_walkers(int(walkers) if self.sidewalks is not None else 0)
@@ -182,7 +191,7 @@ class Traffic:
     def _models(self, vehicles: int, walkers: int, town: bool) -> None:
         rng = self.rng
         mix = dict(VEHICLE_MIX)
-        mix["bicycle"] = 0.05 if town else 0.015
+        mix["bicycle"] = 0.09 if town else 0.04
         if town:
             mix["semi"] *= 0.4
         kinds = list(mix)
@@ -196,7 +205,8 @@ class Traffic:
         self.walker_models: List[int] = []
         for k in range(min(walkers, self.config.walker_models)):
             seed = int(rng.integers(1 << 30))
-            if k % 6 == 5:
+            # One in four rides a bicycle, where there is paving to ride on.
+            if k % 4 == 3 and not bool(np.all(self.sidewalks.yard)):
                 spec, rider = random_cyclist(seed)
                 model = Model("cyclist", CYCLIST, spec.length, 0.6, 1.75, spec, (rider,), mass_kg=90.0)
             else:
@@ -359,6 +369,7 @@ class Traffic:
             self._drive(dt)
             self._poses()
         if self.wn:
+            self._gather()
             self._walk(dt)
         self.tick += 1
 
@@ -575,6 +586,8 @@ class Traffic:
         period = np.maximum(t["wander_period"], 1.0)
         drift = t["wander"] * (0.65 * np.sin(2.0 * math.pi * self.time / period + self.wander_phase[:, 0])
                                + 0.35 * np.sin(2.0 * math.pi * self.time / (0.37 * period) + self.wander_phase[:, 1]))
+        # A wide vehicle has little lane to drift in: a truck keeps to under half what a car does.
+        drift = drift * np.clip((1.5 - self.half_wid) / 0.6, 0.25, 1.0)
         target = self.lat_bias + drift * np.clip(v / 4.0, 0.0, 1.0) + self.swerve
         # After a crash it eases towards the kerb while it is still rolling.
         target = np.where(self.crashed > 0.0, self.pull, target)
@@ -612,7 +625,18 @@ class Traffic:
         run = np.maximum(np.hypot(paths.x[ahead] - paths.x[behind], paths.z[ahead] - paths.z[behind]), 0.5)
         self.pitch = -np.arctan2(paths.y[ahead] - paths.y[behind], run)
         self.roll = paths.roll[i]
+        # A long vehicle on a bend is a chord of it.  Stood square on the lane at
+        # its middle, a truck's corners swing a wheel's width over the line; laid
+        # from its front to its back, its middle cuts as far the other way.  So
+        # it takes the heading of the chord and stands halfway between the two.
+        fx_, fz_, _, _ = paths.sample(self.route, self.s + self.half_len)
+        bx_, bz_, _, _ = paths.sample(self.route, self.s - self.half_len)      # its own back, not a trailer's
+        span = np.hypot(fx_ - bx_, fz_ - bz_)
+        long = span > 3.0
+        yaw = np.where(long, np.arctan2(fx_ - bx_, fz_ - bz_), yaw)
         fx, fz = np.sin(yaw), np.cos(yaw)
+        x = np.where(long, 0.5 * (x + 0.5 * (fx_ + bx_)), x)
+        z = np.where(long, 0.5 * (z + 0.5 * (fz_ + bz_)), z)
         self.x = np.where(self.active, x - fz * self.lat, -1e6)
         self.z = np.where(self.active, z + fx * self.lat, -1e6)
         self.y, self.yaw = y, yaw
@@ -711,15 +735,69 @@ class Traffic:
                 self.wtop[i], self.wbottom[i] = _paint(rng, CAR_PAINTS)[1], fresh.top
             else:
                 self.wtop[i], self.wbottom[i] = fresh.top, fresh.bottom
+        paved = np.where(~walks.yard)[0] if n else np.zeros(0, dtype=np.int64)
         for i in np.where(self.wleader < 0)[0]:
-            k = int(rng.integers(walks.count))
+            # Bicycles keep to the paving; a yard is for the people who live there.
+            k = int(rng.choice(paved)) if self.wklass[i] == CYCLIST else int(rng.integers(walks.count))
             self.wstretch[i] = k
             self.ws[i] = rng.uniform(walks.lo[k], walks.hi[k])
             self.wdir[i] = rng.choice([-1.0, 1.0])
-            self.wacross[i] = walks.side[k] * (walks.half[k] + rng.uniform(2.1, 3.6))
+            self.wacross[i] = walks.across(k, rng)
             self.wspeed[i] = self.wtrait["pace"][i]
         if n:
             self._walk(0.0)
+
+    def _gather(self) -> None:
+        """Keep the people where the player is.
+
+        There are kilometres of places to walk and a few dozen people: spread
+        over all of them, the player would hardly meet one.  So people exist
+        round the player.  Whoever is left far behind is put down again
+        somewhere between 100 and 190 m away, more often ahead than behind;
+        nobody nearer than 230 m is ever moved, whether in sight or hidden by
+        a building, so the person who walked round a corner is still there.
+        """
+        self._gather_turn = getattr(self, "_gather_turn", 0) + 1
+        if self._gather_turn % 15:
+            return
+        rng, walks, ego = self.rng, self.sidewalks, self._ego
+        ex, ez = float(ego.position[0]), float(ego.position[2])
+        if ex < -1e5:
+            return
+        lead = self.wleader < 0
+        far = lead & (self.wstate == WALK) & (np.hypot(self.wx - ex, self.wz - ez) > 230.0)
+        if not far.any():
+            return
+        reach = np.hypot(walks.spot_x - ex, walks.spot_z - ez)
+        near = np.where((reach > 100.0) & (reach < 190.0))[0]
+        if not len(near):
+            return
+        yard = walks.yard[walks.spot_stretch[near]]
+        speed = float(np.hypot(ego.velocity[0], ego.velocity[2]))
+        ahead = (walks.spot_x[near] - ex) * ego.velocity[0] + (walks.spot_z[near] - ez) * ego.velocity[2] > 0.0
+        weight = np.where(ahead | (speed < 1.0), 4.0, 1.0)
+        lx, lz = self.wx[lead], self.wz[lead]
+        for i in np.where(far)[0][:8]:
+            fits = ~yard if self.wklass[i] == CYCLIST else np.ones(len(near), dtype=bool)
+            if not fits.any():
+                continue
+            for _ in range(3):
+                j = int(rng.choice(np.where(fits)[0], p=weight[fits] / weight[fits].sum()))
+                spot = int(near[j])
+                # Not a crowd in one place: two to a yard, three to a length of paving.
+                there = int((np.hypot(lx - walks.spot_x[spot], lz - walks.spot_z[spot]) < 18.0).sum())
+                if there < (2 if yard[j] else 3):
+                    break
+            else:
+                continue
+            k = int(walks.spot_stretch[spot])
+            self.wstretch[i] = k
+            self.ws[i] = float(np.clip(walks.spot_s[spot] + rng.uniform(-14.0, 14.0), walks.lo[k], walks.hi[k]))
+            self.wacross[i] = float(walks.across(k, rng))
+            self.wdir[i] = float(rng.choice([-1.0, 1.0]))
+            # Where they now are, for whoever is placed next.
+            lx = np.append(lx, walks.spot_x[spot])
+            lz = np.append(lz, walks.spot_z[spot])
 
     def _walk(self, dt: float) -> None:
         rng, walks, w = self.rng, self.sidewalks, self.wtrait
@@ -750,6 +828,10 @@ class Traffic:
                     self.events.append({"time": self.time, "kind": "jaywalk", "uid": int(self.wuid[i])})
             else:
                 self.wdir[i] = -self.wdir[i]
+                if walks.yard[k[i]] and rng.random() < 0.8:
+                    # At the door, or the end of the yard: stop a while before going back.
+                    self.wstate[i], self.wtimer[i] = IDLE, -float(rng.uniform(3.0, 25.0))
+        self.wstate = np.where(lead & (state == IDLE) & (self.wtimer >= 0.0), WALK, self.wstate)
         # Waiting: walk to the kerb, look, and go when there is a gap (or without looking).
         to_kerb = np.clip(self.wtarget - self.wacross, -w["pace"] * dt, w["pace"] * dt)
         self.wacross = np.where(waiting, self.wacross + to_kerb, self.wacross)
@@ -761,7 +843,7 @@ class Traffic:
                 other = int(walks.other[k[i]])
                 self.wstate[i] = CROSS
                 self.wrun[i] = rng.random() < w["runs"][i]
-                self.wtarget[i] = walks.side[other] * (walks.half[other] + rng.uniform(2.1, 3.6))
+                self.wtarget[i] = walks.across(other, rng)
                 if careless:
                     self.events.append({"time": self.time, "kind": "stepped_out", "uid": int(self.wuid[i])})
         # Crossing: now and then stop in the road, or think better of it and turn back.

@@ -35,7 +35,8 @@ class SplashConfig:
     """What the loading screen shows and for how long.
 
       min_duration: the least it is shown [s], so the car has arrived and settled
-      fade_out: how long it takes to go dark once the world is ready [s]
+      fade_out: how long it takes to go dark once it is time to start [s]
+      wait_for_key: once the world is ready, stay until a key or button is pressed
       people, cyclists: how many different figures are made to draw the crowd from
       busy: people entering per second, on average
       seed: fixes the car and the crowd (None: different every time)
@@ -43,8 +44,9 @@ class SplashConfig:
 
     min_duration: float = 5.5
     fade_out: float = 0.45
-    people: int = 9
-    cyclists: int = 3
+    wait_for_key: bool = True
+    people: int = 14
+    cyclists: int = 5
     busy: float = 0.9
     seed: Optional[int] = None
 
@@ -241,7 +243,12 @@ class Crowd:
         from src.sim.actors.vehicles import CAR_PAINTS, _paint
 
         rng = self.rng
-        k = int(rng.integers(len(self.models)))
+        # Nobody shares the screen with their double: only someone not already crossing comes in.
+        crossing = {p.mesh for p in self.passers}
+        free = [k for k in range(len(self.models)) if k not in crossing]
+        if not free:
+            return
+        k = free[int(rng.integers(len(free)))]
         model = self.models[k]
         person = model.people[0]
         cyclist = model.klass == CYCLIST
@@ -345,6 +352,16 @@ class Showroom:
         self.crowd = Crowd(self.crowd_models, rng, config.busy, self.edge)
         self.meshes: List[ActorMesh] = []
         self.gain = 1.0
+        self.prompt = None                  # "press any key", made when first wanted
+        self.prompt_time = 0.0
+
+    def _prompt(self):
+        size = max(16, int(self.size[1] * 0.03))
+        font = pygame.font.SysFont(None, size, bold=True)
+        surface = font.render("P R E S S   A N Y   K E Y   T O   B E G I N", True, (255, 255, 255)).convert_alpha()
+        texture = self.ctx.texture(surface.get_size(), 4, pygame.image.tobytes(surface, "RGBA", True))
+        texture.filter = (self.gl.LINEAR, self.gl.LINEAR)
+        return texture
 
     def _title(self):
         size = max(28, int(self.size[1] * 0.085))
@@ -383,7 +400,8 @@ class Showroom:
             self.flat["image"].value = 0
         self.quad_vao.render(self.gl.TRIANGLES)
 
-    def draw(self, progress: float) -> None:
+    def draw(self, progress: float, waiting: bool = False) -> None:
+        """Draw a frame; ``waiting`` puts "press any key" where the loading bar was."""
         gl, ctx = self.gl, self.ctx
         self.target.use()
         ctx.viewport = (0, 0, *self.size)
@@ -424,13 +442,24 @@ class Showroom:
         self._rect(w - margin - tw, margin, tw, th, (1.0, 1.0, 1.0, 1.0), self.title)
         # A hairline under the title fills as the world is built.
         bar_top = margin + th + int(0.012 * h)
+        if waiting:
+            # The bar gives way to the words, which breathe slowly.
+            if self.prompt is None:
+                self.prompt = self._prompt()
+            pw, ph = self.prompt.size
+            scale = min(1.0, tw / pw)
+            pw, ph = int(pw * scale), int(ph * scale)
+            glow = 0.55 + 0.45 * math.sin(2.4 * self.prompt_time)
+            rise = min(self.prompt_time / 0.6, 1.0)
+            self._rect(w - margin - pw, bar_top + int(0.004 * h), pw, ph, (1.0, 1.0, 1.0, glow * rise), self.prompt)
+            return
         self._rect(w - margin - tw, bar_top, tw, max(2, h // 400), (1.0, 1.0, 1.0, 0.16))
         self._rect(w - margin - tw, bar_top, tw * float(np.clip(progress, 0.0, 1.0)), max(2, h // 400), (1.0, 1.0, 1.0, 0.9))
 
     def release(self) -> None:
         if self.actors is not None:
             self.actors.release()
-        for item in (self.quad_vao, self.quad, self.flat, self.title, self.floor_vao, self.floor_vbo, self.floor,
+        for item in (self.quad_vao, self.quad, self.flat, self.title, self.prompt, self.floor_vao, self.floor_vbo, self.floor,
                      self.resolve, self.resolved,
                      *self.target.color_attachments, self.target.depth_attachment, self.target):
             try:
@@ -504,6 +533,7 @@ def run(screen: pygame.Surface, config: SplashConfig = SplashConfig(), env_cfg: 
     clock = pygame.time.Clock()
     shown = 0.0
     fading = None
+    waiting = pressed = False
     next_frame = 0.0
     while True:
         dt = min(clock.tick(60) / 1000.0, 0.05)
@@ -511,18 +541,26 @@ def run(screen: pygame.Surface, config: SplashConfig = SplashConfig(), env_cfg: 
             if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
                 pygame.quit()
                 raise SystemExit
+            if event.type in (pygame.KEYDOWN, pygame.MOUSEBUTTONDOWN, pygame.JOYBUTTONDOWN) and waiting:
+                pressed = True
         shown += dt
         ready = "env" in result or "error" in result
+        # Ready and settled: now it only waits to be told to begin.
+        waiting = ready and fading is None and shown >= config.min_duration and config.wait_for_key
+        if waiting:
+            room.prompt_time += dt
         # The bar keeps a little in hand for the renderer, which starts when this ends.
         target = 0.92 * (1.0 if ready else progress["target"])
         progress["value"] += (target - progress["value"]) * min(6.0 * dt, 1.0)
-        if ready and fading is None and (shown >= config.min_duration or "error" in result):
+        if ready and fading is None and ("error" in result or (
+                shown >= config.min_duration and (pressed or not config.wait_for_key))):
             fading = 0.0
+            waiting = False
         if fading is not None:
             fading += dt
             room.gain = max(0.0, 1.0 - fading / config.fade_out)
         room.step(dt)
-        room.draw(progress["value"])
+        room.draw(progress["value"], waiting)
         if frames is not None and shown >= next_frame:
             frames.append((shown, room.ctx.screen.read(components=3)))
             next_frame += 0.1

@@ -38,6 +38,9 @@ class RoadSpec:
       ditch_width / ditch_depth: the drainage ditch beside the road [m]
       speed_mph: posted limit before bends lower it
       one_way: all lanes run in the edge's own direction
+      sidewalk: width of a paved sidewalk beside the road [m], 0 for none (a
+        town's streets have theirs whatever this says)
+      sidewalk_side: 0 for both sides, +1 the left only, -1 the right only
       centre_turn_lane: an odd lane count has a shared turn lane in the middle
     """
 
@@ -52,6 +55,8 @@ class RoadSpec:
     ditch_depth: float = 0.5
     speed_mph: int = 45
     one_way: bool = False
+    sidewalk: float = 0.0
+    sidewalk_side: int = 0
 
     @property
     def half_road(self) -> float:

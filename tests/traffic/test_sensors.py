@@ -62,11 +62,14 @@ def _leader(traffic) -> int:
 def test_radar_tracks_a_vehicle_ahead_and_its_speed(env):
     traffic = env.traffic
     i = _leader(traffic)
-    _behind(env, i, 22.0 + traffic.half_len[i])
+    yaw = _behind(env, i, 22.0 + traffic.half_len[i])
     env.step(None, [])
     radar = Radar(env)
     scan = radar.read()
-    ahead = [t for t in scan.tracks if t.valid and t.kind == VEHICLE and abs(t.lat_dist) < 1.5]
+    # A gentle bend puts it a little to one side of straight ahead.
+    dx, dz = traffic.x[i] - env.car.body.pos[0], traffic.z[i] - env.car.body.pos[2]
+    aside = abs(dx * np.cos(yaw) - dz * np.sin(yaw))
+    ahead = [t for t in scan.tracks if t.valid and t.kind == VEHICLE and abs(abs(t.lat_dist) - aside) < 1.0]
     assert ahead, [(t.long_dist, t.lat_dist, t.kind) for t in scan.tracks if t.valid]
     track = min(ahead, key=lambda t: t.long_dist)
     # The radar sits on the hood, so it is nearer than the cars' middles are apart.

@@ -95,7 +95,7 @@ def test_trees_stand_clear_of_roads_and_buildings(template):
     instances = (world.buildings or {}).get("instances") or []
     if instances:
         centres = np.array([i.center for i in instances], dtype=float)
-        reach = np.array([0.5 * np.hypot(i.spec.width, i.spec.depth) for i in instances])
+        reach = np.array([0.5 * np.hypot(i.width, i.depth) for i in instances])
         dist, idx = cKDTree(centres).query(sites)
         assert (dist > reach[idx]).all()
     assert (sites > 0).all() and (sites[:, 0] < world.terrain.width).all() and (sites[:, 1] < world.terrain.height).all()
@@ -117,7 +117,7 @@ def test_tree_mesh_is_cheap_repeatable_and_part_of_the_world():
 def test_no_skyscrapers_outside_town():
     for template in ("country", "crossroad", "interchange"):
         world = build_world(np.random.default_rng(5), template)
-        kinds = {i.spec.type for i in (world.buildings or {}).get("instances") or []}
+        kinds = {i.kind for i in (world.buildings or {}).get("instances") or []}
         assert "skyscraper" not in kinds
 
 

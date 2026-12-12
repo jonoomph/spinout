@@ -460,6 +460,7 @@ void main() {
 
 fragment_shader_tex = '''
 #version 330
+#define BACK_SIGN 1.0
 in vec2 v_tex;
 in float dist;
 in vec3 v_pos;
@@ -498,6 +499,13 @@ void main() {
     if (s.a < 0.1) discard;
 
     float w = clamp(wetness, 0.0, 1.0);
+    // Seen from behind (its picture would read mirrored), a sign is bare metal:
+    // dull grey, a little streaked, with the outline of its face and nothing on it.
+    float handed = dFdx(v_tex.x) * dFdy(v_tex.y) - dFdy(v_tex.x) * dFdx(v_tex.y);
+    if (handed * BACK_SIGN > 0.0) {
+        float streak = fract(sin(floor(v_tex.x * 40.0) * 12.9898) * 43758.5453);
+        s.rgb = vec3(0.56, 0.57, 0.58) * (0.94 + 0.08 * streak) * (0.9 + 0.1 * v_tex.y);
+    }
     vec3 base = s.rgb * mix(1.0, 0.88, w);
 
     // simple lighting using a flat normal facing +Z

@@ -43,7 +43,6 @@ from .colors import (
     TERRAIN_DIRT_COLOR,
 )
 from .effects import SkidMarkSystem
-from .buildings import generate_buildings
 from .wind import WindSystem, WindSample
 from .control_api import DriverCommand, TelemetrySnapshot, VehicleState
 from .planner import PlannerPreviewer
@@ -1467,28 +1466,50 @@ class Environment:
                 self._furniture_buffers.append(vbo)
             lamps = furniture.lamp_vertices(self.time)
             if len(lamps):
+                # Lit lenses and street lamps shine by themselves (see lamps.py).
+                from .lamps import LampGlow
+
+                old_glow = getattr(self, "lamp_glow", None)
+                if old_glow is not None:
+                    old_glow.release()
+                self.lamp_glow = LampGlow(ctx, furniture.glow)
                 self.lamp_vbo = ctx.buffer(lamps.tobytes(), dynamic=True)
                 self.lamp_vao = ctx.vertex_array(
-                    self.render_ctx.prog, self.lamp_vbo, "in_vert", "in_color"
+                    self.lamp_glow.program, self.lamp_vbo, "in_vert", "in_color"
                 )
                 self._lamp_states = None
 
+        # Buildings: a few models, each drawn many times (see src/sim/buildings).
+        old = getattr(self, "building_renderer", None)
+        if old is not None:
+            old.release()
+        self.building_renderer = None
         building_data = getattr(self, "buildings", None)
-        if building_data and building_data.get("vertices") is not None:
-            verts = building_data["vertices"]
-            if isinstance(verts, np.ndarray) and len(verts):
-                self.building_vbo = self.render_ctx.ctx.buffer(verts.tobytes())
-                self.building_vao = self.render_ctx.ctx.vertex_array(
-                    self.render_ctx.prog_lit,
-                    [(self.building_vbo, "3f 3f 4f", "in_vert", "in_normal", "in_color")],
-                )
-                self.building_noise = float(building_data.get("noise_scale", 0.0))
-            else:
-                self.building_vao = None
-                self.building_noise = 0.0
-        else:
-            self.building_vao = None
-            self.building_noise = 0.0
+        if building_data and building_data.get("instances") and building_data.get("models"):
+            from .buildings import BuildingRenderer
+
+            self.building_renderer = BuildingRenderer(
+                self.render_ctx.ctx, building_data["models"], building_data["instances"])
+        # Bushes, hedges and flower beds round homes (see sim/plants.py).
+        old = getattr(self, "plant_renderer", None)
+        if old is not None:
+            old.release()
+        self.plant_renderer = None
+        plants = getattr(getattr(self, "world", None), "plants", None)
+        if plants and any(len(rows) for rows in plants.values()):
+            from .plants import PlantRenderer
+
+            self.plant_renderer = PlantRenderer(self.render_ctx.ctx, plants)
+        # Ponds (see sim/water.py).
+        old = getattr(self, "water_renderer", None)
+        if old is not None:
+            old.release()
+        self.water_renderer = None
+        ponds = getattr(getattr(self, "world", None), "ponds", None)
+        if ponds:
+            from .water import WaterRenderer
+
+            self.water_renderer = WaterRenderer(self.render_ctx.ctx, ponds)
 
         self.wheel_spin = [0.0] * 4
         self.font_small = pygame.font.SysFont(None, 24)
@@ -1633,9 +1654,26 @@ class Environment:
         if self.sign_post_vao is not None:
             self.render_ctx.render_signs(self.sign_post_vao, mvp)
         self.render_ctx.render_billboards(self._signs_in_view(), mvp)
-        if getattr(self, "building_vao", None) is not None:
-            self.render_ctx.render_lit_mesh(self.building_vao, mvp, noise_scale=getattr(self, "building_noise", 0.0))
+        buildings = getattr(self, "building_renderer", None)
+        if buildings is not None:
+            scene = self.render_ctx
+            scene._apply_common_uniforms(buildings.program)
+            # Windows light up as the sun goes down.
+            dusk = float(np.clip(1.0 - float(getattr(scene, "sun_intensity", 1.0)) / 0.35, 0.0, 1.0))
+            buildings.draw(mvp, {"lamps_on": dusk})
+        plants = getattr(self, "plant_renderer", None)
+        if plants is not None:
+            self.render_ctx._apply_common_uniforms(plants.program)
+            plants.draw(mvp)
         self._draw_traffic(mvp)
+        water = getattr(self, "water_renderer", None)
+        if water is not None and water.in_view(cam_pos, forward):
+            # After everything solid, so the picture it reflects is complete.
+            water.draw(mvp, self.render_ctx, (width, height), self.time)
+        if getattr(self, "lamp_vao", None) is not None and getattr(self, "lamp_glow", None) is not None:
+            scene = self.render_ctx
+            dark = float(np.clip(1.0 - float(getattr(scene, "sun_intensity", 1.0)) / 0.35, 0.0, 1.0))
+            self.lamp_glow.draw_halos(mvp, scene, dark)
 
         if not onboard:
             # The car: as wire with its tyres and shocks, or painted (B).

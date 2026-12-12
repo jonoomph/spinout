@@ -209,8 +209,38 @@ def _kerb_foot(grid: _EdgeGrid, b: BuiltEdge, s: float, side: float) -> float:
     return y if math.isfinite(y) else b.height_at(s)
 
 
-def _sidewalk(grid: _EdgeGrid, b: BuiltEdge, side: float, lo: float, hi: float) -> List[np.ndarray]:
+def sidewalk_stretches(built: BuiltNetwork, b: BuiltEdge) -> List[Tuple[float, float, float, float]]:
+    """Where ``b`` has a sidewalk: ``(side, from, to, width)`` of each stretch.
+
+    Every street of a town has one on both sides.  Elsewhere a road has one
+    if its spec says so, on the ground only: not on bridges or in tunnels.
+    """
+    spec = b.edge.spec
+    town = built.network.template == "town"
+    if not town and spec.sidewalk <= 0.0:
+        return []
+    out = []
+    for side in (-1.0, 1.0):
+        if not town and spec.sidewalk_side and side != float(spec.sidewalk_side):
+            continue
+        for lo, hi in open_stretches(built, b, side):
+            if town:
+                out.append((side, lo, hi, SIDEWALK_WIDTH))
+                continue
+            # Cut out bridges and tunnels, with a little room either end.
+            pieces = [(lo + 2.0, hi - 2.0)]
+            for span in b.edge.spans:
+                a, c = span.start_s - 4.0, span.end_s + 4.0
+                pieces = [q for p0, p1 in pieces for q in ((p0, min(p1, a)), (max(p0, c), p1))]
+            out += [(side, p0, p1, float(spec.sidewalk)) for p0, p1 in pieces if p1 - p0 > 25.0]
+    return out
+
+
+def _sidewalk(grid: _EdgeGrid, b: BuiltEdge, side: float, lo: float, hi: float,
+              width: float = SIDEWALK_WIDTH, ends: bool = False) -> List[np.ndarray]:
     """Kerb and paving along one side of a street between two stations.
+
+    ``ends`` closes the two ends of the slab, for one that stops in the open.
 
     The paving is a level slab at kerb height that follows the road, not the
     ground: the ground is graded to lie beneath it (see ``_grade_terrain``),
@@ -221,12 +251,16 @@ def _sidewalk(grid: _EdgeGrid, b: BuiltEdge, side: float, lo: float, hi: float) 
     stations = np.linspace(lo, hi, max(2, int(round((hi - lo) / SIDEWALK_STEP)) + 1))
     road = np.array([_kerb_foot(grid, b, float(s), side) for s in stations])
     near = edge.points_at(stations, side * half)
-    back = edge.points_at(stations, side * (half + SIDEWALK_WIDTH))
+    back = edge.points_at(stations, side * (half + width))
     gutter = np.column_stack([near[:, 0], road, near[:, 1]])
     kerb = np.column_stack([near[:, 0], road + KERB_HEIGHT, near[:, 1]])
-    far = np.column_stack([back[:, 0], road + KERB_HEIGHT + PAVING_FALL * SIDEWALK_WIDTH, back[:, 1]])
+    far = np.column_stack([back[:, 0], road + KERB_HEIGHT + PAVING_FALL * width, back[:, 1]])
     foot = far - np.array([0.0, BACK_WALL, 0.0])
-    return [_strip(gutter, kerb, KERB), _strip(kerb, far, PAVING), _strip(far, foot, KERB)]
+    parts = [_strip(gutter, kerb, KERB), _strip(kerb, far, PAVING), _strip(far, foot, KERB)]
+    if ends:
+        for i in (0, -1):
+            parts.append(_quad(gutter[i], kerb[i], far[i], foot[i], KERB))
+    return parts
 
 
 def _corner(terrain, built: BuiltNetwork, b: BuiltEdge, grids: Dict[int, _EdgeGrid], arc: dict) -> List[np.ndarray]:
@@ -359,6 +393,14 @@ def build_streetscape(terrain, built: BuiltNetwork, seed: int = 0,
                     _furnish(terrain, grid, b, side, lo, hi, rng, lit, glow, sites)
             for arc in _corner_arcs(built, b):
                 lit += _corner(terrain, built, b, grids, arc)
+    else:
+        # A plain sidewalk beside those country roads that have one.
+        for b in built.edges.values():
+            stretches = sidewalk_stretches(built, b)
+            if stretches:
+                grid = _EdgeGrid(b)
+                for side, lo, hi, width in stretches:
+                    lit += _sidewalk(grid, b, side, lo, hi, width, ends=True)
     lit_all = np.vstack(lit).astype("f4") if lit else np.zeros((0, 10), dtype="f4")
     if len(lit_all):
         good = np.isfinite(lit_all).all(axis=1).reshape(-1, 3).all(axis=1)
@@ -367,4 +409,4 @@ def build_streetscape(terrain, built: BuiltNetwork, seed: int = 0,
     return lit_all, glow_all
 
 
-__all__ = ["build_streetscape", "open_stretches", "street_lamp", "street_tree", "bench", "litter_bin"]
+__all__ = ["build_streetscape", "open_stretches", "sidewalk_stretches", "street_lamp", "street_tree", "bench", "litter_bin"]

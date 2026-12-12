@@ -20,6 +20,9 @@ TREE_BUDGET = 900          # most trees in one world
 ROAD_CLEAR = 7.0           # m kept between a trunk and the edge of any road
 BUILDING_CLEAR = 3.0
 EDGE_CLEAR = 4.0           # m from the edge of the map
+# Leaves that have turned: yellows, golds, oranges, reds and a brown.
+FALL = ((0.62, 0.50, 0.08), (0.70, 0.52, 0.10), (0.66, 0.34, 0.07), (0.60, 0.24, 0.06), (0.50, 0.12, 0.07),
+        (0.56, 0.42, 0.10), (0.42, 0.24, 0.10), (0.68, 0.44, 0.06))
 CONIFER = ((0.10, 0.30, 0.17), (0.08, 0.26, 0.16), (0.13, 0.33, 0.15))
 
 
@@ -40,7 +43,8 @@ def _templates() -> List[Tuple[np.ndarray, bool]]:
     return out
 
 
-def tree_sites(terrain, built: BuiltNetwork, buildings: Optional[dict], rng, budget: int = TREE_BUDGET) -> np.ndarray:
+def tree_sites(terrain, built: BuiltNetwork, buildings: Optional[dict], rng, budget: int = TREE_BUDGET,
+               ponds: Sequence = ()) -> np.ndarray:
     """Where trees stand: ``(n, 2)`` map positions, clear of roads and buildings."""
     width, height = terrain.width, terrain.height
     town = built.network.template == "town"
@@ -79,10 +83,14 @@ def tree_sites(terrain, built: BuiltNetwork, buildings: Optional[dict], rng, bud
     instances = (buildings or {}).get("instances") or []
     if instances and len(pts):
         at = np.array([inst.center for inst in instances], dtype=float)
-        size = np.array([0.5 * math.hypot(inst.spec.width, inst.spec.depth) + BUILDING_CLEAR for inst in instances])
+        size = np.array([0.5 * math.hypot(inst.width, inst.depth) + BUILDING_CLEAR for inst in instances])
         dist, idx = cKDTree(at).query(pts, k=min(4, len(at)))
         dist, idx = dist.reshape(len(pts), -1), idx.reshape(len(pts), -1)
         pts = pts[~(dist < size[idx]).any(axis=1)]
+    # None in the water, though they may stand on the bank.
+    for pond in ponds:
+        if len(pts):
+            pts = pts[np.hypot(pts[:, 0] - pond.x, pts[:, 1] - pond.z) > pond.radius * 1.3]
     # Trunks do not share a spot.
     if len(pts) > 1:
         pairs = cKDTree(pts).query_pairs(1.8, output_type="ndarray")
@@ -95,14 +103,23 @@ def tree_sites(terrain, built: BuiltNetwork, buildings: Optional[dict], rng, bud
     return pts
 
 
+def autumn_share(seed: int) -> float:
+    """The share of leafy plants that have turned: the season of a world.
+
+    Usually summer with the odd yellow tree, sometimes full autumn.
+    """
+    rng = np.random.default_rng(int(seed) + 6113)
+    return float(rng.choice([0.05, 0.12, 0.45, 0.8], p=[0.4, 0.25, 0.2, 0.15]))
+
+
 def build_trees(terrain, built: BuiltNetwork, buildings: Optional[dict] = None, seed: int = 0,
-                budget: int = TREE_BUDGET, sites_out: Optional[list] = None) -> np.ndarray:
+                budget: int = TREE_BUDGET, sites_out: Optional[list] = None, ponds: Sequence = ()) -> np.ndarray:
     """Every tree of a world as ``x y z nx ny nz r g b a`` triangles.
 
     ``sites_out``, if given, collects where each stands as ``("tree", x, y, z)``.
     """
     rng = np.random.default_rng(int(seed) + 4409)
-    sites = tree_sites(terrain, built, buildings, rng, budget)
+    sites = tree_sites(terrain, built, buildings, rng, budget, ponds)
     if not len(sites):
         return np.zeros((0, 10), dtype="f4")
     ground = np.array([float(terrain._height_from_grid(float(x), float(z))) for x, z in sites]) - 0.2
@@ -111,6 +128,7 @@ def build_trees(terrain, built: BuiltNetwork, buildings: Optional[dict] = None, 
     templates = _templates()
     # Woods lean one way or the other: mostly leafy, or mostly conifer.
     conifer_share = float(rng.choice([0.15, 0.3, 0.7]))
+    autumn = autumn_share(seed)
     kind = np.where(rng.random(len(sites)) < conifer_share, rng.integers(3, 5, len(sites)), rng.integers(0, 3, len(sites)))
     spread = rng.uniform(1.6, 3.2, len(sites))
     tall = rng.uniform(3.0, 6.5, len(sites))
@@ -124,6 +142,13 @@ def build_trees(terrain, built: BuiltNetwork, buildings: Optional[dict] = None, 
         n, m = len(chosen), len(shape)
         palette = np.array(CONIFER if conifer else LEAVES)
         leaf = palette[rng.integers(len(palette), size=n)] * tint[chosen, None]
+        if not conifer:
+            # Leafy trees that have turned: a few in any wood, most of them in autumn.
+            turned = rng.random(n) < autumn
+            fall = np.array(FALL)[rng.integers(len(FALL), size=n)] * rng.uniform(0.85, 1.1, (n, 1))
+            # Some are only part way there.
+            part = rng.uniform(0.55, 1.0, (n, 1))
+            leaf = np.where(turned[:, None], leaf * (1.0 - part) + fall * part, leaf)
         w = spread[chosen] * (0.62 if conifer else 1.0)
         h = tall[chosen] * (1.25 if conifer else 1.0) / 1.8
         cos, sin = np.cos(turn[chosen])[:, None], np.sin(turn[chosen])[:, None]
@@ -144,4 +169,4 @@ def build_trees(terrain, built: BuiltNetwork, buildings: Optional[dict] = None, 
     return np.vstack(parts)
 
 
-__all__ = ["build_trees", "tree_sites", "TREE_BUDGET"]
+__all__ = ["autumn_share", "build_trees", "tree_sites", "TREE_BUDGET"]

@@ -488,7 +488,8 @@ def _grade_terrain(terrain, built: Dict[int, BuiltEdge], beside: float = 0.0) ->
         max_drop = math.tan(float(np.max(np.abs(b.pitch)))) * spec.half_road
         bed = max(spec.road_height, max_drop + cfg.GRADE_MIN_BED)
         formation = (b.surface_y - bed)[on_ground]
-        flat = spec.half_width + cell_diag + beside
+        # Level ground for a sidewalk, where the road has one outside a town.
+        flat = spec.half_width + cell_diag + max(beside, spec.sidewalk + 0.5 if spec.sidewalk > 0.0 else 0.0)
         reach = flat + cfg.GRADE_BLEND_MAX
         dist, idx = cKDTree(centers).query(points, distance_upper_bound=reach)
         near = np.isfinite(dist)

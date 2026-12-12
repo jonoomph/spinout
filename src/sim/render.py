@@ -174,10 +174,13 @@ class RenderContext:
         self.sky_vao = self.ctx.vertex_array(self.prog_sky, self.sky_vbo, 'in_vert', index_buffer=self.sky_ibo)
 
     def update_view(self):
+        # Rows, as in utils.compute_mvp.  (They were once written as columns, which is
+        # the turn undone: the sky swung the wrong way whenever the camera turned or
+        # pitched, and showed what was behind the car when it faced east or west.)
         self.view = np.eye(4, dtype='f4')
-        self.view[:3, 0] = self.camera_right
-        self.view[:3, 1] = self.camera_up
-        self.view[:3, 2] = -self.camera_forward
+        self.view[0, :3] = self.camera_right
+        self.view[1, :3] = self.camera_up
+        self.view[2, :3] = -self.camera_forward
         self.view[:3, 3] = -np.dot(self.camera_right, self.camera_pos), -np.dot(self.camera_up, self.camera_pos), np.dot(self.camera_forward, self.camera_pos)
         self.view_rot = self.view.copy()
         self.view_rot[:3, 3] = 0.0

@@ -64,11 +64,8 @@ class Obstacles:
         boxes, posts, kinds = [], [], []
         if buildings is None and world is not None:
             buildings = world.buildings
-        for inst in (buildings or {}).get("instances", []):
-            spec = inst.spec
-            top = inst.base_height + spec.foundation + spec.floors * spec.floor_height + spec.roof_height
-            boxes.append((inst.center[0], inst.center[1], inst.rotation, 0.5 * spec.depth, 0.5 * spec.width,
-                          inst.base_height - 3.0, top))
+        for b in (buildings or {}).get("instances", []):
+            boxes.append((b.center[0], b.center[1], b.rotation, 0.5 * b.depth, 0.5 * b.width, b.base_height - 3.0, b.top))
         if world is not None:
             for sign in world.furniture.signs:
                 x, y, z = sign.position

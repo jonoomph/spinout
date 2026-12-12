@@ -9,7 +9,7 @@ always gives the same world.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -44,6 +44,10 @@ class World:
     # Things standing by the road that a car can hit: ``(kind, x, y, z)`` of each foot,
     # kind one of lamp, tree, bench, bin.  Signs and signal poles are in ``furniture``.
     sites: List[tuple] = field(default_factory=list)
+    # Bushes, hedges and flower beds round homes: ``{shape: instance rows}`` (see sim/plants.py).
+    plants: Dict[str, np.ndarray] = field(default_factory=dict)
+    # Ponds dug in the low ground (see sim/water.py).
+    ponds: List = field(default_factory=list)
     _meshes: Optional[Dict[str, np.ndarray]] = field(default=None, repr=False)
 
     def road_vertices(self) -> Dict[str, np.ndarray]:
@@ -174,6 +178,51 @@ class World:
         return views
 
 
+def _lay_sidewalks(network: RoadNetwork) -> None:
+    """Give some two and three lane roads outside a town a sidewalk.
+
+    Decided from the network itself, with a generator of its own, so the same
+    network always gets the same sidewalks and nothing else about it moves.
+    """
+    if network.template == "town":
+        return
+    rng = np.random.default_rng([int(network.total_length() * 10.0) & 0x7FFFFFFF, len(network.edges), 2203])
+    # Some places have hardly any, some have them on most roads.
+    share = float(rng.choice([0.2, 0.45, 0.75]))
+    for key in sorted(network.edges):
+        edge = network.edges[key]
+        spec = edge.spec
+        draw = rng.random(3)
+        if spec.road_class in ("highway", "ramp") or spec.lanes > 3 or draw[0] > share:
+            continue
+        edge.spec = replace(spec, sidewalk=float(1.8 + 0.8 * draw[1]), sidewalk_side=int(0 if draw[2] < 0.45 else (1 if draw[2] < 0.72 else -1)))
+
+
+def _plant(terrain, built: BuiltNetwork, buildings: Dict, seed: int) -> Dict[str, np.ndarray]:
+    """Bushes, hedges and flower beds round the homes, clear of roads and paving."""
+    from scipy.spatial import cKDTree
+
+    from ..plants import plant_buildings
+    from .assemble import TOWN_SIDEWALK
+    from .scenery import autumn_share
+
+    town = built.network.template == "town"
+    points, reach = [], []
+    for b in built.edges.values():
+        spec = b.edge.spec
+        points.append(b.centers[::2])
+        reach.append(np.full(len(b.centers[::2]), spec.half_width + (TOWN_SIDEWALK if town else spec.sidewalk + 1.0) + 0.6))
+    points, reach = np.vstack(points), np.concatenate(reach)
+    tree = cKDTree(points)
+
+    def clear(x: float, z: float) -> bool:
+        dist, idx = tree.query((x, z))
+        return bool(dist > reach[idx])
+
+    rng = np.random.default_rng(int(seed) + 9151)
+    return plant_buildings(terrain, buildings.get("instances", []), rng, clear, town=town, autumn=autumn_share(seed))
+
+
 def build_world(
     rng,
     template: Optional[str] = None,
@@ -201,6 +250,7 @@ def build_world(
             wear = (float(rng.uniform(0.05, 0.15)), float(rng.uniform(0.02, 0.08)))
         else:
             wear = (float(rng.uniform(0.05, 0.20)), float(rng.uniform(0.02, 0.08)))
+    _lay_sidewalks(network)
     built = build_network(terrain, network, road_friction=road_friction, road_type=road_type, wear=wear)
     terrain.hole_mask = tunnel_holes(terrain, built)
     network.closures = plan_closures(network, convention)
@@ -218,8 +268,14 @@ def build_world(
         from ..buildings import generate_network_buildings
 
         world.buildings = generate_network_buildings(terrain, built, rng)
+        world.plants = _plant(terrain, built, world.buildings, world.look_seed)
+    # Ponds go where nothing else is, after the buildings and before the trees.
+    from ..water import dig_ponds
+
+    world.ponds = dig_ponds(terrain, built, world.buildings, np.random.default_rng(world.look_seed + 3301))
     world.streetscape = np.concatenate(
-        [world.streetscape, build_trees(terrain, built, world.buildings, world.look_seed, sites_out=world.sites)]
+        [world.streetscape,
+         build_trees(terrain, built, world.buildings, world.look_seed, sites_out=world.sites, ponds=world.ponds)]
     )
     return world
 

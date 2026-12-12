@@ -16,6 +16,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Tuple
 
+import math
+
 import numpy as np
 
 from ..roads.route import build_route
@@ -119,12 +121,16 @@ def build_paths(world, seed: int, per_start: int = 2) -> PathTable:
 
 @dataclass
 class Sidewalks:
-    """The sidewalks of a town as flat arrays, one sample every metre of each street.
+    """Where people walk, as flat arrays with one sample every metre of each line.
 
     Stretch ``k`` runs along one side of a street from ``lo[k]`` to ``hi[k]``
     (stations of the street); ``other[k]`` is the stretch across the street
     from it (-1 for none).  A point of it is the street's centre plus
-    ``side * (half + d)`` to the left, ``d`` metres in from the kerb.
+    ``side * (half + d)`` to the left, ``d`` metres in from the kerb, and
+    people keep between ``inner[k]`` and ``outer[k]`` of that.
+
+    A ``yard`` stretch is not beside a street at all: it is a path round a
+    home, where the people who live there come and go.
     """
 
     cx: np.ndarray
@@ -139,6 +145,24 @@ class Sidewalks:
     lo: np.ndarray
     hi: np.ndarray
     other: np.ndarray
+    inner: np.ndarray
+    outer: np.ndarray
+    yard: np.ndarray                # per stretch: a path round a home
+    # Places to put someone down: one in the middle of each yard, one every 30 m of paving.
+    spot_stretch: np.ndarray = None
+    spot_s: np.ndarray = None
+    spot_x: np.ndarray = None
+    spot_z: np.ndarray = None
+
+    def __post_init__(self) -> None:
+        stretch, at = [], []
+        for k in range(self.count):
+            n = 1 if self.yard[k] else max(1, int((self.hi[k] - self.lo[k]) / 30.0))
+            stretch += [k] * n
+            at += list(self.lo[k] + (self.hi[k] - self.lo[k]) * (np.arange(n) + 0.5) / n)
+        self.spot_stretch, self.spot_s = np.asarray(stretch, dtype=np.int64), np.asarray(at)
+        k = self.spot_stretch
+        self.spot_x, self.spot_z, _, _ = self.point(k, self.spot_s, self.side[k] * (self.half[k] + 0.5 * (self.inner[k] + self.outer[k])))
 
     @property
     def count(self) -> int:
@@ -147,6 +171,10 @@ class Sidewalks:
     @property
     def total(self) -> float:
         return float(np.sum(self.hi - self.lo))
+
+    def across(self, stretch, rng) -> np.ndarray:
+        """Somewhere across the width of ``stretch`` to walk, as metres left of the street's centre."""
+        return self.side[stretch] * (self.half[stretch] + rng.uniform(self.inner[stretch], self.outer[stretch]))
 
     def point(self, stretch: np.ndarray, s: np.ndarray, across: np.ndarray):
         """World ``x, z`` and the street's direction ``dx, dz`` at station ``s``, ``across`` metres left of centre."""
@@ -161,25 +189,103 @@ class Sidewalks:
 
     def height(self, stretch: np.ndarray, s: np.ndarray, across: np.ndarray) -> np.ndarray:
         """Height of what is underfoot: the paving beyond the kerbs, the road between them."""
-        i = (self.base[stretch] + np.floor(s)).astype(np.int64)
+        whole = np.floor(s)
+        i = (self.base[stretch] + whole).astype(np.int64)
+        f = s - whole
         half = self.half[stretch]
-        kerb = np.where(across > 0.0, self.kerb_y[i, 1], self.kerb_y[i, 0])
+        col = (np.asarray(across) > 0.0).astype(np.int64)
+        kerb = (1.0 - f) * self.kerb_y[i, col] + f * self.kerb_y[i + 1, col]
+        road = (1.0 - f) * self.road_y[i] + f * self.road_y[i + 1]
         on_road = np.abs(across) < half
-        crown = self.road_y[i] + (kerb - 0.14 - self.road_y[i]) * np.clip(np.abs(across) / half, 0.0, 1.0)
+        crown = road + (kerb - 0.14 - road) * np.clip(np.abs(across) / np.maximum(half, 1e-6), 0.0, 1.0)
         return np.where(on_road, crown, kerb + 0.012 * (np.abs(across) - half))
 
 
-def build_sidewalks(world) -> Optional[Sidewalks]:
-    """The sidewalks of ``world``, or None where it has none (anywhere but a town)."""
-    from ..roads.streetscape import KERB_HEIGHT, open_stretches
+YARD_HOMES = {"house": 0.9, "farmhouse": 1.0, "shack": 0.7, "small": 0.5, "apartment": 0.6, "barn": 0.35, "store": 0.5}
+
+
+def _yard_paths(world, rng) -> List[np.ndarray]:
+    """Paths round homes, each ``(n, 3)`` points a metre apart: out of the door, across the yard, round the side."""
+    from scipy.spatial import cKDTree
+
+    built, terrain = world.built, world.terrain
+    buildings = (getattr(world, "buildings", None) or {}).get("instances", [])
+    if not buildings:
+        return []
+    points, reach = [], []
+    for b in built.edges.values():
+        pts = b.centers[::2]
+        points.append(pts)
+        reach.append(np.full(len(pts), b.edge.spec.half_width + b.edge.spec.sidewalk + 1.2))
+    tree, reach = cKDTree(np.vstack(points)), np.concatenate(reach)
+
+    def free(x: float, z: float, own) -> bool:
+        if not (3.0 < x < terrain.width - 3.0 and 3.0 < z < terrain.height - 3.0):
+            return False
+        dist, idx = tree.query((x, z))
+        if dist < reach[idx]:
+            return False
+        for o in buildings:
+            if o is own or abs(o.center[0] - x) + abs(o.center[1] - z) > o.width + o.depth:
+                continue
+            c, s = math.cos(o.rotation), math.sin(o.rotation)
+            dx, dz = x - o.center[0], z - o.center[1]
+            if abs(dx * c - dz * s) < 0.5 * o.width + 0.9 and abs(dx * s + dz * c) < 0.5 * o.depth + 0.9:
+                return False
+        return True
+
+    out = []
+    for b in buildings:
+        if rng.random() > YARD_HOMES.get(b.kind, 0.0):
+            continue
+        hw, hd = 0.5 * b.width, 0.5 * b.depth
+        door = b.door * b.width
+        front = hd + getattr(b, "porch", 0.0) + 0.9
+        out_by = front + float(rng.uniform(2.5, 7.0))
+        turn = float(rng.choice([-1.0, 1.0]))
+        side = turn * (hw + float(rng.uniform(2.0, 5.0)))
+        corners = [(door, front), (door, out_by), (side, out_by), (side, -hd * float(rng.uniform(-0.2, 1.0)))]
+        if rng.random() < 0.4:
+            corners.append((side, -hd - float(rng.uniform(2.0, 6.0))))
+            corners.append((-turn * hw * float(rng.uniform(0.0, 1.0)), corners[-1][1]))
+        corners = corners[: int(rng.integers(3, len(corners) + 1))]
+        c, s = math.cos(b.rotation), math.sin(b.rotation)
+        path = []
+        for (x0, z0), (x1, z1) in zip(corners, corners[1:]):
+            n = max(1, int(round(math.hypot(x1 - x0, z1 - z0))))
+            for t in np.arange(n) / n:
+                lx, lz = x0 + (x1 - x0) * t, z0 + (z1 - z0) * t
+                path.append((b.center[0] + lx * c + lz * s, b.center[1] - lx * s + lz * c))
+        keep = []
+        for x, z in path:
+            if not free(x, z, b):
+                break
+            y = float(terrain._height_from_grid(x, z))
+            if not math.isfinite(y):
+                break
+            keep.append((x, y, z))
+        if len(keep) >= 7:
+            out.append(np.asarray(keep))
+    return out
+
+
+def build_sidewalks(world, seed: int = 0) -> Optional[Sidewalks]:
+    """Where people walk in ``world``, or None where there is nowhere.
+
+    The sidewalks of a town's streets and of those country roads that have
+    one, and, outside a town, paths round the homes.
+    """
+    from ..roads.streetscape import KERB_HEIGHT, sidewalk_stretches
 
     built = world.built
-    if built.network.template != "town":
-        return None
+    town = built.network.template == "town"
     cols = {name: [] for name in ("cx", "cz", "left_x", "left_z", "road_y")}
-    kerbs, base, side, half, lo, hi, edge_of = [], [], [], [], [], [], []
+    kerbs, base, side, half, lo, hi, edge_of, inner, outer, yard = [], [], [], [], [], [], [], [], [], []
     at = 0
     for b in built.edges.values():
+        stretches = sidewalk_stretches(built, b)
+        if not stretches:
+            continue
         edge = b.edge
         s = np.arange(0.0, np.floor(edge.length) + 1.0 + 1e-9, 1.0)
         centre = edge.points_at(s, 0.0)
@@ -191,24 +297,41 @@ def build_sidewalks(world) -> Optional[Sidewalks]:
                              ("left_z", left[:, 1]), ("road_y", np.interp(s, b.s, b.surface_y))):
             cols[name].append(np.append(values, values[-1]))
         kerbs.append(np.vstack([kerb, kerb[-1:]]))
-        for sign in (-1.0, 1.0):
-            for a, c in open_stretches(built, b, sign):
-                a, c = a + 1.5, min(c, float(s[-1])) - 1.5
-                if c - a > 12.0:
-                    base.append(at); side.append(sign); half.append(hw); lo.append(a); hi.append(c)
-                    edge_of.append(edge.id)
+        for sign, a, c, width in stretches:
+            a, c = a + 1.5, min(c, float(s[-1])) - 1.5
+            if c - a > 12.0:
+                base.append(at); side.append(sign); half.append(hw); lo.append(a); hi.append(c)
+                edge_of.append(edge.id); yard.append(False)
+                # A town's paving is wide and people keep to the middle of it.
+                inner.append(2.1 if town else 0.45); outer.append(3.6 if town else max(width - 0.45, 0.6))
         at += len(s) + 1
+    if not town:
+        rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, 7703])
+        for path in _yard_paths(world, rng):
+            n = len(path)
+            ahead = np.gradient(path[:, [0, 2]], axis=0)
+            ahead /= np.maximum(np.linalg.norm(ahead, axis=1, keepdims=True), 1e-9)
+            for name, values in (("cx", path[:, 0]), ("cz", path[:, 2]), ("left_x", -ahead[:, 1]),
+                                 ("left_z", ahead[:, 0]), ("road_y", path[:, 1])):
+                cols[name].append(np.append(values, values[-1]))
+            kerbs.append(np.repeat(np.append(path[:, 1], path[-1, 1])[:, None], 2, axis=1))
+            base.append(at); side.append(1.0); half.append(0.0); lo.append(0.2); hi.append(n - 1.2)
+            edge_of.append(-1); yard.append(True); inner.append(-0.3); outer.append(0.3)
+            at += n + 1
     if not base:
         return None
     lo, hi, side, edge_of = np.asarray(lo), np.asarray(hi), np.asarray(side), np.asarray(edge_of)
     other = np.full(len(lo), -1, dtype=np.int64)
     for k in range(len(lo)):
+        if edge_of[k] < 0:
+            continue
         across = np.where((edge_of == edge_of[k]) & (side == -side[k]) & (lo < hi[k] - 6.0) & (hi > lo[k] + 6.0))[0]
         if len(across):
             other[k] = across[np.argmax(np.minimum(hi[across], hi[k]) - np.maximum(lo[across], lo[k]))]
     return Sidewalks(
         **{name: np.concatenate(values) for name, values in cols.items()}, kerb_y=np.vstack(kerbs),
         base=np.asarray(base, dtype=np.int64), side=side, half=np.asarray(half), lo=lo, hi=hi, other=other,
+        inner=np.asarray(inner), outer=np.asarray(outer), yard=np.asarray(yard, dtype=bool),
     )
 
 

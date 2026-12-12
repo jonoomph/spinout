@@ -66,7 +66,7 @@ python -m src.game
 
 Press `S` in the demo to toggle self-driving, or `O` to engage openpilot (see [Driving with openpilot](#driving-with-openpilot)).
 
-While the world is being built a loading screen plays: a car picked at random rolls out of the dark and settles on its springs, mirrored in a black floor, as people walk, run and cycle past in front of it. It is a different car and a different crowd every time.
+While the world is being built a loading screen plays: a car picked at random rolls out of the dark and settles on its springs, mirrored in a black floor, as people walk, run and cycle past in front of it. It is a different car and a different crowd every time, and no two people on screen are the same. When the world is ready it keeps playing until you press a key.
 
 ## For Developers
 
@@ -139,6 +139,18 @@ See them all on one page, with moving walk, run and pedalling cycles:
 python -m tools.actor_review --out debug/actor_review.html
 ```
 
+## Buildings
+
+Houses, flats, small offices, shops, towers, shacks, farmhouses, barns and sheds. A scene makes about thirty low-poly shapes (8 to 80 triangles each) and stands every building from them, each with its own width, depth, height, wall (plaster, brick, siding, planks, metal sheet, concrete, glass, stone), roof, colours, windows and door. A whole town of 350 buildings is about 10,000 triangles, drawn instanced.
+
+Nothing is modelled on a wall: windows, doors, shopfronts and bricks are drawn by the shader from where on the wall a pixel is, so they keep their size on a building of any size and there are no layers to flicker. Windows light up at night.
+
+To look at a scene's worth: `python -m tools.building_review` writes `debug/building_review.html`.
+
+Round the homes stand bushes, hedges, conifers and flower beds (`src/sim/plants.py`): four shapes of at most 36 triangles, drawn instanced, each plant with its own size, green, flowers and outline. Leafy trees and bushes turn yellow, orange and red, a few in most worlds and most of them in an autumn one.
+
+Low ground away from roads and buildings holds ponds (`src/sim/water.py`). A shallow bowl is dug for each, so nothing is flooded, and the water mirrors the sky, hills, trees and houses by looking them up in the picture already drawn: one copy of the screen while a pond is in view. Towns have none. The water is only looked at: a car can drive through it as through any dip.
+
 ## Traffic
 
 Other road users are switched on with one setting. The game picks at random each time, from empty roads to a busy town, well or badly driven.
@@ -156,7 +168,8 @@ env.traffic.events      # what went wrong out there: ran_red_light, phantom_brak
 
 - **How it moves.** Traffic has no physics. Each vehicle follows a route of its own through the same lanes, turns, stop lines and speed limits the player's car is given, and holds only a position along it, a speed and a sideways offset. Your car keeps its full physics at 300 Hz; traffic moves once per frame.
 - **Drivers.** They keep a gap to whatever is ahead (other traffic, your car, a person in the road), slow for bends and lower limits, give way to what crosses their path, and cruise within 10 mph of the limit. Each has its own traits, so some tailgate, roll or run stop signs, run red lights, weave when drunk, miss things while looking away, or brake for nothing. One that cannot stop in time brakes hard and swerves.
-- **People.** In towns they walk the sidewalks alone or in groups, wait for a gap and cross, sometimes without looking, sometimes running, sometimes stopping in the road. Some ride bicycles on the sidewalk; others ride in the road with the traffic.
+- **People.** In towns they walk the sidewalks alone or in groups, wait for a gap and cross, sometimes without looking, sometimes running, sometimes stopping in the road. Some ride bicycles on the sidewalk; others ride in the road with the traffic. Outside towns some two and three lane roads have a sidewalk of their own, and people come and go round the homes: out of the door, across the yard, stopping a while.
+- **People are where you are.** There are far more places to walk than people, so whoever is left more than 230 m behind is put down again 100 to 190 m away, mostly ahead. Nobody nearer than that is ever moved, in sight or not.
 - **Crashes.** The drive ends (`reason` is `"crash"`) when your car touches anything, and the penalty is added to the cost of that step: a person or cyclist 1000, a vehicle 400, a building 300, a tree 250, a lamp post or signal pole 200, a sign 100, a bench or bin 60 (driving costs 1 a second). Change them with `"crash_penalties": {"sign": 20}`, or switch the check off with `"collisions": False`.
 - **Traffic hitting traffic.** Far from your car nothing happens and they sort themselves out. Within 150 m the two brake to a stop and ease part of the way to the kerb, where they stand for half a minute.
 - **Drawing.** A world makes at most 26 different meshes and repaints them for each vehicle and person. Every pose (wheels turning, a walking and a running stride, pedalling) is stored on the graphics card, so a frame costs one small buffer and one draw call per mesh. The cameras, radar and lidar all see the same traffic.
