@@ -1592,7 +1592,7 @@ class Environment:
         self._draw_hud()
         paused = self.__dict__.get("_paused_overlay")
         if paused is not None:
-            self.render_ctx.render_overlay(paused)
+            self.render_ctx.render_overlay(paused, upload=self.__dict__.get("_pause_fresh", True))
         pygame.display.flip()
 
     def _ranging_overlay(self) -> np.ndarray:
@@ -1800,7 +1800,14 @@ class Environment:
         surf = getattr(self, "_pause_surf", None)
         if surf is None or surf.get_size() != size:
             surf = self._pause_surf = pygame.Surface(size, pygame.SRCALPHA)
-        draw_pause(surf, stats if stats is not None else self.stats(), **text)
+            self._pause_key = None
+        # The card is drawn and sent to the graphics card again only when what it shows changes.
+        rows = stats if stats is not None else self.stats()
+        key = (tuple(rows), tuple(sorted((k, repr(v)) for k, v in text.items())))
+        self._pause_fresh = key != self.__dict__.get("_pause_key")
+        if self._pause_fresh:
+            draw_pause(surf, rows, **text)
+            self._pause_key = key
         overlay = getattr(self.render_ctx, "render_overlay", None)
         self._paused_overlay = surf if overlay is not None else None
         self._render(0.0)

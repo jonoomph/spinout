@@ -16,6 +16,7 @@ import pygame
 from src import splash
 from src.controllers.pid import PIDDriveController
 from src.sim.control_api import DriverCommand
+from src.sim.pause import ENDED_ACTIONS
 from src.sim.controls import (
     get_controls,
     has_joystick,
@@ -195,7 +196,7 @@ def main() -> None:
                     elif event.type == pygame.KEYDOWN and event.key in start_over:
                         again = True
                 if not done and not again:
-                    env.show_paused(title=title, hint="Esc  exit        Enter  start over")
+                    env.show_paused(title=title, actions=ENDED_ACTIONS, alert=info.get("reason") == "crash")
                     clock.tick(30)
             if again:
                 restart()

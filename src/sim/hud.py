@@ -154,6 +154,17 @@ def _text(font: pygame.font.Font, text: str, colour) -> pygame.Surface:
     return font.render(text, True, colour)
 
 
+def keycap(label: str, font: pygame.font.Font, u: float) -> pygame.Surface:
+    """A key as it looks on a keyboard: the label on a small raised, rounded cap."""
+    text = _text(font, label, INK)
+    h = int(font.get_height() * 1.45)
+    w = max(h, text.get_width() + int(10 * u))
+    lip = max(1, int(u))
+    cap = _round_rect((w, h), 5 * u, KEYCAP, KEYCAP_EDGE, bottom=lip)
+    cap.blit(text, ((w - text.get_width()) // 2, (h - lip - text.get_height()) // 2))
+    return cap
+
+
 def heading_label(deg: Optional[float]) -> str:
     if deg is None:
         return ""
@@ -270,13 +281,7 @@ class Hud:
         return surf
 
     def _keycap(self, label: str, font: pygame.font.Font) -> pygame.Surface:
-        u = self.u
-        text = _text(font, label, INK)
-        h = int(font.get_height() * 1.45)
-        w = max(h, text.get_width() + int(10 * u))
-        cap = _round_rect((w, h), 5 * u, KEYCAP, KEYCAP_EDGE, bottom=max(1, int(u)))
-        cap.blit(text, ((w - text.get_width()) // 2, (h - max(1, int(u)) - text.get_height()) // 2))
-        return cap
+        return keycap(label, font, self.u)
 
     def _chip(self, parts: Sequence[pygame.Surface]) -> pygame.Surface:
         u = self.u
@@ -497,4 +502,4 @@ def _merge(rects: List[pygame.Rect]) -> List[pygame.Rect]:
     return out
 
 
-__all__ = ["Hud", "HudInfo", "KEYS", "heading_label"]
+__all__ = ["Hud", "HudInfo", "KEYS", "heading_label", "keycap"]
