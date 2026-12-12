@@ -1451,9 +1451,11 @@ class Environment:
 
         self._set_status(0.8, "Building meshes...")
 
-        if not pygame.display.get_init():
-            pygame.display.init()
         from . import window
+
+        if not pygame.display.get_init():
+            window.prefer_native_display()
+            pygame.display.init()
 
         if pygame.display.get_surface():
             # The window's own size: the display surface keeps the size it was made at.

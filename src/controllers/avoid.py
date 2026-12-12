@@ -46,6 +46,9 @@ class AvoidGains:
         keeps its line, as a driver does for a car close by in its own lane [m]
       oncoming_settle: how long the need must last before the car moves (one
         moment's wobble is not a car over the line) [s]
+      lat_accel: how sharply the line bends over from the car to make room [m/s^2]
+      people_ease_speed: the line eases away from people only above this speed;
+        slower, the car holds its lane and creeps, as a driver does in a crowd [m/s]
     """
 
     car_half: float = 0.92
@@ -56,6 +59,8 @@ class AvoidGains:
     rate: float = 1.5
     back_rate: float = 0.7
     hold: float = 1.0
+    lat_accel: float = 1.0
+    people_ease_speed: float = 4.0
     pass_speed: float = 9.0
     people_band: float = 4.5
     people_margin: float = 1.2
@@ -68,6 +73,7 @@ class AvoidGains:
 
 
 _PEOPLE = (5, 6)
+_VEHICLE = 4
 
 
 class Evader:
@@ -78,11 +84,14 @@ class Evader:
         self.shift = 0.0            # where the line is now, metres left of the road's own line
         self._quiet = 0.0
         self._oncoming_for = 0.0       # how long oncoming traffic has wanted room
+        self._people_for = 0.0         # and people beside the path
+        self.target = 0.0
         self.reason = ""
 
     def reset(self) -> None:
         self.shift, self._quiet, self.reason = 0.0, 0.0, ""
-        self._oncoming_for = 0.0
+        self.target = 0.0           # where the line is going, which it reaches as a bend from the car
+        self._oncoming_for = self._people_for = 0.0
 
     def step(self, seen, v: float, side: float, dt: float) -> Tuple[float, Optional[float]]:
         """Move the line for this control period.
@@ -101,6 +110,7 @@ class Evader:
         cap: Optional[float] = None
         reason = ""
         oncoming_near = False
+        crowded = False      # someone where easing towards the middle would take the car
         if seen is None or not len(seen[0]):
             self._oncoming_for = 0.0
         else:
@@ -128,7 +138,9 @@ class Evader:
             person = np.isin(kind, _PEOPLE) & (ahead < max(30.0, 4.0 * v)) & (np.abs(left) < g.people_band)
             for i in np.where(person)[0]:
                 need = float(g.car_half + g.people_margin - abs(left[i]))
-                if need > 0.0 and out[i] <= 0.0:
+                # Beside the car's path only: someone in it is stopped for or gone
+                # round (yielding.py, around.py), not eased away from.
+                if need > 0.0 and out[i] <= 0.0 and abs(left[i]) >= g.car_half:
                     # On the car's own side: ease towards the middle, as far as it may.
                     cross = max(cross, min(need, g.max_cross))
                 # The gap there will be, with the line where it is now.
@@ -139,6 +151,12 @@ class Evader:
                     want_decel = -min((v * v - limit * limit) / (2.0 * room), g.people_decel)
                     if cap is None or want_decel < cap:
                         cap, reason = want_decel, "easing off for someone beside the road"
+            if cross > 0.0:
+                # Over towards the middle only where that side is clear: with
+                # anyone on it too (a crowd across the road) the car keeps to
+                # its lane and creeps, giving way to what is in front of it.
+                there = (kind != _VEHICLE) & (ahead > -2.0) & (ahead < max(30.0, 4.0 * v))
+                crowded = bool(np.any(there & (out > -g.car_half) & (np.abs(left) < g.people_band)))
         want = 0.0
         if own > 0.0:
             want = side * min(own, g.max_shift)
@@ -150,8 +168,12 @@ class Evader:
             if cross > 0.0:
                 cap = min(cap if cap is not None else 0.0, -2.5)        # boxed in on both sides
         elif cross > 0.0:
-            if cross <= g.max_cross and not oncoming_near:
-                want, reason = -side * cross, "giving someone room"
+            ease = cross <= g.max_cross and not oncoming_near and not crowded and v > g.people_ease_speed
+            self._people_for = self._people_for + dt if ease else 0.0
+            if ease:
+                # Once it has lasted a moment: one glimpse is not worth moving for.
+                if self._people_for >= g.oncoming_settle or abs(self.shift) > 0.05:
+                    want, reason = -side * cross, "giving someone room"
             elif v > 5.0:
                 cap, reason = min(cap if cap is not None else 0.0, -2.0), "slowing to pass someone"
         # Over promptly, back unhurriedly, and not back at all until it has been clear a moment.
@@ -162,8 +184,12 @@ class Evader:
             self._quiet += dt
         if abs(want) >= abs(held) or want * held < 0.0:
             self.shift = held + float(np.clip(want - held, -g.rate * dt, g.rate * dt))
+            self.target = want
         elif self._quiet > g.hold or abs(want) > 1e-3:
             self.shift = held + float(np.clip(want - held, -g.back_rate * dt, g.back_rate * dt))
+            self.target = want
+        else:
+            self.target = held
         self.reason = reason if (abs(self.shift) > 0.05 or cap is not None) else ""
         return self.shift, cap
 

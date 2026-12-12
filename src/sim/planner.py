@@ -57,9 +57,12 @@ class PlannerPreviewer:
         self.merge_limits = MergeLimits()
         self._merge: MergePath | None = None
         self._merge_start_s: float = 0.0
-        # The driving line moved bodily sideways, metres left of the road line:
-        # set by a controller making room for something (see controllers/avoid.py).
+        # The driving line moved bodily sideways, metres left of the road line.
+        # Nothing sets it now: room made for oncoming traffic and people is a
+        # bend from the car (``room``), as everything else is.
         self.line_shift: float = 0.0
+        #: The line eased over to make room (``src.controllers.avoid``).
+        self.room: Nudge | None = None
         # A move into the next lane and back (to pass a slow car), laid along
         # the road: set by a controller (see controllers/overtake.py).
         self.lane_move: LaneMove | None = None
@@ -108,6 +111,7 @@ class PlannerPreviewer:
         self._merge = None
         self.lane_move = None
         self.nudge = None
+        self.room = None
         self._build_speed_route()
 
     # ------------------------------------------------------------------
@@ -279,22 +283,22 @@ class PlannerPreviewer:
     def merge_at(self, s_value: float) -> Tuple[float, float, float]:
         """``(offset, slope, curvature)`` of the driving line relative to the road at ``s``.
 
-        The merge back to the road line plus any lane move or nudge under way.
+        The merge back to the road line plus any lane move, nudge or room under way.
         """
         if self._merge is None:
             base = (0.0, 0.0, 0.0)
         else:
             base = self._merge.sample(s_value - self._merge_start_s)
-        for move in (self.lane_move, self.nudge):
+        for move in (self.lane_move, self.nudge, self.room):
             if move is not None:
                 o, sl, k = move.sample(s_value)
                 base = (base[0] + o, base[1] + sl, base[2] + k)
         return base
 
     def lane_move_at(self, s_value: float) -> float:
-        """Offset of the lane move and nudge alone at ``s`` [m, left-positive]."""
+        """Offset of the lane move, nudge and room alone at ``s`` [m, left-positive]."""
         out = 0.0
-        for move in (self.lane_move, self.nudge):
+        for move in (self.lane_move, self.nudge, self.room):
             if move is not None:
                 out += move.sample(s_value)[0]
         return out
@@ -302,6 +306,10 @@ class PlannerPreviewer:
     def nudge_at(self, s_value: float) -> float:
         """Offset of the nudge alone at ``s`` [m, left-positive]."""
         return 0.0 if self.nudge is None else self.nudge.sample(s_value)[0]
+
+    def room_at(self, s_value: float) -> float:
+        """Offset of the room made alone at ``s`` [m, left-positive]."""
+        return 0.0 if self.room is None else self.room.sample(s_value)[0]
 
     def driving_line_points(
         self, s_from: float, s_to: float, step: float = 1.0
@@ -342,7 +350,7 @@ class PlannerPreviewer:
             norm[weak] = 1.0
         tan = tan / norm[:, None]
         nx, nz = -tan[:, 1], tan[:, 0]
-        if self._merge is None and self.lane_move is None and self.nudge is None:
+        if self._merge is None and self.lane_move is None and self.nudge is None and self.room is None:
             off = np.zeros(len(sv))
         else:
             off = np.array([self.merge_at(s)[0] for s in stations], dtype=float)

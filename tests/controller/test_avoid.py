@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from src.controllers.avoid import AvoidGains, Evader
 from src.sim.planner import PlannerPreviewer
@@ -94,9 +95,9 @@ def test_goes_round_someone_at_the_edge_of_the_lane_only_if_nothing_is_coming():
 def test_eases_off_for_someone_walking_along_the_shoulder():
     walker = (60.0, -1.85, 1.4, 5)                       # near side at the edge of the road on the car's side
     evader = Evader()
-    cap = _run(evader, _seen(walker), v=24.0, seconds=0.3)
+    cap = _run(evader, _seen(walker), v=24.0, seconds=0.6)
     assert cap is not None and cap < 0.0 and evader.reason
-    # And moves away from them towards the middle where it can.
+    # And, once they have been there a moment, moves away from them towards the middle where it can.
     assert evader.shift > 0.0
     # Further off, it slows less; far enough, not at all.
     caps = []
@@ -151,3 +152,40 @@ def test_a_glimpse_or_a_close_car_in_its_own_lane_does_not_move_it():
     evader.step(_seen((40.0, 0.0, -12.0, 4)), 12.0, RIGHT, 0.1)
     _run(evader, None, seconds=1.0)
     assert evader.shift == 0.0 and evader.reason == ""
+
+
+def test_holds_its_lane_creeping_through_a_crowd():
+    # Someone beside the path on the car's side, others across the middle: no easing over.
+    crowd = _seen((6.0, -1.3, 0.0, 5), (8.0, 1.5, 0.0, 5), (9.0, 3.4, 0.0, 5))
+    evader = Evader()
+    _run(evader, crowd, v=1.0, seconds=3.0)
+    assert evader.shift == 0.0 and evader.target == 0.0
+    # Someone standing in the path is stopped for, not eased away from.
+    evader = Evader()
+    _run(evader, _seen((9.0, 0.0, 0.0, 5)), v=12.0, seconds=3.0)
+    assert evader.shift == 0.0
+
+
+def test_room_is_made_as_a_bend_from_the_car_not_a_slide():
+    """The line stays on the car and curves over ahead of it (see PIDDriveController._shift_line)."""
+    from types import SimpleNamespace
+
+    from src.controllers.pid import PIDDriveController
+
+    planner = SimpleNamespace(_last_projection=(100.0, 0.0, 0.0), room=None, line_shift=0.0)
+    planner.room_at = lambda s: 0.0 if planner.room is None else planner.room.sample(s)[0]
+    pid = PIDDriveController()
+    pid._env = SimpleNamespace(_planner=planner)
+    pid._shift_line(1.2, v=15.0)
+    assert planner.line_shift == 0.0
+    assert planner.room_at(100.0) == pytest.approx(0.0)              # still under the car
+    assert planner.room_at(100.0 + planner.room.length) == pytest.approx(1.2)
+    # A small change of mind keeps the bend; going back is a bend from where the car is.
+    room = planner.room
+    pid._shift_line(1.25, v=15.0)
+    assert planner.room is room
+    planner._last_projection = (110.0, 0.0, 0.0)
+    here = planner.room_at(110.0)
+    pid._shift_line(0.0, v=15.0)
+    assert planner.room_at(110.0) == pytest.approx(here)
+    assert planner.room_at(110.0 + planner.room.length) == pytest.approx(0.0)

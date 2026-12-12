@@ -108,8 +108,10 @@ class Around:
         near = (ahead + along > 0.0) & (ahead - along < g.reach)
         # Vehicles are kept clear of but never gone round: one standing in the
         # road is queueing, turning or waiting its turn, and is followed.
-        consider = near & standing
-        trigger = consider & ~vehicles
+        # People on the move are not gone round either, but a way round must
+        # be clear of them too: through a crowd the car keeps to its lane.
+        consider = near & (standing | people)
+        trigger = near & standing & ~vehicles
         when = np.maximum(ahead, 0.0) / max(v, 1.0)
         if emergency:
             # Where each will be when the car gets there.
@@ -132,6 +134,10 @@ class Around:
         if not trigger.any():
             return self._settle(s, v, None)
         gap = np.abs(offsets[:, None] - lateral[None, idx]) - users.across[None, idx] - g.car_half
+        if not emergency:
+            # Where those on the move will be when the car gets there, too.
+            then = base[idx] + users.cross[idx] * when[idx]
+            gap = np.minimum(gap, np.abs(offsets[:, None] - then[None, :]) - users.across[None, idx] - g.car_half)
         if emergency:
             # Half a second either way: they may hurry or hang back.
             for dt in (-0.5, 0.5):

@@ -16,6 +16,7 @@ from .yielding import YieldGains, Yielder
 from .longitudinal import SpeedController, SpeedGains
 from .overtake import PassGains, Passer, RouteAhead
 from src.sim.blindspot import blind_spot
+from src.sim.lane_move import Nudge, nudge_length
 from src.sim.control_api import DriverCommand, TelemetrySnapshot
 
 # Feedforward lead time.  The car's yaw response lags the steering input by a
@@ -574,7 +575,7 @@ class PIDDriveController(PIDSteeringController):
         want = planner._speed_limit_at(s) * float(planner.comfort.limit_factor)
         seen = blind_spot(env)
         move = self.passer.step(s=s, v=telemetry.state.v_ego, want=want, lead=self.lead,
-                                seen=self.leads.seen, road=self._road, line_shift=planner.line_shift, dt=dt,
+                                seen=self.leads.seen, road=self._road, line_shift=planner.room_at(s), dt=dt,
                                 blindspot=(seen.left, seen.right))
         planner.lane_move = move
         side = ""
@@ -618,10 +619,31 @@ class PIDDriveController(PIDSteeringController):
         self._give_way(stops)
         return cap
 
-    def _shift_line(self, shift: float) -> None:
+    def _shift_line(self, target: float, v: float = 0.0) -> None:
+        """Make room: the line bends over from the car towards ``target`` (left of the road's line).
+
+        As a driver eases over: the line stays on the car and curves to the
+        new place ahead of it, rather than sliding over bodily.
+        """
         planner = getattr(getattr(self, "_env", None), "_planner", None)
-        if planner is not None:
-            planner.line_shift = float(shift)
+        if planner is None:
+            return
+        planner.line_shift = 0.0
+        if planner._last_projection is None:
+            planner.room = None
+            return
+        s = float(planner._last_projection[0])
+        here = planner.room_at(s)
+        room = planner.room
+        aim = room.offset if room is not None else 0.0
+        if abs(target) < 1e-3 and abs(here) < 0.02 and (room is None or s >= room.start_s + room.length):
+            planner.room = None
+            return
+        if abs(target - aim) < 0.15:
+            return
+        length = nudge_length(target - here, v, self.evader.gains.lat_accel)
+        planner.room = Nudge(start_s=s, start_offset=here, offset=float(target), length=length,
+                             back_s=math.inf, back_length=1.0)
 
     def step(self, telemetry: TelemetrySnapshot, manual: DriverCommand) -> DriverCommand:
         command = super().step(telemetry, manual)
@@ -633,8 +655,8 @@ class PIDDriveController(PIDSteeringController):
         # line moves over and the steering above follows it from the next step.
         world = getattr(self._env, "world", None)
         side = float(getattr(getattr(world, "convention", None), "side_sign", -1.0))
-        shift, room = self.evader.step(self.leads.seen, telemetry.state.v_ego, side, dt)
-        self._shift_line(shift)
+        _, room = self.evader.step(self.leads.seen, telemetry.state.v_ego, side, dt)
+        self._shift_line(self.evader.target, telemetry.state.v_ego)
         self._pass(telemetry, dt)
         brake_now = self._yield(telemetry)
         self._go_round(telemetry, side, emergency=brake_now is not None)

@@ -35,16 +35,10 @@ DEFAULT_GAME_ENV_CFG = {
 
 
 def _prefer_native_display() -> None:
-    """Under Wayland, open the window natively rather than through XWayland.
+    """Open the window natively under Wayland, on the GPU (see ``window.prefer_native_display``)."""
+    from src.sim.window import prefer_native_display
 
-    Through XWayland the window can be given a software OpenGL renderer
-    (llvmpipe), which draws on the CPU at a few frames a second.  SDL falls
-    back to X11 by itself where Wayland is not available.
-    """
-    if os.environ.get("SDL_VIDEODRIVER"):
-        return
-    if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland":
-        os.environ["SDL_VIDEODRIVER"] = "wayland,x11"
+    prefer_native_display()
 
 
 def _start_openpilot():

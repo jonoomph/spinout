@@ -13,6 +13,7 @@ by tests and tools) nothing here changes anything.
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import pygame
@@ -22,6 +23,21 @@ WINDOWED_SHARE = 0.8
 
 
 _held = []     # the one Window object, kept for as long as the program runs
+
+
+def prefer_native_display() -> None:
+    """Under Wayland, open windows natively rather than through XWayland.
+
+    Through XWayland the window can be given a software OpenGL renderer
+    (llvmpipe), which draws on the CPU at a few frames a second.  SDL falls
+    back to X11 by itself where Wayland is not available.  Call it before the
+    display is opened: the game does, and so does every Environment that
+    opens a window of its own (watched tests and tools).
+    """
+    if os.environ.get("SDL_VIDEODRIVER") or pygame.display.get_init():
+        return
+    if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        os.environ["SDL_VIDEODRIVER"] = "wayland,x11"
 
 
 def _window():
@@ -85,4 +101,4 @@ def toggle() -> bool:
     return _state["fullscreen"]
 
 
-__all__ = ["apply", "is_fullscreen", "size", "toggle"]
+__all__ = ["apply", "is_fullscreen", "prefer_native_display", "size", "toggle"]
