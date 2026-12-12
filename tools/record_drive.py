@@ -7,13 +7,17 @@ writes, at 20 frames a second:
     OUT/road/000000.jpg ...   road camera (40 degrees)
     OUT/wide/000000.jpg ...   wide camera (120 degrees)
     OUT/frames.npz            one row per frame: time, accelerometer, gyroscope,
-                              velocity, position, bearing_deg, speed,
-                              steering_angle_deg, path, path_speed, lane_lines,
-                              road_edges; with --radar and --lidar also
-                              radar_tracks and lidar_ranges
+                              velocity, position, axes, intent,
+                              intent_distance, bearing_deg, speed,
+                              steering_angle_deg, path, path_speed, plan_path,
+                              plan_speed, lane_lines, road_edges; with --radar
+                              and --lidar also radar_tracks and lidar_ranges
     OUT/meta.json             camera matrices and the label grids
 
-The car drives itself along the route.  No window is opened.  See
+The car drives itself along the route.  No window is opened.  ``path`` and
+``path_speed`` are where the car really went over the next 10 s (filled in
+once the drive is over, NaN past its end); ``plan_path`` and ``plan_speed``
+are what the planner meant to do.  See
 ``src/sim/device.py`` for what each value means.
 """
 
@@ -36,7 +40,7 @@ def record(world: str, seed: int, seconds: float, out: Path, scale: float = 0.25
     from PIL import Image
 
     from src.controllers.pid import PIDDriveController
-    from src.sim.device import Device, T_IDXS, X_IDXS
+    from src.sim.device import Device, DriveLog, INTENTS, T_IDXS, X_IDXS
     from src.sim.environment import Environment
 
     pygame.init()
@@ -58,21 +62,21 @@ def record(world: str, seed: int, seconds: float, out: Path, scale: float = 0.25
     out = Path(out)
     (out / "road").mkdir(parents=True, exist_ok=True)
     (out / "wide").mkdir(parents=True, exist_ok=True)
-    rows: list[dict] = []
+    log = DriveLog()
     period = 1.0 / fps
     while env.time < seconds:
         env.step(None, [])
-        if env.time + 1e-9 < len(rows) * period:
+        if env.time + 1e-9 < len(log) * period:
             continue
         frame = device.read(image_scale=scale)
-        name = f"{len(rows):06d}.jpg"
+        name = f"{len(log):06d}.jpg"
         Image.fromarray(frame.road_image).save(out / "road" / name, quality=quality)
         Image.fromarray(frame.wide_image).save(out / "wide" / name, quality=quality)
-        rows.append(frame.arrays())
-    np.savez_compressed(out / "frames.npz", **{key: np.stack([row[key] for row in rows]) for key in rows[0]})
+        log.add(frame.arrays())
+    np.savez_compressed(out / "frames.npz", **log.arrays())
     road, wide = device.config.road_camera.scaled(scale), device.config.wide_camera.scaled(scale)
     meta = {
-        "world": world, "seed": seed, "fps": fps, "frames": len(rows),
+        "world": world, "seed": seed, "fps": fps, "frames": len(log),
         "frame": "x forward, y right, z down, metres, origin at the device",
         "mount_height_m": device.mount_height,
         "steer_ratio": device.config.steer_ratio,
@@ -81,6 +85,11 @@ def record(world: str, seed: int, seconds: float, out: Path, scale: float = 0.25
         "wide_camera": {"width": wide.width, "height": wide.height, "fov_deg": wide.fov_deg,
                         "intrinsics": wide.intrinsics.tolist()},
         "path_seconds_ahead": T_IDXS.tolist(),
+        "path": "where the device really was T s later (NaN past the end of the drive)",
+        "plan_path": "where the planner meant the device to be T s later",
+        "axes": "device forward, right, up as world x, y, z rows",
+        "intent": list(INTENTS),
+        "intent_distance": "metres until the intent begins, 0 while under way, NaN for none",
         "lines_metres_ahead": X_IDXS.tolist(),
         "lane_lines": ["left far", "left near", "right near", "right far"],
         "road_edges": ["left", "right"],
@@ -92,7 +101,7 @@ def record(world: str, seed: int, seconds: float, out: Path, scale: float = 0.25
                          "elevation_deg": device.lidar.elevation_deg.tolist(),
                          "max_range": device.lidar.config.max_range}
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
-    return len(rows)
+    return len(log)
 
 
 def main() -> None:

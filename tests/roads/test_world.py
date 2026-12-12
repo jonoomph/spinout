@@ -290,3 +290,50 @@ def test_route_turns_evenly_from_point_to_point(template):
     open_road = (np.abs(mean) < 0.02)[1:]
     # Nearly everywhere, one point turns as much as the next.
     assert np.percentile(np.abs(np.diff(turn))[open_road], 95) < 0.001
+
+
+@pytest.mark.parametrize("template", ["crossroad", "interchange", "town"])
+def test_lane_changes_only_happen_for_a_reason(template):
+    for seed in range(6):
+        route = world_for(template, seed).route
+        for change in route.lane_changes:
+            # Into the lane for a turn or an exit, or out of a lane shut ahead:
+            # never a move a camera could not explain.
+            assert change["reason"] in ("turn", "exit", "closure"), (seed, change)
+            assert change["side"] in ("left", "right") and change["end_s"] > change["s"]
+
+
+@pytest.mark.parametrize("template", ["crossroad", "interchange", "town"])
+def test_route_intent_names_the_maneuver_ahead(template):
+    seen = set()
+    for seed in range(4):
+        route = world_for(template, seed).route
+        for maneuver in route.maneuvers:
+            if maneuver["kind"] not in ("left", "right"):
+                continue
+            assert maneuver["end_s"] > maneuver["s"]
+            # Through the turn itself, the intent is that turn.
+            name, distance = route.intent_at(0.5 * (maneuver["s"] + maneuver["end_s"]))
+            assert name == "turn_" + maneuver["kind"] and distance == 0.0, (seed, maneuver)
+            seen.add(name)
+        for maneuver in route.maneuvers:
+            if maneuver["kind"] in ("exit", "merge"):
+                name, _ = route.intent_at(maneuver["s"] + 1.0)
+                assert name == "keep_" + maneuver["side"]
+                seen.add(name)
+        # Past every maneuver there is nothing left to do.
+        assert route.intent_at(route.length + 1.0)[0] == "none"
+    assert seen
+
+
+def test_exits_keep_to_the_kerb_side_in_either_convention():
+    for convention, kerb in ((None, "right"), (UK, "left")):
+        found = False
+        for seed in range(6):
+            world = world_for("interchange", seed) if convention is None else build_world(
+                np.random.default_rng(seed), "interchange", convention=convention, buildings=False)
+            for maneuver in world.route.maneuvers:
+                if maneuver["kind"] == "exit":
+                    assert maneuver["side"] == kerb
+                    found = True
+        assert found, convention

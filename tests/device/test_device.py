@@ -10,7 +10,7 @@ import pytest
 
 from src.controllers.pid import PIDDriveController
 from src.sim.control_api import DriverCommand
-from src.sim.device import CameraSpec, Device, PLAN_POINTS, T_IDXS, X_IDXS, sample_ahead, to_device_frame
+from src.sim.device import CameraSpec, Device, DriveLog, PLAN_POINTS, T_IDXS, X_IDXS, sample_ahead, to_device_frame
 from src.sim.environment import Environment
 
 
@@ -183,17 +183,19 @@ def test_command_turns_acceleration_and_wheel_angle_into_controls():
 # -- labels ------------------------------------------------------------------
 
 
-def test_future_path_is_where_the_car_then_goes():
+def test_plan_path_is_where_the_car_then_goes():
     env = _env("crossroad", 4)
     device = Device(env)
     _run(env, 12.0)
     frame = device.read(images=False)
     position, forward, right, up = device.pose()
     assert frame.speed > 5.0
-    # It starts under the device and runs forward.
-    assert np.abs(frame.path[0]).max() < 0.4
-    assert np.all(np.diff(frame.path[:, 0]) > -1e-6) and frame.path[-1, 0] > 30.0
-    assert frame.path_speed[0] == pytest.approx(frame.speed, abs=1.0)
+    # Read live, the frame cannot know where the car really goes.
+    assert np.isnan(frame.path).all() and np.isnan(frame.path_speed).all()
+    # The plan starts under the device and runs forward.
+    assert np.abs(frame.plan_path[0]).max() < 0.4
+    assert np.all(np.diff(frame.plan_path[:, 0]) > -1e-6) and frame.plan_path[-1, 0] > 30.0
+    assert frame.plan_speed[0] == pytest.approx(frame.speed, abs=1.0)
     # Drive on, and compare where the device really was at each of those times.
     checked = 0
     for k, t in enumerate(T_IDXS):
@@ -203,9 +205,43 @@ def test_future_path_is_where_the_car_then_goes():
             env.step(None)
         actual = to_device_frame(device.pose()[0], position, forward, right, up)
         allowed = 0.5 + 0.06 * np.linalg.norm(actual)
-        assert np.linalg.norm(actual - frame.path[k]) < allowed, (k, t, actual, frame.path[k])
+        assert np.linalg.norm(actual - frame.plan_path[k]) < allowed, (k, t, actual, frame.plan_path[k])
         checked += 1
     assert checked >= 20
+
+
+def test_drive_log_labels_each_frame_with_where_the_device_went():
+    env = _env("crossroad", 4)
+    device = Device(env)
+    _run(env, 8.0)
+    log = DriveLog()
+    poses = []
+    while env.time < 22.0:
+        env.step(None)
+        if env.time + 1e-9 >= 8.0 + 0.05 * len(log):
+            log.add(device.read(images=False).arrays())
+            poses.append(device.pose())
+    rows = log.arrays()
+    n = len(log)
+    assert rows["path"].shape == (n, 33, 3) and rows["path_speed"].shape == (n, 33)
+    # Frame 0: each point is the device's later position seen from frame 0.
+    position, forward, right, up = poses[0]
+    checked = 0
+    for k, t in enumerate(T_IDXS):
+        j = int(np.argmin(np.abs(rows["time"] - rows["time"][0] - t)))
+        if abs(rows["time"][j] - rows["time"][0] - t) > 2e-3:
+            continue
+        checked += 1
+        actual = to_device_frame(poses[j][0], position, forward, right, up)
+        assert np.allclose(rows["path"][0, k], actual, atol=0.05), (k, rows["path"][0, k], actual)
+    assert checked >= 2
+    assert np.abs(rows["path"][0, 0]).max() < 1e-6
+    assert rows["path_speed"][0, 0] == pytest.approx(rows["speed"][0], abs=1e-4)
+    # The last frame has no future to label.
+    assert np.isnan(rows["path"][-1, 1:]).all()
+    # With no traffic the car keeps to its plan: label and plan agree closely.
+    gap = np.linalg.norm(rows["path"][0, :20] - rows["plan_path"][0, :20], axis=1)
+    assert np.nanmax(gap) < 2.0
 
 
 def test_lane_lines_lie_either_side_of_the_car_on_the_road():
@@ -254,6 +290,8 @@ def test_frame_arrays_are_ready_to_save():
     _run(env, 1.0)
     arrays = Device(env).read(images=False).arrays()
     assert arrays["path"].shape == (33, 3) and arrays["lane_lines"].shape == (4, 33, 2)
+    assert arrays["plan_path"].shape == (33, 3) and arrays["axes"].shape == (3, 3)
+    assert arrays["intent"].shape == (7,) and arrays["intent"].sum() == 1.0
     assert arrays["road_edges"].shape == (2, 33, 2) and arrays["accelerometer"].shape == (3,)
     assert all(isinstance(v, (np.ndarray, np.generic)) for v in arrays.values())
 

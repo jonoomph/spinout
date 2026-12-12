@@ -5,6 +5,10 @@ clear.  On a narrow road that means meeting an oncoming car with the outside
 wheels off the pavement, as the traffic itself does; if a second car follows
 the first the line simply stays over until both have gone by.  Where moving
 over cannot make room, the car slows, to a stop if it must.
+
+People and cyclists near the road get more: wider room where the car can
+give it, and a speed that drops the closer they are, as a driver eases off
+for someone walking along the shoulder.
 """
 
 from __future__ import annotations
@@ -28,6 +32,12 @@ class AvoidGains:
       rate / back_rate: how fast the line moves over and returns [m/s]
       hold: how long it stays over after the last thing has gone by [s]
       pass_speed: speed for squeezing by with the line moved over [m/s]
+      people_band: how far either side of the line a person or cyclist is
+        reason to take care [m]
+      people_margin: air wanted between the car and a person or cyclist [m]
+      people_gap / people_pass: passing speed, over the person's own, for
+        each clear gap between the car's side and them [m] -> [m/s]
+      people_decel: firmest braking asked for to be at that speed in time [m/s^2]
     """
 
     car_half: float = 0.92
@@ -39,10 +49,16 @@ class AvoidGains:
     back_rate: float = 0.7
     hold: float = 1.0
     pass_speed: float = 9.0
+    people_band: float = 4.5
+    people_margin: float = 1.2
+    people_gap: Tuple[float, ...] = (0.3, 1.0, 2.0, 3.0)
+    people_pass: Tuple[float, ...] = (3.0, 6.0, 10.0, 14.0)
+    people_decel: float = 2.5
 
 
 # Half-widths taken for what the radar reports: vehicles, people, cyclists.
 _HALF = {4: 1.0, 5: 0.35, 6: 0.4}
+_PEOPLE = (5, 6)
 
 
 class Evader:
@@ -98,6 +114,21 @@ class Evader:
                         own, reason = need, "going round something in the lane"
                 elif need > cross:
                     cross = need
+            # People and cyclists close to the road: more room, and less speed.
+            person = np.isin(kind, _PEOPLE) & (ahead < max(30.0, 4.0 * v)) & (np.abs(left) < g.people_band)
+            for i in np.where(person)[0]:
+                need = float(g.car_half + half[i] + g.people_margin - abs(left[i]))
+                if need > 0.0 and out[i] <= 0.0:
+                    # On the car's own side: ease towards the middle, as far as it may.
+                    cross = max(cross, min(need, g.max_cross))
+                # The gap there will be, with the line where it is now.
+                gap = abs(left[i] - self.shift) - g.car_half - half[i]
+                limit = max(float(speed[i]), 0.0) + float(np.interp(gap, g.people_gap, g.people_pass))
+                if v > limit:
+                    room = max(float(ahead[i]) - 3.0, 1.0)
+                    want_decel = -min((v * v - limit * limit) / (2.0 * room), g.people_decel)
+                    if cap is None or want_decel < cap:
+                        cap, reason = want_decel, "easing off for someone beside the road"
         want = 0.0
         if own > 0.0:
             want = side * min(own, g.max_shift)
@@ -105,14 +136,14 @@ class Evader:
                 # There is not the room: stop short and let it come by.
                 cap, reason = -3.5, "stopping: no room to pass"
             elif own > 0.25 and v > g.pass_speed:
-                cap = -1.5
+                cap = -1.5 if cap is None else min(cap, -1.5)
             if cross > 0.0:
                 cap = min(cap if cap is not None else 0.0, -2.5)        # boxed in on both sides
         elif cross > 0.0:
             if cross <= g.max_cross and not oncoming_near:
                 want, reason = -side * cross, "going round something in the lane"
             elif v > 5.0:
-                cap, reason = -2.0, "slowing to pass something in the lane"
+                cap, reason = min(cap if cap is not None else 0.0, -2.0), "slowing to pass something in the lane"
         # Over promptly, back unhurriedly, and not back at all until it has been clear a moment.
         held = self.shift
         if abs(want) > 1e-3:

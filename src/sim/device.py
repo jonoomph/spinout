@@ -15,7 +15,10 @@ labels a driving model is trained to predict from it::
     frame.bearing_deg      # compass heading
     frame.speed            # m/s
     frame.steering_angle_deg
-    frame.path             # where the car is going, next 10 s
+    frame.plan_path        # where the planner means to take the car, next 10 s
+    frame.axes             # device orientation in the world (forward, right, up)
+    frame.intent           # what the route does next, one-hot over INTENTS (a model input)
+    frame.intent_distance  # metres until it begins, 0 while under way
     frame.lane_lines       # painted lines of the lane, next 192 m
     frame.road_edges       # edges of the pavement, next 192 m
     frame.radar, frame.lidar   # with Device(env, radar=True, lidar=True); see ranging.py
@@ -26,7 +29,12 @@ for the same quantities.
 
 Pictures need the renderer (an ``Environment`` in ``mode="eval"`` after
 ``env.init_renderer()``); ``read(images=False)``
-gives the rest without one.  ``Device.apply(accel, steering_angle_deg)``
+gives the rest without one.
+
+The label a driving model learns its path from is where the car **really**
+went, which a frame cannot know when it is read.  :class:`DriveLog` keeps the
+frames of a drive and fills in ``path`` and ``path_speed`` afterwards from the
+poses the device actually reached.  ``Device.apply(accel, steering_angle_deg)``
 turns the two numbers openpilot commands into the simulator's pedals and
 steering.
 """
@@ -41,6 +49,7 @@ import numpy as np
 
 from .carmodel import car_model
 from .control_api import DriverCommand
+from .roads.route import INTENTS
 
 # The times and distances at which openpilot's driving model reports its
 # path and lane lines: 33 points, bunched up close.
@@ -108,14 +117,29 @@ class DeviceFrame:
     bearing_deg: float = 0.0
     speed: float = 0.0
     steering_angle_deg: float = 0.0
-    # Labels.  ``path`` is (33, 3): the device's planned position at each of
-    # ``T_IDXS`` seconds from now; ``path_speed`` the planned speed then.
+    # Rows: the device's forward, right and up directions in world x, y, z.
+    axes: np.ndarray = field(default_factory=lambda: np.eye(3))
+    # Route intent, an input as a navigation instruction is to a driver: what
+    # the route does next (one-hot over ``INTENTS``: none, turn left/right,
+    # lane change left/right, keep left/right for an exit or merge) and how
+    # far ahead it begins [m] (0 while under way, NaN for none).  The camera
+    # cannot show which way a route goes, so a model needs to be told.
+    intent: np.ndarray = field(default_factory=lambda: np.eye(len(INTENTS))[0])
+    intent_distance: float = float("nan")
+    # Labels.  ``path`` is (33, 3): where the device really was at each of
+    # ``T_IDXS`` seconds from now, in this frame's device frame, and
+    # ``path_speed`` its speed then.  Only a :class:`DriveLog` can know them;
+    # a frame read live has NaN.  ``plan_path`` and ``plan_speed`` are what
+    # the built-in planner meant to do at the same times (its route and speed
+    # plan, without slowing for traffic it follows).
     # ``lane_lines`` is (4, 33, 2): the sideways and downward position (y, z)
     # of the left-far, left-near, right-near and right-far line at each of
     # ``X_IDXS`` metres ahead.  ``road_edges`` is (2, 33, 2): left and right.
     # NaN where there is no line (across a junction) or the road has ended.
     path: np.ndarray = field(default_factory=lambda: np.full((PLAN_POINTS, 3), np.nan))
     path_speed: np.ndarray = field(default_factory=lambda: np.full(PLAN_POINTS, np.nan))
+    plan_path: np.ndarray = field(default_factory=lambda: np.full((PLAN_POINTS, 3), np.nan))
+    plan_speed: np.ndarray = field(default_factory=lambda: np.full(PLAN_POINTS, np.nan))
     lane_lines: np.ndarray = field(default_factory=lambda: np.full((4, PLAN_POINTS, 2), np.nan))
     road_edges: np.ndarray = field(default_factory=lambda: np.full((2, PLAN_POINTS, 2), np.nan))
     # A ``RadarScan`` and a ``LidarScan`` (see ranging.py), where the device has them.
@@ -139,8 +163,13 @@ class DeviceFrame:
             "bearing_deg": np.float32(self.bearing_deg),
             "speed": np.float32(self.speed),
             "steering_angle_deg": np.float32(self.steering_angle_deg),
+            "axes": np.asarray(self.axes, dtype=np.float64),
+            "intent": np.asarray(self.intent, dtype=np.float32),
+            "intent_distance": np.float32(self.intent_distance),
             "path": np.asarray(self.path, dtype=np.float32),
             "path_speed": np.asarray(self.path_speed, dtype=np.float32),
+            "plan_path": np.asarray(self.plan_path, dtype=np.float32),
+            "plan_speed": np.asarray(self.plan_speed, dtype=np.float32),
             "lane_lines": np.asarray(self.lane_lines, dtype=np.float32),
             "road_edges": np.asarray(self.road_edges, dtype=np.float32),
         }
@@ -249,6 +278,7 @@ class Device:
             bearing_deg=math.degrees(math.atan2(forward[0], forward[2])) % 360.0,
             speed=float(np.linalg.norm(velocity)),
             steering_angle_deg=math.degrees(state.steering_angle) * self.config.steer_ratio,
+            axes=np.stack([forward, right, up]),
         )
         if images:
             frame.road_image = self.image(self.config.road_camera.scaled(image_scale))
@@ -257,8 +287,9 @@ class Device:
             frame.radar = self.radar.read()
         if ranging and self.lidar is not None:
             frame.lidar = self.lidar.read()
+        frame.intent, frame.intent_distance = self.route_intent()
         if labels:
-            frame.path, frame.path_speed = self.future_path()
+            frame.plan_path, frame.plan_speed = self.future_path()
             frame.lane_lines, frame.road_edges = self.lane_lines()
         return frame
 
@@ -267,10 +298,22 @@ class Device:
         position, forward, right, up = self.pose()
         return self.env.render_camera(position, forward, right, up, (camera.width, camera.height), camera.fov_deg)
 
+    def route_intent(self) -> Tuple[np.ndarray, float]:
+        """What the route does next, one-hot over ``INTENTS``, and metres to it."""
+        onehot = np.zeros(len(INTENTS))
+        route = getattr(getattr(self.env, "world", None), "route", None)
+        projection = self.env._planner._last_projection
+        if route is None or projection is None:
+            onehot[0] = 1.0
+            return onehot, float("nan")
+        name, distance = route.intent_at(float(projection[0]))
+        onehot[INTENTS.index(name)] = 1.0
+        return onehot, distance
+
     # -- labels ----------------------------------------------------------
 
     def future_path(self) -> Tuple[np.ndarray, np.ndarray]:
-        """Where the plan takes the device over the next 10 s.
+        """Where the plan would take the device over the next 10 s.
 
         Returns ``(path, speed)``: ``path[k]`` is the device's position
         ``T_IDXS[k]`` seconds from now, in today's device frame, following the
@@ -354,11 +397,79 @@ class Device:
         )
 
 
+def driven_path(time: np.ndarray, position: np.ndarray, axes: np.ndarray,
+                speed: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Label each instant of a drive with where the device really went.
+
+    ``time`` (n,), ``position`` (n, 3), ``axes`` (n, 3, 3) and ``speed`` (n,)
+    are the device's pose at each recorded instant.  Returns ``(path,
+    path_speed)`` shaped ``(n, 33, 3)`` and ``(n, 33)``: for instant ``i``,
+    where the device was ``T_IDXS`` seconds later, in instant ``i``'s device
+    frame, and how fast it was going.  NaN past the end of the recording.
+    """
+    time = np.asarray(time, dtype=float)
+    position = np.asarray(position, dtype=float)
+    axes = np.asarray(axes, dtype=float)
+    speed = np.asarray(speed, dtype=float)
+    n = len(time)
+    path = np.full((n, PLAN_POINTS, 3), np.nan)
+    path_speed = np.full((n, PLAN_POINTS), np.nan)
+    if n == 0:
+        return path, path_speed
+    for i in range(n):
+        when = time[i] + T_IDXS
+        ok = when <= time[-1] + 1e-9
+        if not ok.any():
+            continue
+        at = when[ok]
+        world = np.column_stack([np.interp(at, time, position[:, k]) for k in range(3)])
+        forward, right, up = axes[i]
+        path[i, ok] = to_device_frame(world, position[i], forward, right, up)
+        path_speed[i, ok] = np.interp(at, time, speed)
+    return path, path_speed
+
+
+class DriveLog:
+    """The frames of one drive, labelled with where the car went once it is over.
+
+        log = DriveLog()
+        for ...:
+            env.step(...)
+            log.add(device.read(images=False).arrays())
+        rows = log.arrays()          # every key stacked; path and path_speed filled in
+
+    The labels at the end of a drive reach less far ahead (NaN past the last
+    frame), so the last 10 s are best left out of training or masked.
+    """
+
+    def __init__(self) -> None:
+        self.rows: list[dict] = []
+
+    def add(self, row: dict) -> None:
+        """One frame, as ``DeviceFrame.arrays()`` gives it."""
+        self.rows.append(row)
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def arrays(self) -> dict:
+        if not self.rows:
+            return {}
+        out = {key: np.stack([row[key] for row in self.rows]) for key in self.rows[0]}
+        path, speed = driven_path(out["time"], out["position"], out["axes"], out["speed"])
+        out["path"] = path.astype(np.float32)
+        out["path_speed"] = speed.astype(np.float32)
+        return out
+
+
 __all__ = [
     "CameraSpec",
     "Device",
     "DeviceConfig",
     "DeviceFrame",
+    "DriveLog",
+    "INTENTS",
+    "driven_path",
     "PLAN_POINTS",
     "T_IDXS",
     "X_IDXS",

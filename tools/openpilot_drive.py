@@ -65,7 +65,7 @@ def _overlay(out: dict, frame, x_idxs: np.ndarray, mount_height: float):
             line(with_x(frame.lane_lines[k]), (255, 255, 255), 1)
         for k in range(2):
             line(with_x(frame.road_edges[k]), (255, 255, 255), 1)
-        line(frame.path + down, (255, 220, 0), 1)
+        line(frame.plan_path + down, (255, 220, 0), 1)
         for k in range(4):
             if out["lane_line_probs"][k] > 0.3:
                 line(with_x(out["lane_lines"][k]), (0, 255, 0))

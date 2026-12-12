@@ -29,7 +29,7 @@ Forget the bloated dependencies and high-fidelity rendering of other simulatorsâ
   Country roads, crossroads, highway interchanges with ramps, and town grids, with stop signs, traffic signals, speed limits, lane closures, buildings, and trees.
 
 - **A car that drives itself**  
-  The built-in controller steers along a planned driving line and follows a speed plan: it slows for bends, stops at signs and red lights, and pulls away gently.
+  The built-in controller steers along a planned driving line and follows a speed plan: it slows for bends, stops at signs and red lights, and pulls away gently. It changes lanes only for a reason: to make a turn or an exit, or to get out of a lane closed ahead.
 
 - **Planner-aware controller interface**  
   Your own controller receives vehicle state plus path targets and a preview of the road ahead, and returns steer, throttle, and brake.
@@ -84,8 +84,24 @@ from src.sim.device import Device
 frame = Device(env).read()
 frame.road_image, frame.wide_image      # camera pictures
 frame.accelerometer, frame.gyroscope    # motion sensors
-frame.path, frame.lane_lines            # labels for training
+frame.lane_lines, frame.road_edges     # labels for training
+frame.intent, frame.intent_distance     # what the route does next: a model input
+frame.plan_path                         # where the built-in planner means to go
 ```
+
+The path a model learns is where the car **really** went over the next 10 s, which no frame can know when it is read. A `DriveLog` keeps a drive's frames and fills in `path` and `path_speed` from the poses the device then reached:
+
+```python
+from src.sim.device import DriveLog
+
+log = DriveLog()
+while driving:
+    env.step(...)
+    log.add(device.read(images=False).arrays())
+rows = log.arrays()                     # every field stacked; path is NaN past the end of the drive
+```
+
+The intent is what a navigation instruction tells a driver, since a camera cannot show which way a route goes: one of `none`, `turn_left`, `turn_right`, `lane_change_left`, `lane_change_right`, `keep_left`, `keep_right` (in the order of openpilot's desires), and how many metres ahead it begins.
 
 Add radar and lidar (see [Radar and lidar](#radar-and-lidar)):
 
@@ -95,7 +111,7 @@ frame.radar.tracks                      # up to 16 objects ahead
 frame.lidar.ranges                      # (16, 360) metres
 ```
 
-Record a self-driven route to image frames plus an `.npz` of sensors and labels:
+Record a self-driven route to image frames plus an `.npz` of sensors, intent and labels (`path` is where the car went, `plan_path` what the planner meant):
 
 ```bash
 python -m tools.record_drive --world town --seconds 60 --out debug/drive --radar --lidar
@@ -186,7 +202,7 @@ The meshes are about 1,500 triangles each, so nothing is swapped for a simpler s
 
 The built-in driver (`S`) is an adaptive cruise control as well: its radar picks out the nearest vehicle, person or cyclist in the car's own path, and the car matches its speed, keeps a 1.6 s gap and queues down to a standstill (`src/controllers/follow.py`). The radar looks forward only, so it does not see traffic coming from the side at a junction.
 
-It also makes room (`src/controllers/avoid.py`): when something coming the other way would pass too close, the driving line moves towards the car's own side of the road, by up to 1.8 m, which on a one-lane road puts the outside wheels off the pavement as the traffic itself does. It stays over until everything has gone by, then comes back. Where moving over cannot make room it slows, to a stop if it must. Nobody drives along the middle lane of a three or five lane road: it belongs to neither direction.
+It also makes room (`src/controllers/avoid.py`): when something coming the other way would pass too close, the driving line moves towards the car's own side of the road, by up to 1.8 m, which on a one-lane road puts the outside wheels off the pavement as the traffic itself does. It stays over until everything has gone by, then comes back. Where moving over cannot make room it slows, to a stop if it must. People and cyclists near the road get more: the line eases away from them where it can, and the car slows the closer they are (someone 1 m from the car's side is passed at about 6 m/s over their own speed, someone 3 m off at about 14 m/s), so a sidewalk in town costs nothing but a walker on a country shoulder does. Nobody drives along the middle lane of a three or five lane road: it belongs to neither direction.
 
 Reverse is a gear like the others: each car has its gearbox's own reverse ratio, and the gearbox only changes direction at a standstill. On the keyboard, hold Down after the car has stopped to back up, and Up to stop and go forwards again.
 

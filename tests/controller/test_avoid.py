@@ -86,7 +86,36 @@ def test_goes_round_someone_at_the_edge_of_the_lane_only_if_nothing_is_coming():
     assert 0.0 < evader.shift <= evader.gains.max_cross  # towards the middle of the road
     evader = Evader()
     cap = _run(evader, _seen(person, (90.0, 3.4, -15.0, 4)), v=10.0)
-    assert evader.shift == 0.0 and cap == -2.0           # traffic coming: slow down instead
+    assert evader.shift == 0.0 and cap <= -2.0           # traffic coming: slow down instead
+
+
+def test_eases_off_for_someone_walking_along_the_shoulder():
+    walker = (60.0, -2.2, 1.4, 5)                        # at the edge of the road on the car's side
+    evader = Evader()
+    cap = _run(evader, _seen(walker), v=24.0, seconds=0.3)
+    assert cap is not None and cap < 0.0 and evader.reason
+    # And moves away from them towards the middle where it can.
+    assert evader.shift > 0.0
+    # Further off, it slows less; far enough, not at all.
+    caps = []
+    for left in (-2.4, -3.2, -4.0):
+        e = Evader()
+        caps.append(_run(e, _seen((70.0, left, 1.4, 5)), v=18.0, seconds=0.1) or 0.0)
+    assert caps[0] < caps[1] < caps[2] <= 0.0
+    assert _run(Evader(), _seen((40.0, -6.0, 1.4, 5)), v=24.0) is None
+
+
+def test_passes_people_at_town_speed_without_slowing():
+    # Someone on the sidewalk 4 m off the line at 25 mph is no reason to brake.
+    assert _run(Evader(), _seen((25.0, -4.0, 1.4, 5)), v=11.0) is None
+
+
+def test_a_cyclist_riding_along_is_passed_at_their_speed_plus_a_margin():
+    evader = Evader()
+    # A cyclist at 6 m/s, 1.8 m to the side: the car may pass a good deal faster, not at 25 m/s.
+    cap = _run(evader, _seen((50.0, -1.8, 6.0, 6)), v=25.0, seconds=0.1)
+    assert cap is not None and cap < 0.0
+    assert _run(Evader(), _seen((50.0, -1.8, 6.0, 6)), v=11.0, seconds=0.1) is None
 
 
 def test_the_planner_carries_the_shift_into_the_line_and_the_error():

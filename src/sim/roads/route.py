@@ -30,6 +30,12 @@ CLOSURE_MARGIN = 75.0  # m to be out of a closed lane before its closure (cones 
 LANE_SETTLE = 60.0     # m to be in the right lane before a turn or exit
 END_MARGIN = 12.0      # m before the end of the road where the route stops
 STOP_DWELL = 1.5       # s to wait at a stop sign
+ROAD_SMOOTHING = 12    # passes of the 1-2-1 average along the line (about a 2.5 m Gaussian on roads)
+SMOOTH_TURNS = True    # junction turns too (points 0.5 m apart: about a 1 m Gaussian)
+INTENT_REACH = 300.0   # m ahead at which a coming maneuver becomes the route intent
+
+# What the route means to do next, in the order of openpilot's ``Desire``.
+INTENTS = ("none", "turn_left", "turn_right", "lane_change_left", "lane_change_right", "keep_left", "keep_right")
 
 
 def _smooth(t):
@@ -91,6 +97,9 @@ class Route:
     mph: np.ndarray                    # posted limit at each point
     stops: List[dict] = field(default_factory=list)
     maneuvers: List[dict] = field(default_factory=list)
+    # Each move into another lane: ``{"s", "end_s", "side", "reason"}``,
+    # side "left" or "right", reason "turn", "exit", "closure" or "route".
+    lane_changes: List[dict] = field(default_factory=list)
     legs: List[Tuple[int, int, float, float]] = field(default_factory=list)
     # Painted lines and pavement edges beside each point, as world (x, y, z):
     # ``lines[i]`` is left far, left near, right near, right far of the lane
@@ -98,6 +107,33 @@ class Route:
     # NaN where there is none (across junctions, and beyond the outer lanes).
     lines: np.ndarray = field(default_factory=lambda: np.zeros((0, 4, 3)))
     edges: np.ndarray = field(default_factory=lambda: np.zeros((0, 2, 3)))
+
+    def intent_at(self, s: float, reach: float = INTENT_REACH) -> Tuple[str, float]:
+        """What the route does next from station ``s``: ``(intent, metres to it)``.
+
+        The intent is one of :data:`INTENTS`: a turn, a lane change, or keeping
+        to one side for an exit or a merge, while it is under way or begins
+        within ``reach``; ``("none", nan)`` otherwise.  Going straight across a
+        junction is ``"none"``.
+        """
+        best: Optional[Tuple[float, str]] = None
+        for item in self.maneuvers:
+            kind = item["kind"]
+            if kind in ("left", "right"):
+                name = "turn_" + kind
+            elif kind in ("exit", "merge") and item.get("side"):
+                name = "keep_" + item["side"]
+            else:
+                continue
+            if item.get("end_s", item["s"]) >= s and item["s"] - s <= reach:
+                best = min(best, (item["s"], name)) if best else (item["s"], name)
+        for item in self.lane_changes:
+            if item["end_s"] >= s and item["s"] - s <= reach:
+                name = "lane_change_" + item["side"]
+                best = min(best, (item["s"], name)) if best else (item["s"], name)
+        if best is None:
+            return "none", float("nan")
+        return best[1], max(best[0] - s, 0.0)
 
     @property
     def length(self) -> float:
@@ -144,15 +180,20 @@ class _Builder:
         self.roll: List[np.ndarray] = []
         self.mph: List[np.ndarray] = []
         self.markings: List[np.ndarray] = []
+        self.road_chunk: List[bool] = []                # a stretch of road, not a turn or taper
         self.marks: List[Tuple[int, int, dict]] = []   # (chunk, index in chunk, stop)
         self.maneuvers: List[Tuple[int, dict]] = []     # (chunk, maneuver)
+        self.lane_moves: List[Tuple[int, int, int, dict]] = []   # (chunk, start, end, lane change)
         self.legs: List[Tuple[int, int, float, float]] = []
         self.total = 0.0
 
     # -- pieces ---------------------------------------------------------
 
     def _lane_plan(self, length, off_start, off_end, lanes, change_len, rng, wander, closed=()):
-        """Lane changes over a stretch: ``[(from dist, to dist, from off, to off)]``.
+        """Lane changes over a stretch: ``[(from dist, to dist, from off, to off, why)]``.
+
+        ``why`` is "closure" (out of a shut lane), "route" (wandering) or
+        "end" (into the lane wanted at the end of the stretch).
 
         ``closed`` lists lanes shut for roadworks as ``(from dist, to dist,
         offset)``; the plan is out of each well before its cones begin.
@@ -175,16 +216,18 @@ class _Builder:
                 ahead = pos + 2.0 * change_len + step
                 near = [o for o in lanes if abs(abs(o - current) - abs(lanes[0] - lanes[1])) < 1e-3]
                 near = [o for o in near if not shut(o, pos, ahead)]
+                why = "route"
                 if shut(current, pos, ahead):
                     choice = near or [current]
                     target = choice[0]
+                    why = "closure"
                 elif wander and pos + change_len < length - settle:
                     choice = [current] + near
                     target = choice[int(rng.integers(len(choice)))]
                 else:
                     target = current
                 if abs(target - current) > 1e-6:
-                    moves.append((pos, pos + change_len, current, target))
+                    moves.append((pos, pos + change_len, current, target, why))
                     current = target
                     pos += change_len
                 pos += cfg.LANE_CHANGE_MIN_DIST
@@ -193,13 +236,19 @@ class _Builder:
             span = change_len * max(1.0, abs(off_end - current) / max(abs(lanes[0] - lanes[-1]) / max(len(lanes) - 1, 1), 1.0) * 0.6)
             start = max(last, length - LANE_SETTLE - span)
             end = min(start + span, length)
-            moves.append((start, max(end, start + 1e-3), current, off_end))
+            moves.append((start, max(end, start + 1e-3), current, off_end, "end"))
         return moves
 
     def road(self, b: BuiltEdge, d: int, s_a: float, s_b: float, off_start: float,
-             off_end: Optional[float], rng, *, wander: bool = True, stop: Optional[dict] = None,
-             stop_s: Optional[float] = None) -> float:
-        """Drive along an edge from ``s_a`` to ``s_b``; returns the lane offset at the end."""
+             off_end: Optional[float], rng, *, wander: bool = False, stop: Optional[dict] = None,
+             stop_s: Optional[float] = None, reason: str = "turn") -> float:
+        """Drive along an edge from ``s_a`` to ``s_b``; returns the lane offset at the end.
+
+        The car changes lanes only for a reason: to be in the lane it needs
+        at ``off_end`` (``reason`` says why: a turn or an exit) and to get out
+        of a lane closed ahead.  ``wander`` also lets it move between lanes
+        at random, which no driver does without a reason the camera can see.
+        """
         length = (s_b - s_a) * d
         if length <= 1e-6:
             return off_start
@@ -220,7 +269,7 @@ class _Builder:
             extra.append(stop_dist)
         dist = np.unique(np.concatenate((dist, extra)))
         off = np.full(len(dist), float(off_start))
-        for a, e, o0, o1 in moves:
+        for a, e, o0, o1, _ in moves:
             t = _smooth((dist - a) / max(e - a, 1e-6))
             off = np.where(dist >= a, o0 + (o1 - o0) * t, off)
         s_edge = s_a + d * dist
@@ -237,6 +286,12 @@ class _Builder:
         starts, limits = edge_speed_limits(self.built, b, self.terrain)
         mph = limits[np.clip(np.searchsorted(starts, s_edge, side="right") - 1, 0, len(limits) - 1)]
         chunk = self._add(pts, height, roll, mph, self._markings(b, d, s_edge, off, pitch, centre))
+        for a, e, o0, o1, why in moves:
+            if abs(o1 - o0) < 0.5 * spec.lane_width:
+                continue
+            because = reason if why == "end" else why
+            self.lane_moves.append((chunk, int(np.argmin(np.abs(dist - a))), int(np.argmin(np.abs(dist - e))),
+                                    {"side": "left" if o1 > o0 else "right", "reason": because}))
         if stop_dist is not None:
             self.marks.append((chunk, int(np.argmin(np.abs(dist - stop_dist))), stop))
         self.legs.append((b.edge.id, d, float(s_a), float(s_b)))
@@ -268,6 +323,7 @@ class _Builder:
         return out
 
     def _add(self, pts, height, roll, mph, markings=None) -> int:
+        self.road_chunk.append(markings is not None)
         self.markings.append(
             np.full((len(pts), 6, 3), np.nan) if markings is None else np.asarray(markings, dtype=float)
         )
@@ -304,8 +360,12 @@ class _Builder:
         mph = np.where(t < 0.5, mph_a, mph_b)
         self._add(pts, h_a + (h_b - h_a) * t, roll, mph)
 
-    def mark_maneuver(self, kind: str, junction: Junction) -> None:
-        self.maneuvers.append((len(self.pts), {"kind": kind, "junction": junction.id}))
+    def mark_maneuver(self, kind: str, junction: Junction, side: Optional[str] = None) -> None:
+        """A maneuver made over the next piece added (a turn or a taper)."""
+        item = {"kind": kind, "junction": junction.id}
+        if side:
+            item["side"] = side
+        self.maneuvers.append((len(self.pts), item))
 
     # -- result ---------------------------------------------------------
 
@@ -320,6 +380,7 @@ class _Builder:
         index = np.cumsum(keep) - 1  # new index of every old point
         pts, height, roll, mph = pts[keep], height[keep], roll[keep], mph[keep]
         markings = np.concatenate(self.markings)[keep]
+        on_road = np.concatenate([np.full(len(c), r) for c, r in zip(self.pts, self.road_chunk)])[keep]
         # Roads are polylines, so a lane sampled from one turns a little at
         # some points and not at all at others.  Averaging each point with its
         # neighbours evens that out (and moves nothing by more than a few
@@ -327,6 +388,16 @@ class _Builder:
         if len(pts) > 4:
             pts = pts.copy()
             pts[1:-1] = 0.25 * pts[:-2] + 0.5 * pts[1:-1] + 0.25 * pts[2:]
+            # Along roads the corners of the polyline are metres apart, and
+            # one pass leaves each as a sharp flick of the wheel (and of the
+            # path a driving model learns).  Spread them over a few metres:
+            # roads bend gently, so the line moves by a centimetre or two.
+            # Junction turns are drawn smooth already and are left as they are.
+            inner = np.ones(len(pts), dtype=bool) if SMOOTH_TURNS else on_road.copy()
+            inner[0] = inner[-1] = False
+            for _ in range(ROAD_SMOOTHING):
+                avg = 0.25 * pts[:-2] + 0.5 * pts[1:-1] + 0.25 * pts[2:]
+                pts[1:-1] = np.where(inner[1:-1, None], avg, pts[1:-1])
         s = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))))
         stops = []
         for chunk, local, stop in self.marks:
@@ -338,10 +409,21 @@ class _Builder:
             item = dict(item)
             at = min(int(offsets[min(chunk, len(offsets) - 1)]), len(index) - 1)
             item["s"] = float(s[index[at]])
+            if item["kind"] == "straight" or chunk + 1 >= len(offsets):
+                item["end_s"] = item["s"]
+            else:
+                item["end_s"] = float(s[index[min(int(offsets[chunk + 1]) - 1, len(index) - 1)]])
             maneuvers.append(item)
+        lane_changes = []
+        for chunk, a, e, item in self.lane_moves:
+            item = dict(item)
+            item["s"] = float(s[index[offsets[chunk] + a]])
+            item["end_s"] = float(s[index[offsets[chunk] + e]])
+            lane_changes.append(item)
+        lane_changes.sort(key=lambda item: item["s"])
         stops.sort(key=lambda item: item["s"])
         return Route(points=pts, s=s, height=height, roll=roll, mph=mph, stops=stops,
-                     maneuvers=maneuvers, legs=self.legs,
+                     maneuvers=maneuvers, lane_changes=lane_changes, legs=self.legs,
                      lines=markings[:, :4], edges=markings[:, 4:])
 
 
@@ -451,8 +533,8 @@ def build_route(
                 continue
             visited.add(junction.id)
             lanes = travel_lanes(edge.spec, d, convention)
-            off = out.road(b, d, s, junction.major_s, off, lanes[kerb], rng)
-            out.mark_maneuver("exit", junction)
+            off = out.road(b, d, s, junction.major_s, off, lanes[kerb], rng, reason="exit")
+            out.mark_maneuver("exit", junction, side=convention.drive_side)
             taper = min(junction.taper, ramp.length - 5.0)
             along = np.arange(0.0, taper + 1e-6, STEP)
             rb = b_of(ramp)
@@ -527,7 +609,7 @@ def build_route(
             d_hw = 1 if float(np.dot(ramp_dir, highway.direction_at(junction.major_s))) >= 0.0 else -1
             taper = min(junction.taper, edge.length - 5.0)
             out.road(b, d, s, edge.length - taper, off, 0.0, rng, wander=False)
-            out.mark_maneuver("merge", junction)
+            out.mark_maneuver("merge", junction, side="left" if convention.drive_side == "right" else "right")
             along = np.arange(0.0, taper + 1e-6, STEP)
             lanes = travel_lanes(highway.spec, d_hw, convention)
             lane = lanes[kerb]
