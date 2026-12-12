@@ -4,7 +4,9 @@
     python -m tools.scenarios crowd --seeds 3 # one level, three crowds
 
 A level is passed by reaching its finish in time without touching anyone or
-anything.  ``closest`` is the nearest the car came to a person or a thing [m].
+anything, and without moving over onto someone the blind-spot monitor shows
+beside.  ``closest`` is the nearest the car came to a person or a thing [m];
+``squeezed`` the seconds spent moving over onto someone beside.
 To watch the planner drive one, add ``--watch``; to drive it yourself (S hands
 the car to the planner): ``python -m src.game --scenario crowd``.
 """
@@ -58,13 +60,13 @@ def main(argv=None) -> None:
     parser.add_argument("--seeds", type=int, default=1)
     parser.add_argument("--watch", action="store_true", help="in a window, in real time")
     args = parser.parse_args(argv)
-    print(f"{'level':10} {'seed':>4} {'passed':>6} {'time':>6} {'closest':>7} {'brake':>6}  crash")
+    print(f"{'level':10} {'seed':>4} {'passed':>6} {'time':>6} {'closest':>7} {'brake':>6} {'squeezed':>8}  crash")
     for name in args.levels:
         for seed in range(args.seeds):
             start = time.perf_counter()
             r = run(name, seed, watch=args.watch)
             print(f"{name:10} {seed:4d} {str(r['passed']):>6} {r['time']:6.1f} {r['closest']:7.2f} "
-                  f"{r['hardest_brake']:6.1f}  {r['crash'] or '-'}   ({time.perf_counter() - start:.0f} s)")
+                  f"{r['hardest_brake']:6.1f} {r['squeezed']:8.1f}  {r['crash'] or '-'}   ({time.perf_counter() - start:.0f} s)")
 
 
 if __name__ == "__main__":

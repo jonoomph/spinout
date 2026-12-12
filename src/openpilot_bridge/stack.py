@@ -46,6 +46,7 @@ import numpy as np
 from src.controllers.controller import BaseController
 from src.controllers.longitudinal import PedalModel
 from src.sim.control_api import DriverCommand, TelemetrySnapshot
+from src.sim.blindspot import blind_spot
 from src.sim.device import CameraSpec, Device, DeviceConfig
 from src.sim.ranging import Radar
 
@@ -373,6 +374,7 @@ class OpenpilotStackController(BaseController):
             "position_ne": [north, float(frame.position[0])], "altitude": float(frame.position[1]),
             "bearing_deg": float(frame.bearing_deg),
             "radar_tracks": self._radar_tracks,
+            "blindspot": tuple(blind_spot(self._env)),
         })
         self._last_wheel = wheel_deg
         if not 0.0 <= now - self._frames_time < 0.05 - 1e-6:      # the cameras take 20 pictures a second

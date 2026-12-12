@@ -19,12 +19,13 @@ from src.sim.truth import THING, FairPlay, TruthView
 from tools.scenarios import run
 
 
-@pytest.mark.parametrize("name, gentlest", [("cones", 2.5), ("crossing", 8.5), ("crowd", 3.5)])
+@pytest.mark.parametrize("name, gentlest", [("cones", 2.5), ("crossing", 8.5), ("crowd", 3.5), ("traffic", 3.5)])
 def test_level_is_passed_without_touching_anyone_or_anything(name, gentlest):
     result = run(name, seed=0, watch=VISUALIZE)
     assert result["passed"], result
     assert result["crash"] is None
     assert result["closest"] >= 0.5, result
+    assert result["squeezed"] == 0.0, result
     # Cones and a crowd are driven gently; only someone running out late needs hard braking.
     assert result["hardest_brake"] <= gentlest, result
 

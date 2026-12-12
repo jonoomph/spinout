@@ -6,6 +6,8 @@ and at noon, with no other traffic, and the level puts out what it needs:
   cones     level 1: cones, barrels and bins standing in and beside the lane
   crossing  level 2: people and bicycles stepping into the road ahead, one late
   crowd     level 3: sixty people crossing back and forth; the car edges through
+  traffic   level 4: four lanes of traffic and a slow car ahead; pass it, only
+            into gaps (the blind-spot monitor says who is beside)
 
 Places are given in metres along the track (``s``, from the start of the
 driving line) and metres left of the middle of the car's lane (``left``).
@@ -13,6 +15,7 @@ driving line) and metres left of the middle of the car's lane (``left``).
 People never walk into the side of the car: whoever would, stops and waits
 for it.  Any collision ends the drive and fails the level; the level is
 passed by reaching ``finish`` within ``limit`` seconds (see :meth:`Scenario.result`).
+Moving over towards someone the blind-spot monitor shows beside also fails it.
 """
 
 from __future__ import annotations
@@ -67,6 +70,9 @@ class Level:
     walkers: List[Walker] = field(default_factory=list)
     finish: float = 400.0          # metres along the track
     limit: float = 60.0            # seconds to get there
+    lanes: int = 2                 # 4: the longer, faster ``track4``
+    vehicles: int = 0              # other traffic, as traffic drives it
+    slow: Optional[float] = None   # the first car ahead in the car's lane keeps to this speed [m/s]
 
 
 def _cones() -> Level:
@@ -99,7 +105,20 @@ def _crowd(seed: int) -> Level:
     return Level("crowd", walkers=walkers, finish=260.0, limit=120.0)
 
 
-LEVELS = {"cones": lambda seed: _cones(), "crossing": lambda seed: _crossing(), "crowd": _crowd}
+def _traffic() -> Level:
+    # The finish is short of the end of the track, where traffic queues.
+    return Level("traffic", lanes=4, vehicles=40, slow=9.0, finish=1100.0, limit=100.0)
+
+
+LEVELS = {"cones": lambda seed: _cones(), "crossing": lambda seed: _crossing(), "crowd": _crowd,
+          "traffic": lambda seed: _traffic()}
+
+
+def template_for(name: str, seed: int = 0) -> str:
+    """The world layout level ``name`` is driven on."""
+    if name not in LEVELS:
+        raise ValueError(f"unknown scenario {name!r}; choose from {tuple(LEVELS)}")
+    return "track4" if LEVELS[name](seed).lanes == 4 else "track"
 
 
 class Scenario:
@@ -135,6 +154,9 @@ class Scenario:
         self._thing_size = np.array([_RADIUS[t.kind] for t in things])
         self.time = 0.0
         self.closest = math.inf                               # nearest the car came to anyone [m]
+        self.slowed: Optional[int] = None                     # uid of the car kept slow
+        self.squeezed = 0.0                                   # seconds moving over onto someone beside [s]
+        self._last_left: Optional[float] = None
 
     # -- the world -----------------------------------------------------------
 
@@ -174,12 +196,29 @@ class Scenario:
     # -- each step -----------------------------------------------------------
 
     def step(self, env, dt: float) -> None:
-        """Move the people on by ``dt`` seconds."""
+        """Move the people on by ``dt`` seconds, and keep the slow car slow."""
         self.time += dt
         position, _, yaw, length, width, _ = env._ego_box()
         car = np.array([position[0], position[2]])
         heading = np.array([math.sin(yaw), math.cos(yaw)])
         nose = float((car - self.origin) @ self.fwd) + 0.5 * length
+        if self.level.slow is not None:
+            self._keep_slow(car)
+        if self.level.vehicles:
+            self._watch_lane_changes(env, car, dt)
+        if self.n:
+            self._walk(nose, car, heading, length, width, dt)
+        # The nearest the car came to anyone or anything.
+        if self.n:
+            s = np.array([p.s for p in self.level.walkers])
+            gap = self._gap(self.point(s, self.at), car, heading, 0.5 * length, 0.5 * width) - self.traffic.wradius
+            self.closest = min(self.closest, float(np.min(gap)))
+        if self._things is not None:
+            gap = self._gap(self._things, car, heading, 0.5 * length, 0.5 * width) - self._thing_size
+            self.closest = min(self.closest, float(np.min(gap)))
+
+    def _walk(self, nose: float, car: np.ndarray, heading: np.ndarray, length: float, width: float, dt: float) -> None:
+        """Each person on a step towards where they are going, unless they hold back."""
         w = self.level.walkers
         s = np.array([p.s for p in w])
         go = np.array([p.go for p in w])
@@ -212,13 +251,34 @@ class Scenario:
         self.moving &= ~arrived
         self._place(dt)
 
-        # The nearest the car came to anyone or anything.
-        if self.n:
-            gap = self._gap(self.point(s, self.at), car, heading, 0.5 * length, 0.5 * width) - self.traffic.wradius
-            self.closest = min(self.closest, float(np.min(gap)))
-        if self._things is not None:
-            gap = self._gap(self._things, car, heading, 0.5 * length, 0.5 * width) - self._thing_size
-            self.closest = min(self.closest, float(np.min(gap)))
+    def _keep_slow(self, car: np.ndarray) -> None:
+        """The first car ahead in the car's own lane keeps to the level's slow speed."""
+        t = self.traffic
+        if t is None or not t.n or not t.active.any():
+            return
+        if self.slowed is None:
+            rel = np.stack([t.x - car[0], t.z - car[1]], axis=1)
+            ahead, left = rel @ self.fwd, rel @ self.left
+            same_way = np.stack([np.sin(t.yaw), np.cos(t.yaw)], axis=1) @ self.fwd > 0.5
+            mine = t.active & same_way & (np.abs(left) < 1.5) & (ahead > 20.0)
+            if not mine.any():
+                return
+            self.slowed = int(t.uid[np.flatnonzero(mine)[np.argmin(ahead[mine])]])
+        i = np.flatnonzero(t.uid == self.slowed)
+        if i.size:
+            t.trait["cap"][i] = self.level.slow
+
+    def _watch_lane_changes(self, env, car: np.ndarray, dt: float) -> None:
+        """Count the time spent moving over towards someone the blind-spot monitor shows beside."""
+        from .blindspot import blind_spot
+
+        left = float((car - self.origin) @ self.left)
+        if self._last_left is not None and dt > 0.0:
+            drift = (left - self._last_left) / dt
+            seen = blind_spot(env)
+            if (drift > 0.4 and seen.left_adjacent) or (drift < -0.4 and seen.right_adjacent):
+                self.squeezed += dt
+        self._last_left = left
 
     def _place(self, dt: float) -> None:
         if self.traffic is None or not self.n:
@@ -249,7 +309,9 @@ class Scenario:
         reached = float((np.array([position[0], position[2]]) - self.origin) @ self.fwd)
         crash = getattr(env, "crash", None)
         finished = reached >= self.level.finish
-        return {"level": self.level.name, "passed": finished and crash is None and self.closest >= 0.0 and self.time <= self.level.limit,
+        return {"level": self.level.name,
+                "passed": finished and crash is None and self.closest >= 0.0 and self.squeezed == 0.0
+                and self.time <= self.level.limit, "squeezed": round(self.squeezed, 1),
                 "finished": finished, "crash": getattr(crash, "kind", None), "time": round(self.time, 1),
                 "reached": round(reached, 1), "closest": round(self.closest, 2)}
 
@@ -258,4 +320,4 @@ def scenario_names() -> tuple:
     return tuple(LEVELS)
 
 
-__all__ = ["LEVELS", "Level", "Scenario", "Thing", "Walker", "scenario_names"]
+__all__ = ["LEVELS", "Level", "Scenario", "Thing", "Walker", "scenario_names", "template_for"]

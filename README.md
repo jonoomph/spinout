@@ -88,6 +88,7 @@ frame.road_image, frame.wide_image      # camera pictures
 frame.accelerometer, frame.gyroscope    # motion sensors
 frame.lane_lines, frame.road_edges     # labels for training
 frame.intent, frame.intent_distance     # what the route does next: a model input
+frame.blindspot                         # blind-spot monitor (left, right): a model input
 frame.plan_path                         # where the built-in planner means to go
 ```
 
@@ -208,7 +209,9 @@ It gives way (`src/controllers/yielding.py`): anyone who will be in the car's pa
 
 It also makes room (`src/controllers/avoid.py`): when something coming the other way would pass too close, the driving line moves towards the car's own side of the road, by up to 1.8 m, which on a one-lane road puts the outside wheels off the pavement as the traffic itself does. It stays over until everything has gone by, then comes back. Where moving over cannot make room it slows, to a stop if it must. People and cyclists near the road get more: the line eases away from them where it can, and the car slows the closer they are (someone 1 m from the car's side is passed at about 6 m/s over their own speed, someone 3 m off at about 14 m/s), so a sidewalk in town costs nothing but a walker on a country shoulder does. Nobody drives along the middle lane of a three or five lane road: it belongs to neither direction.
 
-It passes, too (`src/controllers/overtake.py`). Held up by a car at least 3 m/s slower than it wants to go, where the lane beside runs the same way and stays open, with no turn, exit, lane change or stop on the route until it would be back, and nothing slower in that lane, it signals, moves over calmly (a lane change takes about five seconds), goes by, and signals back in once there is a comfortable gap behind. It does not pass people, cars queuing at a stop, or anything on a street with a limit under 25 mph. If it is held up in the passing lane too, it drops back in behind; it never cuts back in beside the car it is passing. The radar looks forward only, so the car being passed is followed by reckoning once it is alongside, and traffic coming up behind in the passing lane is not looked for.
+The car has a blind-spot monitor (`src/sim/blindspot.py`), the rear corner radars a Toyota has: someone in the lane beside, from the mirrors to a few metres back, or coming up in it fast enough to be there within 3.5 s. openpilot gets it as the car's `BSM` message (and then will not change lanes into someone), a recorded frame has it as `frame.blindspot`, and the built-in driver checks it like a mirror before it moves over.
+
+It passes, too (`src/controllers/overtake.py`). Held up by a car at least 3 m/s slower than it wants to go, where the lane beside runs the same way and stays open, with no turn, exit, lane change or stop on the route until it would be back, and nothing slower in that lane, it signals, moves over calmly (a lane change takes about five seconds), goes by, and signals back in once there is a comfortable gap behind. It does not pass people, cars queuing at a stop, or anything on a street with a limit under 25 mph. If it is held up in the passing lane too, it drops back in behind; it never cuts back in beside the car it is passing. It does not pull out while the blind-spot monitor shows someone beside or coming up in the passing lane, nor come back in while someone is beside it on that side. The car being passed is followed by reckoning once it is out of sight alongside.
 
 Reverse is a gear like the others: each car has its gearbox's own reverse ratio, and the gearbox only changes direction at a standstill. On the keyboard, hold Down after the car has stopped to back up, and Up to stop and go forwards again.
 
@@ -221,8 +224,9 @@ Short scripted tests of the driving, on a flat straight track at noon (`src/sim/
 | `cones` | cones, barrels and a bin, at the edge of the lane, in it and on the centre line |
 | `crossing` | someone crosses well ahead, a bicycle crosses, someone steps out and stands in the lane, someone runs out late |
 | `crowd` | sixty people crossing back and forth; the car edges through as they let it |
+| `traffic` | four lanes of traffic and a slow car ahead: pass it in time, only into gaps |
 
-People never walk into the side of the car: near it, nobody steps closer.
+People never walk into the side of the car: near it, nobody steps closer. Moving over onto someone the blind-spot monitor shows beside fails a level too.
 
 ```bash
 python -m tools.scenarios                  # drive and score every level

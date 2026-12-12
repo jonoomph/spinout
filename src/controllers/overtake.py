@@ -18,8 +18,11 @@ It passes only:
 
 What is ahead is known as a driver sees it through the windscreen (see
 ``src.sim.truth``): the car being passed is tracked by dead reckoning once it
-is alongside, and traffic coming up behind in the passing lane is not yet
-taken into account (it keeps its distance from the car, as from any other).
+is alongside.  What is beside and behind is known as the car's blind-spot
+monitor reports it (see ``src.sim.blindspot``), as a driver checks the
+mirrors: it does not pull out while someone is beside or coming up in the
+passing lane (calling off a pull-out that has not begun), and does not come
+back in while someone is beside it on that side.
 """
 
 from __future__ import annotations
@@ -132,22 +135,28 @@ class Passer:
         return ahead, left + shift + line_shift, speed, kind
 
     def step(self, *, s: float, v: float, want: float, lead, seen, road: RouteAhead,
-             line_shift: float = 0.0, dt: float = 0.1) -> Optional[LaneMove]:
+             line_shift: float = 0.0, dt: float = 0.1, blindspot: Tuple[bool, bool] = (False, False)
+             ) -> Optional[LaneMove]:
         """One control period.  Returns the lane move to drive (or None).
 
         ``s`` is the car's station and ``v`` its speed, ``want`` the speed it
         would hold with the road to itself.  ``lead`` is the follower's lead
         and ``seen`` every road user ahead, sideways from the driving line
         (``line_shift`` is how far that line was moved
-        over for other reasons; see ``avoid.py``).
+        over for other reasons; see ``avoid.py``).  ``blindspot`` is the
+        blind-spot monitor's ``(left, right)``.
         """
         g = self.gains
+        occupied = lambda width: bool(blindspot[0] if width > 0.0 else blindspot[1])
         tracks = self._lanes(seen, s, line_shift)
         if self.move is None:
             self._since += dt
             self.reason = ""
             if self._since >= g.cooldown:
                 self._consider(s, v, want, lead, tracks, road)
+                if self.move is not None and occupied(self.move.width):
+                    self.move, self.target = None, None
+                    self.reason = "waiting for a gap to pass"
             return self.move
         move = self.move
         if move.done(s):
@@ -164,6 +173,10 @@ class Passer:
             # Not yet moving over: call it off if the passing lane has filled.
             if self._blocked(tracks, width, v, want, ahead_to=self._window()):
                 self.reset_move()
+                return None
+            if occupied(width):
+                self.reset_move()
+                self.reason = "waiting for a gap to pass"
                 return None
             self.reason = "pulling out to pass"
             return move
@@ -191,6 +204,9 @@ class Passer:
         else:
             # Never cut back in beside the car being passed.
             go_back = past or (self._held >= g.max_hold and not alongside)
+        if go_back and occupied(-width):
+            self.reason = "waiting for a gap to get back in"
+            return move
         if go_back:
             move.begin_back(s + 0.5 * v, back_len)
             self.reason = "back into its lane"

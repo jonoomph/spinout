@@ -157,6 +157,14 @@ class Hardware:
             make("PRE_COLLISION", 2, {}),
             make("LKAS_HUD", 2, {}),
         ]
+        if self.ticks % 10 == 0:
+            # The blind-spot monitor.  Seen from the start, it is in the car's
+            # fingerprint, and openpilot then reads it (and will not change
+            # lanes into someone beside).
+            left_adj, left_app, right_adj, right_app = s.get("blindspot", (False,) * 4)
+            msgs.append(make("BSM", 0, {"L_ADJACENT": int(left_adj), "L_APPROACHING": int(left_app),
+                                        "R_ADJACENT": int(right_adj), "R_APPROACHING": int(right_app),
+                                        "ADJACENT_ENABLED": 1, "APPROACHING_ENABLED": 1}))
         return msgs + self.radar_messages(s)
 
     def radar_messages(self, s: dict) -> list:

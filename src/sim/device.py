@@ -19,6 +19,7 @@ labels a driving model is trained to predict from it::
     frame.axes             # device orientation in the world (forward, right, up)
     frame.intent           # what the route does next, one-hot over INTENTS (a model input)
     frame.intent_distance  # metres until it begins, 0 while under way
+    frame.blindspot        # the car's blind-spot monitor: (left, right), as openpilot gets it
     frame.lane_lines       # painted lines of the lane, next 192 m
     frame.road_edges       # edges of the pavement, next 192 m
     frame.radar, frame.lidar   # with Device(env, radar=True, lidar=True); see ranging.py
@@ -47,6 +48,7 @@ from typing import Optional, Tuple
 
 import numpy as np
 
+from .blindspot import blind_spot
 from .carmodel import car_model
 from .control_api import DriverCommand
 from .roads.route import INTENT_REACH, INTENTS
@@ -126,6 +128,10 @@ class DeviceFrame:
     # cannot show which way a route goes, so a model needs to be told.
     intent: np.ndarray = field(default_factory=lambda: np.eye(len(INTENTS))[0])
     intent_distance: float = float("nan")
+    # The car's blind-spot monitor (see blindspot.py): someone beside or
+    # coming up in the lane (left, right).  A model input, as the mirror
+    # lights are to a driver.
+    blindspot: np.ndarray = field(default_factory=lambda: np.zeros(2, dtype=bool))
     # Labels.  ``path`` is (33, 3): where the device really was at each of
     # ``T_IDXS`` seconds from now, in this frame's device frame, and
     # ``path_speed`` its speed then.  Only a :class:`DriveLog` can know them;
@@ -166,6 +172,7 @@ class DeviceFrame:
             "axes": np.asarray(self.axes, dtype=np.float64),
             "intent": np.asarray(self.intent, dtype=np.float32),
             "intent_distance": np.float32(self.intent_distance),
+            "blindspot": np.asarray(self.blindspot, dtype=bool),
             "path": np.asarray(self.path, dtype=np.float32),
             "path_speed": np.asarray(self.path_speed, dtype=np.float32),
             "plan_path": np.asarray(self.plan_path, dtype=np.float32),
@@ -288,6 +295,8 @@ class Device:
         if ranging and self.lidar is not None:
             frame.lidar = self.lidar.read()
         frame.intent, frame.intent_distance = self.route_intent()
+        seen = blind_spot(self.env)
+        frame.blindspot = np.array([seen.left, seen.right])
         if labels:
             frame.plan_path, frame.plan_speed = self.future_path()
             frame.lane_lines, frame.road_edges = self.lane_lines()

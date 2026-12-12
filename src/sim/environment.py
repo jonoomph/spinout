@@ -33,6 +33,7 @@ from .roads.plan import (
 )
 from .roads.build import apply_plan, build_road_vertices, build_speed_sign_vertices
 from .roads.world import build_world
+from .scenario import template_for
 from .colors import (
     ROAD_ASPHALT_COLOR,
     ROAD_CONCRETE_COLOR,
@@ -481,7 +482,7 @@ class Environment:
             scenario = self.cfg.get("scenario")
             self.world = build_world(
                 self.rng,
-                template="track" if scenario else self.cfg.get("world"),
+                template=template_for(str(scenario), int(self.cfg.get("seed") or 0)) if scenario else self.cfg.get("world"),
                 road_type=self.road_type,
                 road_friction=ROAD_TYPES[self.road_type]["friction"] * weather_mod,
                 road_color=ROAD_TYPES[self.road_type]["color"],
@@ -579,8 +580,9 @@ class Environment:
         seed = int(world.look_seed)
         scenario = getattr(self, "scenario", None)
         if scenario is not None:
-            # A level brings its own people and things, and nothing else.
-            self.traffic = Traffic(world, traffic_config({"vehicles": 0, "walkers": 0}, None), seed=seed)
+            # A level brings its own people, things and traffic, and nothing else.
+            vehicles = scenario.level.vehicles
+            self.traffic = Traffic(world, traffic_config({"vehicles": vehicles, "walkers": 0}, None), seed=seed)
             scenario.attach(self.traffic)
             self.props = scenario
             return

@@ -37,13 +37,14 @@ def _seen(*things):
     return a[:, 0], a[:, 1], a[:, 2], a[:, 3]
 
 
-def _drive(passer, road, *, v, want, lead_at, lead_speed, others=(), seconds=60.0, dt=0.1):
+def _drive(passer, road, *, v, want, lead_at, lead_speed, others=(), seconds=60.0, dt=0.1,
+           blindspot=lambda time, move: (False, False)):
     """Drive along with a slow car ahead in the car's lane; returns the reasons seen in order."""
     s, gap = 0.0, lead_at
     others = [list(o) for o in others]
     reasons = []
     move = None
-    for _ in range(int(seconds / dt)):
+    for k in range(int(seconds / dt)):
         # Sideways from the driving line as it was last period.
         offset = move.sample(s + gap)[0] if move is not None else 0.0
         things = [(gap, -offset, lead_speed, 4)] if gap > 0.0 else []
@@ -59,7 +60,8 @@ def _drive(passer, road, *, v, want, lead_at, lead_speed, others=(), seconds=60.
                 ahead, _, speed = min(there)
                 lead = Lead(ahead, speed, v - speed, 4)
                 v = min(v, speed + max(ahead - 30.0, 0.0) * 0.1)
-        move = passer.step(s=s, v=v, want=want, lead=lead, seen=_seen(*things), road=road, dt=dt)
+        move = passer.step(s=s, v=v, want=want, lead=lead, seen=_seen(*things), road=road, dt=dt,
+                           blindspot=blindspot(k * dt, move))
         if not reasons or reasons[-1] != passer.reason:
             reasons.append(passer.reason)
         s += v * dt
@@ -173,3 +175,27 @@ def test_never_cuts_back_in_beside_the_car_being_passed():
         passer.target.distance = 0.0
         s += v * 0.1
     assert move is not None and move.back_s == math.inf
+
+
+def test_waits_for_someone_in_the_blind_spot_before_pulling_out():
+    # Someone beside on the left for the first 6 s.
+    reasons, _ = _drive(Passer(), _Road(), v=24.0, want=25.0, lead_at=70.0, lead_speed=15.0,
+                        blindspot=lambda time, move: (time < 6.0, False))
+    seen = [r for r in reasons if r]
+    assert seen[0] == "waiting for a gap to pass"
+    assert seen[1:4] == ["pulling out to pass", "passing", "back into its lane"]
+
+
+def test_waits_for_the_lane_it_left_to_clear_before_coming_back():
+    # Out passing, someone comes up on the right, in the lane it came from, for a while.
+    state = {}
+
+    def right(time, move):
+        if move is not None and math.isinf(move.back_s) and "out" not in state:
+            state["out"] = time
+        return False, "out" in state and time - state["out"] < 14.0
+
+    reasons, _ = _drive(Passer(), _Road(), v=24.0, want=25.0, lead_at=70.0, lead_speed=15.0, blindspot=right)
+    seen = [r for r in reasons if r]
+    assert "waiting for a gap to get back in" in seen
+    assert seen.index("waiting for a gap to get back in") < seen.index("back into its lane")

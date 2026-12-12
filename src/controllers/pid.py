@@ -15,6 +15,7 @@ from .around import Around, AroundGains
 from .yielding import YieldGains, Yielder
 from .longitudinal import SpeedController, SpeedGains
 from .overtake import PassGains, Passer, RouteAhead
+from src.sim.blindspot import blind_spot
 from src.sim.control_api import DriverCommand, TelemetrySnapshot
 
 # Feedforward lead time.  The car's yaw response lags the steering input by a
@@ -571,8 +572,10 @@ class PIDDriveController(PIDSteeringController):
             self._road = RouteAhead(route)
         s = float(planner._last_projection[0])
         want = planner._speed_limit_at(s) * float(planner.comfort.limit_factor)
+        seen = blind_spot(env)
         move = self.passer.step(s=s, v=telemetry.state.v_ego, want=want, lead=self.lead,
-                                seen=self.leads.seen, road=self._road, line_shift=planner.line_shift, dt=dt)
+                                seen=self.leads.seen, road=self._road, line_shift=planner.line_shift, dt=dt,
+                                blindspot=(seen.left, seen.right))
         planner.lane_move = move
         side = ""
         if move is not None:

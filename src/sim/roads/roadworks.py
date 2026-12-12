@@ -39,6 +39,8 @@ def plan_closures(network: RoadNetwork, convention: Convention = US, seed: int |
 
     rng = np.random.default_rng(network_seed(network) if seed is None else seed)
     closures: List[Closure] = []
+    if network.template.startswith("track"):
+        return closures                    # a scenario track has only what its level puts there
     if rng.random() > CLOSURE_CHANCE:
         return closures
     candidates = []
