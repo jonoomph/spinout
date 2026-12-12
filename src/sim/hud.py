@@ -1,292 +1,508 @@
+"""The HUD: small, calm and readable over any sky or grass.
+
+Always on screen, on dark glass:
+  - a card in the bottom left with the speed, gear and rpm, and who is driving
+  - two chips in the top right: the time and heading, and "H Keys"
+Only when it helps:
+  - parked with no one driving, "S Auto-steer  or  ↑ Drive" fades in at the bottom
+  - a short note at the top when something is switched (camera, terrain, car ...)
+On demand:
+  - H slides in a dark panel of every key, most useful first, with what each is set to
+  - F3 shows details for developers: frame rates, the speed plan, wind, steering
+
+Every piece is drawn once to its own surface and kept until what it shows
+changes, so most frames redraw nothing; only the parts that changed are cleared
+and sent to the graphics card (see ``Hud.draw``).
+"""
+
+from __future__ import annotations
+
 import math
-import weakref
-from typing import Dict, List, Optional, Tuple
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import pygame
+import pygame.gfxdraw
 
-_HUD_STATE: "weakref.WeakKeyDictionary[pygame.Surface, Dict[str, object]]" = (
-    weakref.WeakKeyDictionary()
+FONT_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "fonts"
+
+# colours
+GLASS = (12, 14, 18, 178)          # cards and chips
+PANEL = (9, 11, 15, 232)           # the keys panel
+EDGE = (255, 255, 255, 20)
+INK = (242, 244, 247)
+DIM = (170, 178, 188)
+FAINT = (120, 128, 138)
+ACCENT = (108, 200, 255)           # auto-steer, and switches that are on
+AMBER = (255, 190, 90)
+SIGNAL = (88, 214, 141)
+KEYCAP = (255, 255, 255, 30)
+KEYCAP_EDGE = (255, 255, 255, 46)
+
+HINT_DELAY = 1.0        # s parked before the hint fades in
+FADE = 0.6              # s for the hint to fade in or out
+NOTE_HOLD = 1.4         # s a note stays before fading
+NOTE_FADE = 0.4
+SLIDE = 0.26            # s for the keys panel to slide in or out
+
+# The keys panel, most useful first: (keys, what they do, name of the state shown beside it).
+KEYS: Sequence[Tuple[str, Sequence[Tuple[Tuple[str, ...], str, Optional[str]]]]] = (
+    ("Drive", (
+        (("↑",), "Accelerate", None),
+        (("↓",), "Brake, hold to reverse", None),
+        (("←", "→"), "Steer", None),
+        (("S",), "Auto-steer", "auto"),
+        (("R",), "Start over", None),
+        (("Esc",), "Pause and score", None),
+    )),
+    ("World", (
+        (("T",), "Terrain", "terrain"),
+        (("V",), "Wet road", "wet"),
+        (("+", "−"), "Time of day", "clock"),
+        (("1–6",), "Car", "car"),
+    )),
+    ("View", (
+        (("C",), "Camera", "camera"),
+        (("F",), "Free camera", None),
+        (("F11",), "Fullscreen", "fullscreen"),
+        (("H",), "This panel", None),
+    )),
+    ("More", (
+        (("Q", "E"), "Turn signals", "signal"),
+        (("O",), "openpilot", "openpilot"),
+        (("F1", "F2"), "Wireframe", "render"),
+        (("B",), "Car wireframe", "car_wire"),
+        (("L",), "Sensors", "sensors"),
+        (("W",), "Wind arrows", "wind"),
+        (("F3",), "Details", "details"),
+    )),
 )
 
-
-def _build_static_layer(size: Tuple[int, int]) -> Tuple[pygame.Surface, pygame.Rect]:
-    base = pygame.Surface(size, pygame.SRCALPHA)
-    w, h = size
-    bar_h = min(80, h)
-    max_alpha = 180
-    grad = pygame.Surface((w, bar_h), pygame.SRCALPHA)
-    for y in range(bar_h):
-        alpha = int(max_alpha * (1 - (y / bar_h))) if y < bar_h else 0
-        grad.fill((50, 50, 50, alpha), (0, y, w, 1))
-    base.blit(grad, (0, 0))
-    bar_rect = pygame.Rect(0, 0, w, bar_h)
-    return base, bar_rect
+COMPASS = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
 
 
-def _ensure_state(hud_surf: pygame.Surface) -> Dict[str, object]:
-    state = _HUD_STATE.get(hud_surf)
-    size = hud_surf.get_size()
-    if state is None or state.get("size") != size or "bar_rect" not in state:
-        base, bar_rect = _build_static_layer(size)
-        hud_surf.blit(base, (0, 0))
-        state = {
-            "size": size,
-            "base": base,
-            "bar_rect": bar_rect,
-            "areas": {},
-            "full_dirty": True,
-            "left_lines": 0,
-        }
-        _HUD_STATE[hud_surf] = state
-    return state
+@dataclass
+class HudInfo:
+    """What the HUD shows this frame.
 
-
-def render_hud(
-    hud_surf: pygame.Surface,
-    font_small: pygame.font.Font,
-    font_big: pygame.font.Font,
-    speed_mph: float,
-    render_fps: float,
-    physics_fps: float,
-    steer_angle: float,
-    car_info: str = "",
-    rpm: Optional[float] = None,
-    gear: Optional[int] = None,
-    surface_info: Optional[str] = None,
-    render_mode: int = 0,
-    camera_mode: int = 0,
-    wind_speed_mph: float = 0.0,
-    wind_direction_deg: float = 0.0,
-    wind_label: str = "Calm",
-    wind_vectors_enabled: bool = False,
-    controller_name: str = "No Controller",
-    steer_label: str = "Manual Steer",
-    sun_time_hours: Optional[float] = None,
-    sun_cardinal: str = "",
-    scene_top_cardinal: str = "",
-    sun_azimuth_deg: Optional[float] = None,
-    heading_deg: Optional[float] = None,
-    plan_info: Optional[str] = None,
-) -> List[pygame.Rect]:
+      speed_mph: how fast the car is going
+      gear: "R", "D1", "D2" ...
+      rpm: engine speed, if the car has an engine model
+      driver: who is driving, e.g. "You're driving" or "Auto-steer on"
+      auto: a controller is driving (the dot is lit)
+      override: the driver is steering over a controller
+      signal: "", "left" or "right"
+      clock: the time of day, "08:12"
+      heading_deg: the car's heading, 0 = north
+      parked: the car is stopped and no one else is driving
+      free_camera: the camera is flying free of the car
+      states: what each switch in the keys panel is set to
+      details: rows for the details box (shown with F3)
     """
-    Draw HUD content and report the rectangles that changed.
 
-    The returned rectangles are used by the renderer to upload
-    only the modified parts of the HUD texture each frame.
-    """
-    w, h = hud_surf.get_size()
-    bar_h = 80
+    speed_mph: float = 0.0
+    gear: str = ""
+    rpm: Optional[float] = None
+    driver: str = "You're driving"
+    auto: bool = False
+    override: bool = False
+    signal: str = ""
+    clock: str = ""
+    heading_deg: Optional[float] = None
+    parked: bool = False
+    free_camera: bool = False
+    states: Dict[str, str] = field(default_factory=dict)
+    details: Sequence[Tuple[str, str]] = ()
 
-    state = _ensure_state(hud_surf)
-    base = state["base"]
-    bar_rect = state["bar_rect"]
-    bounds = pygame.Rect(0, 0, w, h)
-    areas: Dict[str, pygame.Rect] = state["areas"]  # type: ignore[assignment]
-    dirty: List[pygame.Rect] = []
 
-    hud_surf.fill((0, 0, 0, 0), bar_rect)
-    hud_surf.blit(base, bar_rect, bar_rect)
+_fonts: Dict[Tuple[str, int], pygame.font.Font] = {}
 
-    if state.get("full_dirty"):
-        dirty.append(bar_rect.copy())
-        state["full_dirty"] = False
 
-    def _register_area(
-        name: str, target: pygame.Rect, pad: int = 2, clear_base: bool = False
-    ) -> bool:
-        padded = target.inflate(pad * 2, pad * 2).clip(bounds)
-        if padded.width <= 0 or padded.height <= 0:
-            _clear_area(name)
-            return False
-        prev = areas.get(name)
-        if clear_base:
-            # Wipe what was drawn here last frame.  Below the bar the base
-            # layer is transparent, so blitting it alone would leave old text.
-            for area in (prev, padded):
-                if area is not None:
-                    hud_surf.fill((0, 0, 0, 0), area)
-                    hud_surf.blit(base, area, area)
-        combined = padded if prev is None else padded.union(prev).clip(bounds)
-        areas[name] = padded
-        dirty.append(combined.copy())
-        return True
+def _font(weight: str, size: float) -> pygame.font.Font:
+    """Inter at ``weight`` (Light, Regular, Medium), or pygame's own font if it is missing."""
+    key = (weight, max(8, int(round(size))))
+    if key not in _fonts:
+        if not pygame.font.get_init():
+            pygame.font.init()
+        path = FONT_DIR / f"Inter-{weight}.otf"
+        try:
+            _fonts[key] = pygame.font.Font(str(path), key[1])
+        except (OSError, FileNotFoundError, pygame.error):
+            _fonts[key] = pygame.font.SysFont(None, int(key[1] * 1.35))
+    return _fonts[key]
 
-    def _clear_area(name: str) -> None:
-        rect = areas.pop(name, None)
-        if rect:
-            dirty.append(rect.copy())
 
-    def _blit_text(name: str, surf: pygame.Surface, rect: pygame.Rect, pad: int = 2):
-        if _register_area(name, rect, pad=pad, clear_base=True):
-            hud_surf.blit(surf, rect)
-
-    # small-text clusters
-    mode_names = {0: "Wireframe", 1: "Textured"}
-    cam_names = {0: "Follow Far", 1: "Follow Near", 2: "Windscreen", 3: "Free Fly"}
-    line_h = font_small.get_height() + 3
-
-    def _ipoint(pt):
-        return int(round(pt[0])), int(round(pt[1]))
-
-    # Remove unused sun overlay/time on the left, but keep central compass + time
-    _clear_area("sun_info")
-    # Simplified compass strip with flowing labels + time box beside it
-    compass_h = 26
-    compass_w = 200
-    compass_rect = pygame.Rect(
-        w // 2 - compass_w // 2, 8, compass_w, compass_h
-    )
-    time_rect = pygame.Rect(
-        compass_rect.right + 12, compass_rect.y, 86, compass_h
-    )
-
-    if heading_deg is not None:
-        _register_area("compass_strip", compass_rect, pad=0, clear_base=True)
-        hud_surf.fill((0, 0, 0, 0), compass_rect)
-        pygame.draw.rect(hud_surf, (70, 70, 70), compass_rect, border_radius=4)
-        pygame.draw.rect(hud_surf, (140, 140, 140), compass_rect, 1, border_radius=4)
-
-        labels = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
-        label_angles = [i * 45.0 for i in range(len(labels))]  # 0=N
-        used_labels = []
-
-        def _angle_diff(a, b):
-            d = (a - b + 180.0) % 360.0 - 180.0
-            return d
-
-        pad = 8
-        span_px = max(1, compass_w - pad * 2)
-        for lbl, ang in zip(labels, label_angles):
-            delta = _angle_diff(ang, heading_deg)
-            # Show quarter of the compass: +/-45 degrees
-            if abs(delta) > 60.0:  # soft cull
-                continue
-            clamped = max(-45.0, min(45.0, delta))
-            norm = (clamped + 45.0) / 90.0
-            x = compass_rect.left + pad + norm * span_px
-            t = 1.0 - min(abs(clamped) / 45.0, 1.0)
-            scale = 0.65 + 1.00 * t
-            alpha = int(80 + 175 * t)
-            surf = font_small.render(lbl, True, (235, 235, 235))
-            size = surf.get_size()
-            surf = pygame.transform.smoothscale(
-                surf,
-                (
-                    max(1, int(size[0] * scale)),
-                    max(1, int(size[1] * scale)),
-                ),
-            )
-            surf.set_alpha(alpha)
-            rect = surf.get_rect(center=(int(x), compass_rect.centery))
-            name = f"compass_lbl_{lbl}"
-            _blit_text(name, surf, rect, pad=0)
-            used_labels.append(name)
-        prev_labels = state.get("compass_labels", [])
-        for name in prev_labels:
-            if name not in used_labels:
-                _clear_area(name)
-        state["compass_labels"] = used_labels
+def _round_rect(size: Tuple[int, int], radius: float, fill, edge=None, bottom: int = 0) -> pygame.Surface:
+    """A smooth rounded rectangle: drawn three times larger and scaled down."""
+    s = 3
+    w, h = max(1, int(size[0])), max(1, int(size[1]))
+    big = pygame.Surface((w * s, h * s), pygame.SRCALPHA)
+    r = int(radius * s)
+    if edge is not None:
+        pygame.draw.rect(big, edge, big.get_rect(), border_radius=r)
+        inner = big.get_rect().inflate(-2 * s, -2 * s)
+        inner.height -= bottom * s
+        inner.y = s
+        pygame.draw.rect(big, fill, inner, border_radius=max(0, r - s))
     else:
-        _clear_area("compass_strip")
-        for name in state.get("compass_labels", []):
-            _clear_area(name)
-        state["compass_labels"] = []
+        pygame.draw.rect(big, fill, big.get_rect(), border_radius=r)
+    return pygame.transform.smoothscale(big, (w, h))
 
-    if sun_time_hours is not None:
-        hh = int(sun_time_hours) % 24
-        mm = int((sun_time_hours * 60.0) % 60)
-        time_txt = f"{hh:02d}:{mm:02d}"
-        surf = font_small.render(time_txt, True, (255, 190, 90))
-        rect = surf.get_rect(center=time_rect.center)
-        _register_area("sun_clock", time_rect, pad=0, clear_base=True)
-        hud_surf.fill((0, 0, 0, 0), time_rect)
-        pygame.draw.rect(hud_surf, (60, 60, 60), time_rect, border_radius=4)
-        pygame.draw.rect(hud_surf, (140, 140, 140), time_rect, 1, border_radius=4)
-        hud_surf.blit(surf, rect)
-    else:
-        _clear_area("sun_clock")
 
-    # vertical offset for other HUD text (keep left/right rows high even with compass present)
-    cluster_top_y = 10
+def _text(font: pygame.font.Font, text: str, colour) -> pygame.Surface:
+    return font.render(text, True, colour)
 
-    # big centered speed, lower to leave room for compass
-    speed_txt = f"{speed_mph:.1f} mph"
-    surf_speed = font_big.render(speed_txt, True, (255, 255, 255))
-    y_speed = int(bar_h * 0.65)
-    rect_speed = surf_speed.get_rect(center=(w // 2, y_speed))
-    _blit_text("speed", surf_speed, rect_speed, pad=4)
 
-    # gear & RPM below speed (with '|')
-    if rpm is not None and gear is not None:
-        gear_txt = f"{'R' if gear < 0 else gear} | {int(rpm)} RPM"
-        surf_gear = font_small.render(gear_txt, True, (255, 255, 255))
-        rect_gear = surf_gear.get_rect(
-            center=(w // 2, rect_speed.bottom + font_small.get_height() // 2)
-        )
-        _blit_text("gear", surf_gear, rect_gear)
-    else:
-        _clear_area("gear")
+def keycap(label: str, font: pygame.font.Font, u: float) -> pygame.Surface:
+    """A key as it looks on a keyboard: the label on a small raised, rounded cap."""
+    text = _text(font, label, INK)
+    h = int(font.get_height() * 1.45)
+    w = max(h, text.get_width() + int(10 * u))
+    lip = max(1, int(u))
+    cap = _round_rect((w, h), 5 * u, KEYCAP, KEYCAP_EDGE, bottom=lip)
+    cap.blit(text, ((w - text.get_width()) // 2, (h - lip - text.get_height()) // 2))
+    return cap
 
-    # left cluster: FPS, car, surface, wind
-    x_left, y = 10, cluster_top_y
-    fps_txt = f"FPS [draw/physics]: {render_fps:.1f} | {physics_fps:.1f}"
-    surf_fps = font_small.render(fps_txt, True, (255, 255, 255))
-    rect = surf_fps.get_rect(topleft=(x_left, y))
-    _blit_text("left_0", surf_fps, rect)
-    y += line_h
-    line_idx = 1
-    if car_info:
-        info_txt = f"{car_info} [#1–6]"
-        surf_info = font_small.render(info_txt, True, (255, 255, 255))
-        rect_info = surf_info.get_rect(topleft=(x_left, y))
-        _blit_text(f"left_{line_idx}", surf_info, rect_info)
-        y += line_h
-        line_idx += 1
-    if surface_info:
-        surf_surface = font_small.render(f"{surface_info} (T)", True, (255, 255, 255))
-        rect_surface = surf_surface.get_rect(topleft=(x_left, y))
-        _blit_text(f"left_{line_idx}", surf_surface, rect_surface)
-        y += line_h
-        line_idx += 1
-    wind_state = "Calm" if wind_speed_mph < 0.15 else f"{wind_label} {wind_speed_mph:.1f} mph"
-    indicator_state = "ON" if wind_vectors_enabled else "OFF"
-    wind_txt = f"Wind [W]: {wind_state} | Indicators {indicator_state}"
-    surf_wind = font_small.render(wind_txt, True, (255, 255, 255))
-    rect_wind = surf_wind.get_rect(topleft=(x_left, y))
-    _blit_text(f"left_{line_idx}", surf_wind, rect_wind)
-    line_idx += 1
-    if plan_info:
-        # What the speed plan is doing: the target speed and what it is slowing for.
-        y += line_h
-        surf_plan = font_small.render(plan_info, True, (150, 255, 170))
-        rect_plan = surf_plan.get_rect(topleft=(x_left, y))
-        _blit_text(f"left_{line_idx}", surf_plan, rect_plan)
-        line_idx += 1
 
-    prev_left = state.get("left_lines", 0)
-    for idx in range(line_idx, prev_left):
-        _clear_area(f"left_{idx}")
-    state["left_lines"] = line_idx
+def heading_label(deg: Optional[float]) -> str:
+    if deg is None:
+        return ""
+    return COMPASS[int(((deg % 360.0) + 22.5) // 45.0) % 8]
 
-    # right cluster: steer, mode, camera
-    x_right, y = w - 10, cluster_top_y
-    steer_txt = (
-        f"{controller_name}: {steer_label}: {math.degrees(steer_angle):.1f}°"
-    )
-    surf_steer = font_small.render(steer_txt, True, (255, 255, 255))
-    rect_steer = surf_steer.get_rect(topright=(x_right, y))
-    _blit_text("right_0", surf_steer, rect_steer)
 
-    y += line_h
-    mode_txt = f"Mode: {mode_names.get(render_mode, '?')} (F1/F2, B car, L sensors)"
-    surf_mode = font_small.render(mode_txt, True, (255, 255, 255))
-    rect_mode = surf_mode.get_rect(topright=(x_right, y))
-    _blit_text("right_1", surf_mode, rect_mode)
+class Hud:
+    """Draws the HUD onto a full-window surface with transparency."""
 
-    y += line_h
-    cam_txt = f"Camera: {cam_names.get(camera_mode, '?')} (C/F)"
-    surf_cam = font_small.render(cam_txt, True, (255, 255, 255))
-    rect_cam = surf_cam.get_rect(topright=(x_right, y))
-    _blit_text("right_2", surf_cam, rect_cam)
+    def __init__(self, size: Tuple[int, int]):
+        self.size = (int(size[0]), int(size[1]))
+        w, h = self.size
+        # Laid out for a 1024 x 768 window and scaled with the height.
+        self.u = u = max(0.75, min(h / 800.0, w / 1100.0))
+        self.big = _font("Light", 42 * u)
+        self.small = _font("Regular", 13 * u)
+        self.medium = _font("Medium", 13 * u)
+        self.hint_font = _font("Regular", 15 * u)
+        self.key_font = _font("Medium", 11 * u)
+        self.title_font = _font("Medium", 17 * u)
+        self.row_font = _font("Regular", 12.5 * u)
+        self.state_font = _font("Regular", 11.5 * u)
+        self.section_font = _font("Medium", 10.5 * u)
+        self.detail_font = _font("Regular", 11.5 * u)
 
-    return dirty
+        self.show_keys = False
+        self.show_details = False
+        self._panel = 0.0           # 0 hidden .. 1 fully in
+        self._hint = 0.0            # how far the hint has faded in
+        self._parked_for = 0.0
+        self._note: Optional[Tuple[pygame.Surface, float]] = None   # (picture, when it was made)
+        self.last_note: Tuple[str, str] = ("", "")
+        self._clock = time.perf_counter
+        self._last = None
+        self._surf: Optional[pygame.Surface] = None
+        self._drawn: Dict[str, Tuple[object, pygame.Rect, int]] = {}
+        self._pieces: Dict[str, Tuple[object, pygame.Surface]] = {}
+        self._details: Tuple[float, Sequence[Tuple[str, str]]] = (-1.0, ())
+
+    # -- what the player does ------------------------------------------------
+
+    def toggle_keys(self) -> None:
+        self.show_keys = not self.show_keys
+
+    def toggle_details(self) -> None:
+        self.show_details = not self.show_details
+
+    def note(self, text: str, detail: str = "") -> None:
+        """Show ``text · detail`` at the top for a moment."""
+        u = self.u
+        a = _text(self.medium, text, INK)
+        b = _text(self.small, f"  ·  {detail}", DIM) if detail else None
+        tw = a.get_width() + (b.get_width() if b else 0)
+        pad_x, pad_y = int(14 * u), int(7 * u)
+        hgt = max(a.get_height(), b.get_height() if b else 0) + 2 * pad_y
+        surf = _round_rect((tw + 2 * pad_x, hgt), 10 * u, GLASS, EDGE)
+        surf.blit(a, (pad_x, (hgt - a.get_height()) // 2))
+        if b:
+            surf.blit(b, (pad_x + a.get_width(), (hgt - b.get_height()) // 2))
+        self._note = (surf, self._clock())
+        self.last_note = (text, detail)
+
+    # -- the pieces ------------------------------------------------------------
+
+    def _piece(self, name: str, key: object, build: Callable[[], pygame.Surface]) -> Tuple[object, pygame.Surface]:
+        """The picture of ``name`` for ``key``, made again only when ``key`` changes."""
+        have = self._pieces.get(name)
+        if have is None or have[0] != key:
+            have = (key, build())
+            self._pieces[name] = have
+        return have
+
+    def _card(self, info: HudInfo, blink: bool) -> pygame.Surface:
+        u = self.u
+        pad_x, pad_top, pad_bottom = int(16 * u), int(10 * u), int(12 * u)
+        width = int(176 * u)
+        speed = _text(self.big, f"{info.speed_mph:.0f}", INK)
+        unit = _text(self.small, "mph", DIM)
+        parts = [info.gear] if info.gear else []
+        if info.rpm is not None:
+            parts.append(f"{int(round(info.rpm / 50.0) * 50):,} rpm")
+        sub = _text(self.small, "  ·  ".join(parts), DIM) if parts else None
+        driver = _text(self.medium, info.driver, ACCENT if info.auto else (AMBER if info.override else INK))
+        gap = int(8 * u)
+        height = pad_top + speed.get_height() + (sub.get_height() if sub else 0) + 2 * gap + driver.get_height() + pad_bottom
+        surf = _round_rect((width, height), 12 * u, GLASS, EDGE)
+
+        y = pad_top
+        surf.blit(speed, (pad_x, y))
+        base = y + self.big.get_ascent()
+        surf.blit(unit, (pad_x + speed.get_width() + int(6 * u), base - self.small.get_ascent()))
+        if info.signal and blink:
+            # The turn signal: a green arrow at the right of the speed.
+            cx, cy, s = width - pad_x - int(8 * u), y + speed.get_height() // 2, 7 * u
+            d = -1 if info.signal == "left" else 1
+            pts = [(cx + d * s, cy), (cx - d * s * 0.6, cy - s), (cx - d * s * 0.6, cy + s)]
+            pygame.gfxdraw.aapolygon(surf, pts, SIGNAL)
+            pygame.gfxdraw.filled_polygon(surf, pts, SIGNAL)
+        y += speed.get_height()
+        if sub:
+            surf.blit(sub, (pad_x, y))
+            y += sub.get_height()
+        y += gap
+        surf.fill((255, 255, 255, 30), (pad_x, y, width - 2 * pad_x, max(1, int(u))))
+        y += gap
+        r = max(3, int(4 * u))
+        cx, cy = pad_x + r, y + driver.get_height() // 2 + 1
+        if info.auto:
+            pygame.gfxdraw.filled_circle(surf, cx, cy, r, ACCENT)
+            pygame.gfxdraw.aacircle(surf, cx, cy, r, ACCENT)
+        else:
+            ring = AMBER if info.override else (140, 148, 158)
+            pygame.gfxdraw.aacircle(surf, cx, cy, r, ring)
+            pygame.gfxdraw.aacircle(surf, cx, cy, r - 1, ring)
+        surf.blit(driver, (pad_x + 2 * r + int(8 * u), y))
+        return surf
+
+    def _keycap(self, label: str, font: pygame.font.Font) -> pygame.Surface:
+        return keycap(label, font, self.u)
+
+    def _chip(self, parts: Sequence[pygame.Surface]) -> pygame.Surface:
+        u = self.u
+        pad_x, pad_y, gap = int(10 * u), int(5 * u), int(7 * u)
+        hgt = max(p.get_height() for p in parts) + 2 * pad_y
+        wid = sum(p.get_width() for p in parts) + gap * (len(parts) - 1) + 2 * pad_x
+        surf = _round_rect((wid, hgt), 9 * u, GLASS, EDGE)
+        x = pad_x
+        for p in parts:
+            surf.blit(p, (x, (hgt - p.get_height()) // 2))
+            x += p.get_width() + gap
+        return surf
+
+    def _hint_picture(self) -> pygame.Surface:
+        u = self.u
+        f = self.hint_font
+        parts = [self._keycap("S", self.key_font), _text(f, "Auto-steer", INK),
+                 _text(self.small, "or", FAINT), self._keycap("↑", self.key_font), _text(f, "Drive", INK)]
+        gaps = [int(10 * u), int(16 * u), int(16 * u), int(10 * u)]
+        pad_x, pad_y = int(18 * u), int(11 * u)
+        hgt = max(p.get_height() for p in parts) + 2 * pad_y
+        wid = sum(p.get_width() for p in parts) + sum(gaps) + 2 * pad_x
+        surf = _round_rect((wid, hgt), 14 * u, GLASS, EDGE)
+        x = pad_x
+        for i, p in enumerate(parts):
+            surf.blit(p, (x, (hgt - p.get_height()) // 2))
+            x += p.get_width() + (gaps[i] if i < len(gaps) else 0)
+        return surf
+
+    def _panel_picture(self, states: Dict[str, str]) -> pygame.Surface:
+        u = self.u
+        w, h = self.size
+        pw = int(272 * u)
+        surf = pygame.Surface((pw, h), pygame.SRCALPHA)
+        surf.fill(PANEL)
+        surf.fill((255, 255, 255, 16), (0, 0, max(1, int(u)), h))
+        pad = int(18 * u)
+        y = pad
+        title = _text(self.title_font, "Keys", INK)
+        close = _text(self.state_font, "H to close", FAINT)
+        surf.blit(title, (pad, y))
+        surf.blit(close, (pw - pad - close.get_width(), y + title.get_height() - close.get_height() - int(2 * u)))
+        y += title.get_height() + int(4 * u)
+        key_col = int(62 * u)
+        for section, rows in KEYS:
+            y += int(12 * u)
+            label = _text(self.section_font, section, FAINT)
+            surf.blit(label, (pad, y))
+            y += label.get_height() + int(4 * u)
+            for n, (keys, what, state_name) in enumerate(rows):
+                caps = [self._keycap(k, self.key_font) for k in keys]
+                row_h = max(c.get_height() for c in caps) + int(7 * u)
+                x = pad
+                for c in caps:
+                    surf.blit(c, (x, y + (row_h - c.get_height()) // 2))
+                    x += c.get_width() + int(3 * u)
+                strong = section == "Drive" and n < 4
+                text = _text(self.row_font, what, INK if strong else (196, 202, 210))
+                surf.blit(text, (pad + key_col + int(8 * u), y + (row_h - text.get_height()) // 2))
+                value = states.get(state_name, "") if state_name else ""
+                if value:
+                    v = _text(self.state_font, value, ACCENT if value == "On" else (150, 158, 168))
+                    surf.blit(v, (pw - pad - v.get_width(), y + (row_h - v.get_height()) // 2))
+                y += row_h
+        return surf
+
+    def _details_picture(self, rows: Sequence[Tuple[str, str]]) -> pygame.Surface:
+        u = self.u
+        f = self.detail_font
+        label_w = int(62 * u)
+        lines = [(_text(f, a, FAINT), _text(f, b, (205, 211, 218))) for a, b in rows]
+        pad_x, pad_y = int(12 * u), int(8 * u)
+        step = int(f.get_height() * 1.25)
+        wid = max((label_w + b.get_width() for _, b in lines), default=0) + 2 * pad_x
+        hgt = step * len(lines) + 2 * pad_y
+        surf = _round_rect((wid, hgt), 10 * u, GLASS, EDGE)
+        y = pad_y
+        for a, b in lines:
+            surf.blit(a, (pad_x, y))
+            surf.blit(b, (pad_x + label_w, y))
+            y += step
+        return surf
+
+    # -- drawing ---------------------------------------------------------------
+
+    def _layout(self, info: HudInfo, now: float, dt: float) -> Dict[str, Tuple[object, pygame.Surface, Tuple[int, int], int]]:
+        """Every piece to show: name -> (key, picture, top-left, alpha)."""
+        u = self.u
+        w, h = self.size
+        out: Dict[str, Tuple[object, pygame.Surface, Tuple[int, int], int]] = {}
+
+        # The keys panel slides in from the right; while it is in, the chips and hint step aside.
+        target = 1.0 if self.show_keys else 0.0
+        step = dt / SLIDE
+        self._panel = min(target, self._panel + step) if target > self._panel else max(target, self._panel - step)
+        ease = 1.0 - (1.0 - self._panel) ** 3
+        if self._panel > 0.0:
+            key, pic = self._piece("panel", tuple(sorted(info.states.items())), lambda: self._panel_picture(info.states))
+            x = int(w - pic.get_width() * ease)
+            out["panel"] = (key, pic, (x, 0), 255)
+
+        # The card.
+        blink = bool(info.signal) and (now % 0.8) < 0.45
+        card_key = (round(info.speed_mph), info.gear, None if info.rpm is None else int(round(info.rpm / 50.0)),
+                    info.driver, info.auto, info.override, info.signal, blink)
+        key, pic = self._piece("card", card_key, lambda: self._card(info, blink))
+        m = int(20 * u)
+        out["card"] = (key, pic, (m, h - m - pic.get_height()), 255)
+
+        # The chips, top right.
+        chips_alpha = int(255 * (1.0 - ease))
+        if chips_alpha > 0:
+            x = w - int(16 * u)
+            key, pic = self._piece("keys_chip", 0, lambda: self._chip([self._keycap("H", self.key_font),
+                                                                     _text(self.small, "Keys", (217, 222, 228))]))
+            x -= pic.get_width()
+            out["keys_chip"] = (key, pic, (x, int(16 * u)), chips_alpha)
+            where = "  ·  ".join(t for t in (info.clock, heading_label(info.heading_deg)) if t)
+            if where:
+                key, pic = self._piece("where_chip", where, lambda: self._chip([_text(self.small, where, (217, 222, 228))]))
+                x -= pic.get_width() + int(8 * u)
+                out["where_chip"] = (key, pic, (x, int(16 * u)), chips_alpha)
+
+        # The hint, while parked with no one driving.
+        self._parked_for = self._parked_for + dt if info.parked else 0.0
+        want = self._parked_for > HINT_DELAY and not self.show_keys and not info.free_camera
+        self._hint = min(1.0, self._hint + dt / FADE) if want else max(0.0, self._hint - dt / FADE)
+        if self._hint > 0.0:
+            key, pic = self._piece("hint", 0, self._hint_picture)
+            rise = int(8 * u * (1.0 - self._hint))
+            pos = ((w - pic.get_width()) // 2, h - int(34 * u) - pic.get_height() + rise)
+            out["hint"] = (key, pic, pos, int(255 * self._hint))
+
+        # A note, top centre.
+        if self._note is not None:
+            pic, made = self._note
+            age = now - made
+            if age > NOTE_HOLD + NOTE_FADE:
+                self._note = None
+            else:
+                alpha = 1.0 if age < NOTE_HOLD else 1.0 - (age - NOTE_HOLD) / NOTE_FADE
+                alpha = min(alpha, age / 0.15) if age < 0.15 else alpha
+                out["note"] = (id(pic), pic, ((w - pic.get_width()) // 2, int(18 * u)), int(255 * max(0.0, alpha)))
+
+        # Details, top left, refreshed four times a second.
+        if self.show_details and info.details:
+            if now - self._details[0] > 0.25:
+                self._details = (now, tuple(info.details))
+            rows = self._details[1]
+            key, pic = self._piece("details", rows, lambda: self._details_picture(rows))
+            out["details"] = (key, pic, (int(16 * u), int(16 * u)), 255)
+        return out
+
+    def draw(self, surf: pygame.Surface, info: HudInfo) -> List[pygame.Rect]:
+        """Bring ``surf`` up to date and return the rectangles that changed."""
+        now = self._clock()
+        dt = 0.0 if self._last is None else min(0.1, now - self._last)
+        self._last = now
+        if surf is not self._surf or surf.get_size() != self.size:
+            # A new surface: start from nothing and send all of it.
+            self._surf = surf
+            self._drawn = {}
+            surf.fill((0, 0, 0, 0))
+            dirty = [surf.get_rect()]
+        else:
+            dirty = []
+
+        pieces = self._layout(info, now, dt)
+        shown: Dict[str, Tuple[object, pygame.Rect, int]] = {}
+        for name, (key, pic, pos, alpha) in pieces.items():
+            rect = pygame.Rect(pos, pic.get_size())
+            shown[name] = (key, rect, alpha)
+            if self._drawn.get(name) != shown[name]:
+                dirty.append(rect)
+                if name in self._drawn:
+                    dirty.append(self._drawn[name][1])
+        for name, (_, rect, _) in self._drawn.items():
+            if name not in shown:
+                dirty.append(rect)
+        self._drawn = shown
+        if not dirty:
+            return []
+
+        # Clear what changed and draw again every piece that touches it, in order.
+        bounds = surf.get_rect()
+        dirty = [r.clip(bounds) for r in _merge(dirty)]
+        dirty = [r for r in dirty if r.width > 0 and r.height > 0]
+        order = ("details", "card", "where_chip", "keys_chip", "hint", "note", "panel")
+        for r in dirty:
+            surf.set_clip(r)
+            surf.fill((0, 0, 0, 0), r)
+            for name in order:
+                if name not in pieces:
+                    continue
+                _, pic, pos, alpha = pieces[name]
+                if not r.colliderect(shown[name][1]):
+                    continue
+                pic.set_alpha(alpha if alpha < 255 else None)
+                surf.blit(pic, pos)
+        surf.set_clip(None)
+        return dirty
+
+
+def _merge(rects: List[pygame.Rect]) -> List[pygame.Rect]:
+    """Join rectangles that overlap, so nothing is cleared or sent twice."""
+    out: List[pygame.Rect] = []
+    for r in rects:
+        r = pygame.Rect(r)
+        merged = True
+        while merged:
+            merged = False
+            for i, o in enumerate(out):
+                if o.colliderect(r):
+                    r = r.union(out.pop(i))
+                    merged = True
+                    break
+        out.append(r)
+    return out
+
+
+__all__ = ["Hud", "HudInfo", "KEYS", "heading_label", "keycap"]

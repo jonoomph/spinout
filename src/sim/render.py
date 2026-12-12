@@ -1393,14 +1393,19 @@ class RenderContext:
         self.sun_vao.render(moderngl.TRIANGLE_FAN)
         self.ctx.wireframe = was_wire
 
-    def render_overlay(self, surf) -> None:
-        """Draw a full-screen picture (with its own transparency) over everything."""
+    def render_overlay(self, surf, upload: bool = True) -> None:
+        """Draw a full-screen picture (with its own transparency) over everything.
+
+        With ``upload`` false the picture is the one sent last time.
+        """
         self.ctx.viewport = (0, 0, self.width, self.height)
         w, h = surf.get_size()
         if self.overlay_tex is None or self.overlay_tex.size != (w, h):
             self.overlay_tex = self.ctx.texture((w, h), 4)
             self.overlay_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
-        self.overlay_tex.write(pygame.image.tostring(surf, "RGBA", True))
+            upload = True
+        if upload:
+            self.overlay_tex.write(pygame.image.tostring(surf, "RGBA", True))
         was_wireframe = self.ctx.wireframe
         self.ctx.wireframe = False
         self.overlay_tex.use(0)

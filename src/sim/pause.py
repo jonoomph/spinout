@@ -1,67 +1,93 @@
-"""The pause screen: the frozen scene dimmed, and how the drive has gone."""
+"""The pause and end-of-drive screen: the frozen scene dimmed, and one card over it.
+
+The card is the HUD's dark glass: a title, how the drive has gone, and under a
+thin line the keys that can be pressed, drawn as keys.
+"""
 
 from __future__ import annotations
 
-from typing import List, Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 import pygame
 
-_DIM = (8, 10, 14, 170)
-_TITLE = (240, 240, 240)
-_LABEL = (170, 178, 190)
-_VALUE = (245, 245, 245)
-_SUB = (130, 138, 150)
-_HINT = (200, 205, 215)
+from .hud import AMBER, DIM, EDGE, FAINT, INK, _font, _round_rect, _text, keycap
 
-_fonts: dict = {}
+_DIM = (8, 10, 14, 150)
+_CARD = (12, 14, 18, 235)
 
-
-def _font(size: int, bold: bool = False) -> pygame.font.Font:
-    key = (size, bold)
-    if key not in _fonts:
-        if not pygame.font.get_init():
-            pygame.font.init()
-        _fonts[key] = pygame.font.SysFont(None, size, bold=bold)
-    return _fonts[key]
+# What can be pressed: (key, what it does).
+PAUSED_ACTIONS: Tuple[Tuple[str, str], ...] = (("Esc", "Exit"), ("Enter", "Start over"), ("Any key", "Keep driving"))
+ENDED_ACTIONS: Tuple[Tuple[str, str], ...] = (("Esc", "Exit"), ("Enter", "Start over"))
 
 
 def draw_pause(surf: pygame.Surface, stats: Sequence[Tuple[str, str]], title: str = "Paused",
-               hint: str = "Esc  exit        Enter  start over        any other key  keep driving") -> None:
-    """Fill ``surf`` (full screen, with transparency) with the pause screen."""
+               actions: Optional[Sequence[Tuple[str, str]]] = None, alert: bool = False) -> None:
+    """Fill ``surf`` (full screen, with transparency) with the pause screen.
+
+    ``stats`` are ``(label, value)`` rows; a label starting with two spaces is a
+    detail of the row above it.  ``alert`` shows the title in amber (a crash).
+    """
     w, h = surf.get_size()
     surf.fill(_DIM)
-    scale = max(0.6, min(w / 1280.0, h / 720.0))
-    title_font = _font(int(64 * scale), bold=True)
-    row_font = _font(int(30 * scale))
-    hint_font = _font(int(26 * scale))
-    gap = int(row_font.get_linesize() * 1.15)
+    u = max(0.6, min(h / 800.0, w / 1100.0))
+    title_font = _font("Light", 34 * u)
+    row_font = _font("Regular", 15 * u)
+    sub_font = _font("Regular", 13 * u)
+    value_font = _font("Medium", 15 * u)
+    key_font = _font("Medium", 12 * u)
+    act_font = _font("Regular", 13.5 * u)
+    actions = PAUSED_ACTIONS if actions is None else actions
 
-    lines: List[Tuple[pygame.Surface, pygame.Surface]] = []
+    pad_x, pad_y = int(32 * u), int(26 * u)
+    indent = int(16 * u)
+    col_gap = int(40 * u)
+
+    lines = []
     for label, value in stats:
         sub = label.startswith("  ")
-        colour = _SUB if sub else _LABEL
-        lines.append((row_font.render(label.strip(), True, colour),
-                      row_font.render(value, True, _SUB if sub else _VALUE)))
-    label_w = max((l.get_width() for l, _ in lines), default=0)
-    value_w = max((v.get_width() for _, v in lines), default=0)
-    col_gap = int(48 * scale)
-    table_w = label_w + col_gap + value_w
+        f = sub_font if sub else row_font
+        lines.append((sub, _text(f, label.strip(), FAINT if sub else DIM),
+                      _text(sub_font if sub else value_font, value, DIM if sub else INK)))
+    row_h = int(row_font.get_linesize() * 1.5)
+    sub_h = int(sub_font.get_linesize() * 1.35)
 
-    title = title_font.render(title, True, _TITLE)
-    hint = hint_font.render(hint, True, _HINT)
-    block_h = title.get_height() + int(24 * scale) + gap * len(lines) + int(28 * scale) + hint.get_height()
-    y = max(int(20 * scale), (h - block_h) // 2)
+    # The keys, as one centred row.
+    pieces = []
+    for key, what in actions:
+        pieces.append((keycap(key, key_font, u), _text(act_font, what, INK)))
+    act_gap, inner_gap = int(26 * u), int(9 * u)
+    act_w = sum(c.get_width() + inner_gap + t.get_width() for c, t in pieces) + act_gap * max(0, len(pieces) - 1)
+    act_h = max((c.get_height() for c, _ in pieces), default=0)
 
-    surf.blit(title, ((w - title.get_width()) // 2, y))
-    y += title.get_height() + int(24 * scale)
-    left = (w - table_w) // 2
-    for (label, value), (label_text, _) in zip(lines, stats):
-        indent = int(24 * scale) if label_text.startswith("  ") else 0
-        surf.blit(label, (left + indent, y))
-        surf.blit(value, (left + table_w - value.get_width(), y))
-        y += gap
-    y += int(28 * scale)
-    surf.blit(hint, ((w - hint.get_width()) // 2, y))
+    head = _text(title_font, title, AMBER if alert else INK)
+    table_w = max((l.get_width() + (indent if sub else 0) for sub, l, _ in lines), default=0) + col_gap + \
+        max((v.get_width() for _, _, v in lines), default=0)
+    card_w = max(table_w, act_w, head.get_width(), int(360 * u)) + 2 * pad_x
+    table_h = sum(sub_h if sub else row_h for sub, _, _ in lines)
+    rule_gap = int(20 * u)
+    card_h = pad_y + head.get_height() + int(16 * u) + table_h + rule_gap * 2 + act_h + pad_y
+    card = _round_rect((card_w, card_h), 16 * u, _CARD, EDGE)
+
+    y = pad_y
+    card.blit(head, (pad_x, y))
+    y += head.get_height() + int(16 * u)
+    right = card_w - pad_x
+    for sub, label, value in lines:
+        step = sub_h if sub else row_h
+        card.blit(label, (pad_x + (indent if sub else 0), y + (step - label.get_height()) // 2))
+        card.blit(value, (right - value.get_width(), y + (step - value.get_height()) // 2))
+        y += step
+    y += rule_gap
+    card.fill((255, 255, 255, 28), (pad_x, y, card_w - 2 * pad_x, max(1, int(u))))
+    y += rule_gap
+    x = (card_w - act_w) // 2
+    for cap, text in pieces:
+        card.blit(cap, (x, y + (act_h - cap.get_height()) // 2))
+        x += cap.get_width() + inner_gap
+        card.blit(text, (x, y + (act_h - text.get_height()) // 2))
+        x += text.get_width() + act_gap
+
+    surf.blit(card, ((w - card_w) // 2, max(int(16 * u), (h - card_h) // 2)))
 
 
-__all__ = ["draw_pause"]
+__all__ = ["draw_pause", "PAUSED_ACTIONS", "ENDED_ACTIONS"]
