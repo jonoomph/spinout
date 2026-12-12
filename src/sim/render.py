@@ -119,6 +119,7 @@ class RenderContext:
         self.hud_vao = self.ctx.vertex_array(self.prog2d, self.hud_vbo, 'in_pos', 'in_tex')
         self.hud_tex = None
         self.hud_tex_size = None
+        self.overlay_tex = None
         self.main_vbo = None
         self.shock_vbo = None
         self.main_vao = None
@@ -1391,6 +1392,24 @@ class RenderContext:
         self.ctx.wireframe = False
         self.sun_vao.render(moderngl.TRIANGLE_FAN)
         self.ctx.wireframe = was_wire
+
+    def render_overlay(self, surf) -> None:
+        """Draw a full-screen picture (with its own transparency) over everything."""
+        self.ctx.viewport = (0, 0, self.width, self.height)
+        w, h = surf.get_size()
+        if self.overlay_tex is None or self.overlay_tex.size != (w, h):
+            self.overlay_tex = self.ctx.texture((w, h), 4)
+            self.overlay_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+        self.overlay_tex.write(pygame.image.tostring(surf, "RGBA", True))
+        was_wireframe = self.ctx.wireframe
+        self.ctx.wireframe = False
+        self.overlay_tex.use(0)
+        self.prog2d['tex'] = 0
+        self.ctx.disable(moderngl.DEPTH_TEST)
+        self.ctx.enable(moderngl.BLEND)
+        self.hud_vao.render(moderngl.TRIANGLES)
+        self.ctx.enable(moderngl.DEPTH_TEST)
+        self.ctx.wireframe = was_wireframe
 
     def render_hud(self, hud_surf, dirty_rects=None, upload=True):
         """Show the HUD; with ``upload`` false, as it was last sent to the graphics card."""

@@ -416,3 +416,26 @@ def test_a_lane_change_to_pass_is_the_intent():
     frame = device.read(images=False, labels=False)
     assert INTENTS[int(np.argmax(frame.intent))] == "lane_change_left"
     assert frame.intent_distance == pytest.approx(40.0, abs=2.0)
+
+
+def test_stats_count_the_drive():
+    env = _env("crossroad", 4)
+    _run(env, 15.0)
+    rows = dict(env.stats())
+    assert env.distance_m > 50.0 and env.top_speed > 5.0
+    assert rows["Time driving"] == "0:15"
+    assert rows["Score (cost, lower is better)"] == "15"
+    assert rows["Route"].endswith("mi") and "%" in rows["Route"]
+
+
+def test_pause_screen_draws_the_stats():
+    import pygame
+    from src.sim.pause import draw_pause
+
+    pygame.font.init()
+    surf = pygame.Surface((640, 360), pygame.SRCALPHA)
+    draw_pause(surf, [("Score", "12"), ("  time", "12"), ("Distance", "0.10 mi")])
+    # Dimmed all over, with lighter text in the middle.
+    assert surf.get_at((5, 5)).a > 100
+    middle = pygame.surfarray.pixels3d(surf)[200:440, 60:300]
+    assert middle.max() > 200

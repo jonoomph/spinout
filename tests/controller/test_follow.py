@@ -1,6 +1,7 @@
 """Adaptive cruise: picking the lead and keeping the gap."""
 
 import numpy as np
+import pytest
 
 from src.controllers.follow import FollowGains, Lead, follow_accel, path_offset
 from src.controllers.longitudinal import SpeedController
@@ -56,3 +57,25 @@ def test_the_pedals_take_the_lower_of_plan_and_lead():
         t_held, b_held = held.step(_telemetry(10.0, 20.0), None, 0.1, follow=-2.0)
     assert t_free > 0.2 and b_free == 0.0
     assert t_held == 0.0 and b_held > 0.05
+
+
+def test_far_traffic_on_a_bend_is_placed_in_its_own_lane():
+    """Measured from the line itself, not a line carried on straight from the preview's end."""
+    from src.controllers.follow import _beside_line_points
+
+    # A road bending left with a 300 m radius, the car at its start heading up z.
+    r = 300.0
+    stations = np.arange(0.0, 250.0, 1.0)
+    angle = stations / r
+    xs, zs = r - r * np.cos(angle), r * np.sin(angle)
+    # Left-pointing normal: towards the centre of the bend at (r, 0).
+    nx, nz = np.cos(angle), -np.sin(angle)
+    points = np.column_stack([xs, zs, nx, nz])
+    # An oncoming car 150 m round the bend, 7 m to the left of the line (the far lanes).
+    k = 150
+    car = np.array([xs[k] + 7.0 * nx[k], zs[k] + 7.0 * nz[k]])
+    beside = _beside_line_points(points, stations, car[None, :], np.array([150.0]), np.array([95.0]))
+    assert beside[0] == pytest.approx(7.0, abs=0.3)
+    # Carried on straight from the car, the same car looks to be 30 m off to the left:
+    # and on a right-hand bend, it would look to be in the car's own lane.
+    assert abs(car[0] - 0.0) > 30.0

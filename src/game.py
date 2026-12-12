@@ -87,10 +87,32 @@ def main() -> None:
     auto_steer_enabled = False
 
     done = False
+    # Esc pauses: the scene freezes, dimmed, with the drive's stats over it.
+    # Esc again quits; any other key drives on.  (In the free camera, Esc
+    # first goes back to the car.)
+    paused = False
+    clock = pygame.time.Clock()
     lever_held = 0.0            # how long the key that would change direction has been held at a standstill
     info: dict = {}
     while not done:
         events = pygame.event.get()
+        if paused:
+            for event in events:
+                if event.type == pygame.QUIT:
+                    done = True
+                elif event.type == pygame.KEYDOWN:
+                    if event.key == pygame.K_ESCAPE:
+                        done = True
+                    else:
+                        paused = False
+                        env.resume()
+            if paused and not done:
+                env.show_paused()
+                clock.tick(30)
+            continue
+        if any(e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE for e in events) and env.camera_mode != 3:
+            paused = True
+            events = [e for e in events if not (e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE)]
         for event in events:
             if event.type == pygame.QUIT:
                 done = True
@@ -139,8 +161,20 @@ def main() -> None:
             brake=brake / BRAKE_MAX,
         )
 
+        if paused:
+            env.show_paused()
+            continue
         obs, reward, terminated, truncated, info = env.step(command, events)
-        done = done or terminated or truncated
+        if (terminated or truncated) and not done:
+            # The drive is over: show how it went until Esc (or the window is closed).
+            title = "Crashed" if info.get("reason") == "crash" else "Drive over"
+            while not done:
+                for event in pygame.event.get():
+                    if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
+                        done = True
+                if not done:
+                    env.show_paused(title=title, hint="Esc  quit")
+                    clock.tick(30)
 
         if info.get("reset"):
             controller.attach(env)

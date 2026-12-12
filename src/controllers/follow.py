@@ -107,6 +107,43 @@ class LeadFinder:
             self._radar, self._env = Radar(env), env
         return self._radar
 
+    @staticmethod
+    def _beside_line(env, radar, ahead: np.ndarray, left: np.ndarray) -> Optional[np.ndarray]:
+        """How far left of the driving line each track is, from the line itself [m].
+
+        The line is the planner's, as far ahead as anything is seen, so a car
+        on a bend 150 m away is placed in its own lane and not where a line
+        carried on straight from the end of the short preview would be.
+        None where the planner cannot say.
+        """
+        planner = getattr(env, "_planner", None)
+        projection = getattr(planner, "_last_projection", None)
+        if planner is None or projection is None or planner.s.size < 2:
+            return None
+        try:
+            position, forward, right, _ = radar.pose()
+        except Exception:
+            return None
+        s0 = float(projection[0])
+        lo = max(float(planner.s[0]), s0 - 15.0)
+        points = planner.driving_line_points(lo, s0 + float(np.max(ahead)) + 40.0, step=1.0)
+        if len(points) < 2:
+            return None
+        points = np.asarray(points, dtype=float)
+        stations = lo + np.arange(len(points), dtype=float)
+        pos = np.array([position[0], position[2]])
+        fwd = np.array([forward[0], forward[2]])
+        rgt = np.array([right[0], right[2]])
+        fwd /= max(np.linalg.norm(fwd), 1e-9)
+        rgt /= max(np.linalg.norm(rgt), 1e-9)
+        where = pos[None, :] + fwd[None, :] * ahead[:, None] - rgt[None, :] * left[:, None]
+        # Where along the line each should be: about as far on as it is ahead,
+        # less on a bend, never more.
+        expect = s0 + ahead
+        window = 20.0 + 0.5 * ahead
+        beside = _beside_line_points(points[:, [0, 1, 2, 3]], stations, where, expect, window)
+        return None if np.isnan(beside).all() else beside
+
     def find(self, env, telemetry: TelemetrySnapshot, dt: float) -> Optional[Lead]:
         radar = self._radar_of(env)
         if radar is None:
@@ -124,7 +161,9 @@ class LeadFinder:
             # Where each is by now.
             ahead = np.maximum(np.array([t.long_dist + t.rel_speed * age for t in tracks]), 0.1)
             left = -np.array([t.lat_dist for t in tracks])
-            beside = left - path_offset(telemetry, ahead)
+            beside = self._beside_line(env, radar, ahead, left)
+            fallback = left - path_offset(telemetry, ahead)
+            beside = fallback if beside is None else np.where(np.isnan(beside), fallback, beside)
             off = np.abs(beside)
             speed = v + np.array([t.rel_speed for t in tracks])
             self.seen = (ahead, beside, speed, np.array([t.kind for t in tracks]))
@@ -143,6 +182,27 @@ class LeadFinder:
             else:
                 self._kept = Lead(max(k.distance - k.closing * dt, 0.0), k.speed, k.closing, k.kind)
         return self._kept
+
+
+def _beside_line_points(points: np.ndarray, stations: np.ndarray, where: np.ndarray,
+                        expect: np.ndarray, window: np.ndarray) -> np.ndarray:
+    """Signed distance (left-positive) of each of ``where`` from a line.
+
+    ``points`` is ``(n, 4)``: x, z and the left-pointing normal of the line at
+    each of ``stations``.  Each point is measured from the nearest part of the
+    line within ``window`` of the station it is expected at (a road can pass
+    near itself further on).  NaN where there is no line near enough.
+    """
+    out = np.full(len(where), np.nan)
+    for i, (p, s_exp, w) in enumerate(zip(where, expect, window)):
+        near = np.abs(stations - s_exp) <= w
+        if not near.any():
+            continue
+        cand = points[near]
+        d = cand[:, :2] - p[None, :]
+        j = int(np.argmin(np.einsum("ij,ij->i", d, d)))
+        out[i] = float(np.dot(p - cand[j, :2], cand[j, 2:4]))
+    return out
 
 
 def follow_accel(lead: Lead, v: float, gains: FollowGains) -> float:

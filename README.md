@@ -64,7 +64,7 @@ pip install -r requirements.txt
 python -m src.game
 ```
 
-Press `S` in the demo to toggle self-driving, or `O` to engage openpilot (see [Driving with openpilot](#driving-with-openpilot)).
+Press `S` in the demo to toggle self-driving, or `O` to engage openpilot (see [Driving with openpilot](#driving-with-openpilot)). `Esc` pauses: the scene freezes, dimmed, with your score (one point a second plus any crash penalty, lower is better), distance, speeds, route progress and stop signs; `Esc` again quits and any other key drives on. The same screen shows when a drive ends in a crash.
 
 While the world is being built a loading screen plays: a car picked at random rolls out of the dark and settles on its springs, mirrored in a black floor, as people walk, run and cycle past in front of it. It is a different car and a different crowd every time, and no two people on screen are the same. When the world is ready it keeps playing until you press a key.
 

@@ -18,7 +18,7 @@ import math
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 from itertools import product
 
 import numpy as np
@@ -181,6 +181,8 @@ class Environment:
         self.step_count = 0
         self.time = 0.0
         self.episode_cost = 0.0
+        self.distance_m = 0.0
+        self.top_speed = 0.0
         self.plan: Dict = {}
         self.termination_reason: Optional[str] = None
         self._planner = PlannerPreviewer()
@@ -528,6 +530,8 @@ class Environment:
         self.step_count = 0
         self.time = 0.0
         self.episode_cost = 0.0
+        self.distance_m = 0.0
+        self.top_speed = 0.0
         self.termination_reason = None
         self._realtime_anchor = None
         self._setup_traffic()
@@ -810,6 +814,8 @@ class Environment:
         self.step_count = 0
         self.time = 0.0
         self.episode_cost = 0.0
+        self.distance_m = 0.0
+        self.top_speed = 0.0
         self.termination_reason = None
         self._realtime_anchor = None
 
@@ -1564,6 +1570,9 @@ class Environment:
         if ranging is not None and len(ranging):
             self.render_ctx.render_debug_lines(ranging, self.render_ctx._current_mvp)
         self._draw_hud()
+        paused = self.__dict__.get("_paused_overlay")
+        if paused is not None:
+            self.render_ctx.render_overlay(paused)
         pygame.display.flip()
 
     def _ranging_overlay(self) -> np.ndarray:
@@ -1726,6 +1735,60 @@ class Environment:
                 )
             self.render_ctx.render_car(car_lines, mvp)
         self.render_ctx.render_weather(mvp, dt)
+
+    def stats(self) -> List[Tuple[str, str]]:
+        """How the drive has gone so far, as ``(label, value)`` rows for a person to read."""
+        rows: List[Tuple[str, str]] = []
+        penalties = float(self.crash["penalty"]) if getattr(self, "crash", None) else 0.0
+        rows.append(("Score (cost, lower is better)", f"{self.episode_cost:,.0f}"))
+        rows.append(("  time", f"{self.episode_cost - penalties:,.0f}"))
+        rows.append(("  penalties", f"{penalties:,.0f}"))
+        minutes, seconds = divmod(int(self.time + 1e-6), 60)
+        rows.append(("Time driving", f"{minutes}:{seconds:02d}"))
+        miles = self.distance_m / 1609.344
+        rows.append(("Distance", f"{miles:.2f} mi"))
+        if self.time > 1.0:
+            rows.append(("Average speed", f"{self.distance_m / self.time * 2.23694:.0f} mph"))
+        rows.append(("Top speed", f"{self.top_speed * 2.23694:.0f} mph"))
+        route = self.world.route if getattr(self, "world", None) is not None else None
+        projection = self._planner._last_projection if getattr(self, "_planner", None) is not None else None
+        if route is not None and projection is not None and route.length > 0.0:
+            done = min(max(float(projection[0]) / route.length, 0.0), 1.0)
+            rows.append(("Route", f"{done * 100:.0f}% of {route.length / 1609.344:.1f} mi"))
+        stops = getattr(getattr(self, "_planner", None), "speed", None)
+        stops = getattr(stops, "stops", []) or []
+        signs = [p for p in stops if p.kind == "stop_sign" and p.cleared]
+        if signs:
+            ran = sum(1 for p in signs if p.ran)
+            rows.append(("Stop signs", f"{len(signs) - ran} stopped, {ran} run"))
+        lights = [p for p in stops if p.kind == "signal" and p.cleared]
+        if lights:
+            rows.append(("Red lights run", f"{sum(1 for p in lights if p.ran)} of {len(lights)}"))
+        crash = getattr(self, "crash", None)
+        if crash:
+            rows.append(("Crash", f"hit a {crash['kind']} at {crash['speed'] * 2.23694:.0f} mph"))
+        return rows
+
+    def show_paused(self, stats: Optional[List[Tuple[str, str]]] = None, **text) -> None:
+        """Draw the frozen scene, dimmed, with the drive's stats over it.  Nothing moves."""
+        import pygame
+        from .pause import draw_pause
+
+        if getattr(self, "render_ctx", None) is None or self.car is None:
+            return
+        size = (self.width, self.height)
+        surf = getattr(self, "_pause_surf", None)
+        if surf is None or surf.get_size() != size:
+            surf = self._pause_surf = pygame.Surface(size, pygame.SRCALPHA)
+        draw_pause(surf, stats if stats is not None else self.stats(), **text)
+        overlay = getattr(self.render_ctx, "render_overlay", None)
+        self._paused_overlay = surf if overlay is not None else None
+        self._render(0.0)
+        self._paused_overlay = None
+
+    def resume(self) -> None:
+        """Carry on after a pause from where the clock stood (no catching up)."""
+        self._realtime_anchor = None
 
     def _draw_hud(self) -> None:
         import numpy as np
@@ -2029,6 +2092,9 @@ class Environment:
         obs = self._get_obs()
 
         step_cost = self.dt
+        speed_now = float(np.linalg.norm(self.car.body.vel))
+        self.distance_m += speed_now * self.dt
+        self.top_speed = max(self.top_speed, speed_now)
         hit = self._step_traffic()
         if hit is not None:
             self.crash = {"kind": hit.kind, "penalty": float(self.crash_penalties.get(hit.kind, 0.0)),
