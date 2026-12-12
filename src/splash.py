@@ -500,6 +500,9 @@ def open_window(size: Optional[Tuple[int, int]] = None):
     pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, 24)
     surface = pygame.display.set_mode(size, pygame.OPENGL | pygame.DOUBLEBUF)
     moderngl.init_context()
+    from src.sim import window
+
+    window.apply()      # fullscreen over the panels, unless F11 has asked for a window
     # The environment keeps a window it knows to be OpenGL rather than opening another.
     environment._GL_WINDOW = (surface, surface.get_flags())
     return surface

@@ -66,6 +66,7 @@ KEYS: Sequence[Tuple[str, Sequence[Tuple[Tuple[str, ...], str, Optional[str]]]]]
     ("View", (
         (("C",), "Camera", "camera"),
         (("F",), "Free camera", None),
+        (("F11",), "Fullscreen", "fullscreen"),
         (("H",), "This panel", None),
     )),
     ("More", (
@@ -196,6 +197,7 @@ class Hud:
         self._hint = 0.0            # how far the hint has faded in
         self._parked_for = 0.0
         self._note: Optional[Tuple[pygame.Surface, float]] = None   # (picture, when it was made)
+        self.last_note: Tuple[str, str] = ("", "")
         self._clock = time.perf_counter
         self._last = None
         self._surf: Optional[pygame.Surface] = None
@@ -224,6 +226,7 @@ class Hud:
         if b:
             surf.blit(b, (pad_x + a.get_width(), (hgt - b.get_height()) // 2))
         self._note = (surf, self._clock())
+        self.last_note = (text, detail)
 
     # -- the pieces ------------------------------------------------------------
 

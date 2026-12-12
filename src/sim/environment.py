@@ -91,6 +91,13 @@ DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 _GL_WINDOW = None
 
 
+def _window_kind(flags: int) -> int:
+    """A window's flags without those F11 changes (fullscreen, resizable, frameless)."""
+    import pygame
+
+    return flags & ~(pygame.FULLSCREEN | pygame.RESIZABLE | pygame.NOFRAME)
+
+
 class Environment:
     """Spinout simulator wrapped in a Gym-style API.
 
@@ -968,6 +975,37 @@ class Environment:
             self.camera_mode = new_mode
             self._last_car_camera_mode = new_mode
 
+    def _follow_window_size(self) -> None:
+        """Draw at the window's size when it changes (F11, or the window dragged larger)."""
+        from . import window
+
+        size = window.size()
+        if size is None or size == (self.width, self.height) or min(size) < 64:
+            return
+        self._resize(size)
+
+    def _resize(self, size: Tuple[int, int]) -> None:
+        """Draw at ``size`` from now on.
+
+        Only what depends on the size is changed: the projection, and the HUD
+        and pause pictures.  Nothing on the graphics card is made again, so
+        the switch is instant.
+        """
+        import pygame
+        from .hud import Hud
+
+        global WIDTH, HEIGHT
+        self.width, self.height = WIDTH, HEIGHT = int(size[0]), int(size[1])
+        self.render_ctx.set_view_size(self.width, self.height)
+        self.hud_surf = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
+        old = self.__dict__.get("hud")
+        self.hud = Hud((self.width, self.height))
+        if old is not None:
+            self.hud.show_keys, self.hud.show_details = old.show_keys, old.show_details
+            if old._note is not None:
+                self.hud.note(*old.last_note)
+        self._pause_surf = None
+
     def hud_note(self, text: str, detail: str = "") -> None:
         """Show a short note at the top of the screen, if there is a screen."""
         self._hud_call("note", text, detail)
@@ -1392,8 +1430,11 @@ class Environment:
 
         if not pygame.display.get_init():
             pygame.display.init()
+        from . import window
+
         if pygame.display.get_surface():
-            self.width, self.height = pygame.display.get_surface().get_size()
+            # The window's own size: the display surface keeps the size it was made at.
+            self.width, self.height = window.size() or pygame.display.get_surface().get_size()
         else:
             info = pygame.display.Info()
             self.width, self.height = info.current_w, info.current_h
@@ -1410,7 +1451,7 @@ class Environment:
             surface is not None
             and _GL_WINDOW is not None
             and surface is _GL_WINDOW[0]
-            and surface.get_flags() == _GL_WINDOW[1]
+            and _window_kind(surface.get_flags()) == _window_kind(_GL_WINDOW[1])
         )
         if not reuse:
             # Asked for by name: left to itself a Wayland window gets 16 bits of
@@ -1422,6 +1463,7 @@ class Environment:
             _GL_WINDOW = (surface, surface.get_flags())
             # Bind moderngl to the new GL context (works for GLX and EGL).
             moderngl.init_context()
+            window.apply()
         pygame.display.set_caption("Spinout")
         self.clock = pygame.time.Clock()
         self._realtime_anchor = None
@@ -1819,6 +1861,7 @@ class Environment:
 
     def _draw_hud(self) -> None:
         import numpy as np
+        from . import window
         from .hud import HudInfo
 
         # The HUD is brought up to date every other frame (30 times a second)
@@ -1871,6 +1914,7 @@ class Environment:
             "sensors": on(self.show_ranging),
             "wind": on(self.wind_vectors_enabled),
             "details": on(self.hud.show_details),
+            "fullscreen": on(window.is_fullscreen()),
         }
 
         details = ()
@@ -2239,6 +2283,10 @@ class Environment:
                         self._hud_call("toggle_details")
                     elif e.key == pygame.K_h:
                         self._hud_call("toggle_keys")
+                    elif e.key == pygame.K_F11:
+                        from . import window
+
+                        self.hud_note("Fullscreen" if window.toggle() else "Window")
                     elif e.key == pygame.K_ESCAPE:
                         if self.camera_mode == 3:
                             self._set_camera_mode(getattr(self, "_last_car_camera_mode", 0))
@@ -2282,6 +2330,7 @@ class Environment:
                         self.switch_car(e.key - pygame.K_1)
                         self.hud_note("Car", self.car_info)
 
+            self._follow_window_size()
             if self.camera_mode == 3:
                 self._update_free_camera(pygame)
             self._update_sun_controls(pygame)
