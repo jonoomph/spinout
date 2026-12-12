@@ -40,13 +40,18 @@ def run(name: str, seed: int = 0, watch: bool = False) -> dict:
     scenario = env.scenario
     # The hardest braking, as the change of speed over a fifth of a second
     # (what a passenger feels, not the jolts of the suspension).
-    window = max(1, int(round(0.2 / env.dt)))
-    speeds, hardest = [], 0.0
+    # Measured over the time that really passed: in real time one step may
+    # catch up several after a slow frame.
+    times, speeds, hardest = [], [], 0.0
     while scenario.time < scenario.level.limit and env.crash is None:
         env.step(None, [])
+        times.append(float(env.time))
         speeds.append(float(env._telemetry.state.v_ego))
-        if len(speeds) > window:
-            hardest = max(hardest, (speeds[-window - 1] - speeds[-1]) / (window * env.dt))
+        while len(times) > 2 and times[-1] - times[1] >= 0.2:
+            times.pop(0)
+            speeds.pop(0)
+        if times[-1] - times[0] >= 0.2:
+            hardest = max(hardest, (speeds[0] - speeds[-1]) / (times[-1] - times[0]))
         if scenario.result(env)["finished"]:
             break
     return {**scenario.result(env), "hardest_brake": round(hardest, 1)}
