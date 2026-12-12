@@ -1,4 +1,4 @@
-"""Keeping clear of road users: moving over for oncoming traffic and round things at the lane's edge.
+"""Keeping clear of road users: moving over for oncoming traffic, and room and care for people.
 
 The driving line is moved sideways, smoothly, and moved back when the way is
 clear.  On a narrow road that means meeting an oncoming car with the outside
@@ -9,6 +9,8 @@ over cannot make room, the car slows, to a stop if it must.
 People and cyclists near the road get more: wider room where the car can
 give it, and a speed that drops the closer they are, as a driver eases off
 for someone walking along the shoulder.
+
+Going round things that stand in the road is ``around.py``'s.
 """
 
 from __future__ import annotations
@@ -104,8 +106,6 @@ class Evader:
         else:
             ahead, left, speed, kind = (np.asarray(a, dtype=float) for a in seen)
             left = left + self.shift            # from the road's line, not the moved one
-            # Each is given at its near side, so room is reckoned from that.
-            clear = g.car_half + g.margin
             # How far towards the middle of the road each thing is from the line (the far side positive).
             out = -side * left
             coming = speed < -1.0
@@ -124,17 +124,6 @@ class Evader:
                                                            and "oncoming" in self.reason):
                 if room > own:
                     own, reason = room, "making room for oncoming traffic"
-            # Things standing or dawdling at the edge of the lane: go round them, a little.
-            closing = v - speed
-            near = ~coming & (closing > 2.0) & (ahead < max(22.0, 3.0 * v)) & (np.abs(left) < clear) & (np.abs(left) > 0.5)
-            for i in np.where(near)[0]:
-                need = float(clear - abs(left[i]))
-                towards_own = out[i] > 0.0              # it is on the far side, so the car's own side is away from it
-                if towards_own:
-                    if need > own:
-                        own, reason = need, "going round something in the lane"
-                elif need > cross:
-                    cross = need
             # People and cyclists close to the road: more room, and less speed.
             person = np.isin(kind, _PEOPLE) & (ahead < max(30.0, 4.0 * v)) & (np.abs(left) < g.people_band)
             for i in np.where(person)[0]:
@@ -162,9 +151,9 @@ class Evader:
                 cap = min(cap if cap is not None else 0.0, -2.5)        # boxed in on both sides
         elif cross > 0.0:
             if cross <= g.max_cross and not oncoming_near:
-                want, reason = -side * cross, "going round something in the lane"
+                want, reason = -side * cross, "giving someone room"
             elif v > 5.0:
-                cap, reason = min(cap if cap is not None else 0.0, -2.0), "slowing to pass something in the lane"
+                cap, reason = min(cap if cap is not None else 0.0, -2.0), "slowing to pass someone"
         # Over promptly, back unhurriedly, and not back at all until it has been clear a moment.
         held = self.shift
         if abs(want) > 1e-3:

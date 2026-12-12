@@ -122,3 +122,23 @@ def test_telemetry_reports_the_upcoming_stop():
     obs = env._telemetry.as_observation()
     assert "stop_distance" in obs["target"] and "distance" in obs["future"]
     assert math.isfinite(obs["state"]["pitch"])
+
+
+def test_a_trim_left_from_hard_braking_does_not_hold_the_car_at_rest():
+    """Stopped short of where the plan said (as for someone in the road), the car still pulls away."""
+    from types import SimpleNamespace
+
+    from src.controllers.longitudinal import SpeedController
+    from src.sim.control_api import FuturePreview, PlannerTarget, TelemetrySnapshot, VehicleState
+
+    speed = SpeedController()
+    speed._integral = -1.2                 # as braking hard for someone leaves it
+    pull_away = FuturePreview(speed=tuple(0.01 + 0.06 * i * i for i in range(10)),
+                              long_accel=tuple(0.1 * i for i in range(10)), dt=0.1)
+    telemetry = TelemetrySnapshot(state=VehicleState(v_ego=0.0, pitch=0.018),
+                                  target=PlannerTarget(speed=0.01, long_accel=0.0), future=pull_away)
+    car = SimpleNamespace()
+    throttle = brake = 0.0
+    for _ in range(10):
+        throttle, brake = speed.step(telemetry, car, 0.1)
+    assert throttle > 0.0 and brake == 0.0

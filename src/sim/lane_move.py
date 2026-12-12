@@ -90,4 +90,41 @@ class LaneMove:
         return None
 
 
-__all__ = ["LaneMove", "lane_change_length", "LANE_CHANGE_LAT_ACCEL"]
+@dataclass
+class Nudge:
+    """The line eased over to go round something: from ``start_offset`` at ``start_s``
+    to ``offset`` over ``length``, held, then back to nothing from ``back_s`` over
+    ``back_length``.  Offsets are left-positive [m]; see ``src.controllers.around``.
+    """
+
+    start_s: float
+    start_offset: float
+    offset: float
+    length: float
+    back_s: float
+    back_length: float
+
+    @property
+    def end_s(self) -> float:
+        return self.back_s + self.back_length
+
+    def sample(self, s: float) -> Tuple[float, float, float]:
+        """``(offset, slope, curvature)`` at station ``s``."""
+        h1, d1, dd1 = _h((s - self.start_s) / self.length)
+        h2, d2, dd2 = _h((s - self.back_s) / self.back_length)
+        step, lo, lb = self.offset - self.start_offset, self.length, self.back_length
+        return (self.start_offset + step * h1 - self.offset * h2,
+                step * d1 / lo - self.offset * d2 / lb,
+                step * dd1 / (lo * lo) - self.offset * dd2 / (lb * lb))
+
+    def done(self, s: float) -> bool:
+        return s >= self.end_s
+
+
+def nudge_length(change: float, speed: float, lat_accel: float, least: float = 6.0) -> float:
+    """Road a sideways move of ``change`` metres takes at ``speed`` peaking at ``lat_accel`` [m]."""
+    seconds = math.sqrt(5.77 * abs(change) / max(lat_accel, 1e-3))
+    return max(least, max(speed, 0.0) * seconds)
+
+
+__all__ = ["LaneMove", "Nudge", "lane_change_length", "nudge_length", "LANE_CHANGE_LAT_ACCEL"]

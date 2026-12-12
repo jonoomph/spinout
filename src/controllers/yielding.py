@@ -31,7 +31,8 @@ class YieldGains:
       gap: how far short of them the front of the car stops [m]
       before: the car carries on if it will be past this long before they get there [s]
       after: ...or they will be out of its path this long before it gets there [s]
-      crossing: a vehicle counts only if it is crossing the path this fast [m/s]
+      crossing: a vehicle counts only if it is crossing the path this fast [m/s],
+        and heading across it (not along the road, drifting in its lane)
       following: a person or cyclist moving along the path faster than this is
         followed (see ``follow.py``), not stopped for [m/s]
       reach: how far ahead anything is considered [m]
@@ -108,7 +109,7 @@ class Yielder:
             return stops, None
         u = users
         moving_on = (u.kind != _VEHICLE) & (u.speed > g.following) & (np.abs(u.cross) < 0.5)
-        crossing_car = (u.kind == _VEHICLE) & (np.abs(u.cross) > g.crossing)
+        crossing_car = (u.kind == _VEHICLE) & (np.abs(u.cross) > g.crossing) & (np.abs(u.cross) > 0.5 * np.abs(u.speed))
         consider = (u.ahead > -1.0) & (u.ahead - u.along < g.reach) & ~moving_on & ((u.kind != _VEHICLE) | crossing_car)
         cap: Optional[float] = None
         worst = 0.0

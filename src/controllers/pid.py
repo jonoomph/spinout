@@ -11,6 +11,7 @@ import numpy as np
 from .controller import BaseController
 from .avoid import AvoidGains, Evader
 from .follow import FollowGains, Lead, LeadFinder, follow_accel
+from .around import Around, AroundGains
 from .yielding import YieldGains, Yielder
 from .longitudinal import SpeedController, SpeedGains
 from .overtake import PassGains, Passer, RouteAhead
@@ -506,6 +507,7 @@ class PIDDriveController(PIDSteeringController):
         avoid_gains: Optional[AvoidGains] = None,
         pass_gains: Optional[PassGains] = None,
         yield_gains: Optional[YieldGains] = None,
+        around_gains: Optional[AroundGains] = None,
     ) -> None:
         super().__init__(gains, steer_limit=steer_limit, control_rate_hz=control_rate_hz)
         self.name = "pid-drive"
@@ -515,6 +517,7 @@ class PIDDriveController(PIDSteeringController):
         self.evader = Evader(avoid_gains)
         self.passer = Passer(pass_gains)
         self.yielder = Yielder(yield_gains)
+        self.around = Around(around_gains)
         self._road: Optional[RouteAhead] = None
         self._signalled = ""
         self.lead: Optional[Lead] = None
@@ -527,6 +530,7 @@ class PIDDriveController(PIDSteeringController):
         self.leads.reset()
         self.evader.reset()
         self.yielder.reset()
+        self._go_round_off()
         self._shift_line(0.0)
         self._end_pass()
         self._give_way({})
@@ -535,6 +539,7 @@ class PIDDriveController(PIDSteeringController):
     def disable(self) -> None:  # type: ignore[override]
         super().disable()
         self.evader.reset()
+        self._go_round_off()
         self._shift_line(0.0)
         self._end_pass()
         self._give_way({})
@@ -576,6 +581,21 @@ class PIDDriveController(PIDSteeringController):
                 side = change[0]
         self._signal(side)
 
+    def _go_round_off(self) -> None:
+        self.around.reset()
+        planner = getattr(getattr(self, "_env", None), "_planner", None)
+        if planner is not None:
+            planner.nudge = None
+
+    def _go_round(self, telemetry: TelemetrySnapshot, side: float, emergency: bool) -> None:
+        """Bend the line round whatever stands in the way."""
+        planner = getattr(self._env, "_planner", None)
+        if planner is None or planner._last_projection is None:
+            return
+        s = float(planner._last_projection[0])
+        planner.nudge = self.around.step(self.leads.users, s, telemetry.state.v_ego, side,
+                                         planner.nudge_at, emergency=emergency)
+
     def _give_way(self, stops) -> None:
         """Put the stops short of road users in the way into the speed plan."""
         planner = getattr(getattr(self, "_env", None), "_planner", None)
@@ -614,6 +634,7 @@ class PIDDriveController(PIDSteeringController):
         self._shift_line(shift)
         self._pass(telemetry, dt)
         brake_now = self._yield(telemetry)
+        self._go_round(telemetry, side, emergency=brake_now is not None)
         if manual.throttle > self.pedal_deadband or manual.brake > self.pedal_deadband:
             # The driver has the pedals; start afresh when they let go.
             self.speed.reset()

@@ -223,6 +223,10 @@ class SpeedController:
             request = max(-g.max_decel, min(g.max_accel, request))
             # Trim until the car really accelerates as requested: this absorbs
             # hills the pitch does not explain, wind, and pedal model error.
+            # At a standstill there is nothing to measure it by: start afresh,
+            # or a trim left from braking hard holds the car where it stopped.
+            if abs(v) < g.hold_speed:
+                self._integral = 0.0
             if abs(v) > 0.3:
                 self._integral += g.ki * (request - self._accel) * dt
                 self._integral = max(-g.integral_limit, min(g.integral_limit, self._integral))
