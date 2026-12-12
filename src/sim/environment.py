@@ -77,6 +77,7 @@ TERRAIN_TYPES = {
 }
 
 SURFACES = list(product(WEATHER_MODIFIERS, TERRAIN_TYPES))
+CAMERA_NAMES = ("Follow far", "Follow near", "Windscreen", "Free camera")
 
 # Absolute path to bundled data (e.g. car definitions)
 DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
@@ -967,6 +968,19 @@ class Environment:
             self.camera_mode = new_mode
             self._last_car_camera_mode = new_mode
 
+    def hud_note(self, text: str, detail: str = "") -> None:
+        """Show a short note at the top of the screen, if there is a screen."""
+        self._hud_call("note", text, detail)
+
+    def _hud_call(self, name: str, *args) -> None:
+        hud = self.__dict__.get("hud")
+        if hud is not None:
+            getattr(hud, name)(*args)
+
+    def _terrain_label(self) -> str:
+        """The weather and the ground beside the road, e.g. "Wet snow"."""
+        return f"{str(self.weather).title()} {self.terrain_type}"
+
     def _cycle_camera_mode(self):
         self._set_camera_mode((self.camera_mode + 1) % 4)
 
@@ -1533,9 +1547,12 @@ class Environment:
             self.water_renderer = WaterRenderer(self.render_ctx.ctx, ponds)
 
         self.wheel_spin = [0.0] * 4
-        self.font_small = pygame.font.SysFont(None, 24)
-        self.font_big = pygame.font.SysFont(None, 48)
         self.hud_surf = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
+        # The HUD outlives a restart, so the keys panel and a note about the restart stay.
+        from .hud import Hud
+
+        if self.__dict__.get("hud") is None or self.hud.size != (self.width, self.height):
+            self.hud = Hud((self.width, self.height))
 
         self._set_status(1.0, "Starting engines...")
 
@@ -1543,7 +1560,6 @@ class Environment:
         import pygame
         import numpy as np
         from .car import collect_car_vertices
-        from .hud import render_hud
         from .utils import compute_mvp
 
         # Work left for the quiet moment before a frame (see ``Radar.poll``).
@@ -1796,73 +1812,101 @@ class Environment:
 
     def _draw_hud(self) -> None:
         import numpy as np
-        from .hud import render_hud
+        from .hud import HudInfo
 
-        # The readouts are redrawn every other frame (30 times a second) and
-        # shown on all of them: drawing the text is slow, and no one reads faster.
+        # The HUD is brought up to date every other frame (30 times a second)
+        # and shown on all of them; most of the time nothing on it has changed.
         self._hud_frame = self.__dict__.get("_hud_frame", -1) + 1
         if self._hud_frame % 2 and self.render_ctx.hud_tex is not None:
             self.render_ctx.render_hud(self.hud_surf, upload=False)
             return
 
-        car_dir = self.car.body.rot.rotate(np.array([0, 0, 1]))
-        speed_mph = np.linalg.norm(self.car.body.vel) * 2.23694
-        fps_r = self.clock.get_fps()
-        fps_p = self._physics_rate_hz()
-        steer_angle = next(w.steer_angle for w in self.car.wheels if w.is_front)
-        wind_speed = 0.0
-        wind_dir = 0.0
-        wind_label = "Calm"
-        if self.wind_sample is not None:
-            wind_speed = self.wind_sample.speed_mph
-            wind_dir = self.wind_sample.direction_deg
-            if wind_speed > 0.05:
-                wind_label = self.wind_sample.compass_label
+        car = self.car
+        speed = float(np.linalg.norm(car.body.vel))
+        controller = self._controller
+        following = bool(self._controller_following_last_step)
+        override = bool(getattr(self, "_manual_override_active", False)) and following
+        openpilot = following and str(getattr(controller, "name", "")).startswith("openpilot")
+        if override:
+            driver = "You're steering"
+        elif following:
+            driver = "openpilot on" if openpilot else "Auto-steer on"
+        else:
+            driver = "You're driving"
+        gear = getattr(car, "current_gear", None)
+        if getattr(car, "in_reverse", False) or (gear is not None and gear < 0):
+            gear_label = "R"
+        else:
+            gear_label = f"D{gear}" if gear else "D"
+
         sun_time = getattr(self.render_ctx, "sun_time_hours", None)
-        sun_card = getattr(self.render_ctx, "sun_cardinal", "")
-        top_card = getattr(self.render_ctx, "scene_top_cardinal", "")
-        sun_az = None
-        light_dir = getattr(self.render_ctx, "light_dir", None)
-        if light_dir is not None:
-            az = math.degrees(math.atan2(light_dir[0], light_dir[2]))
-            sun_az = (az + 360.0) % 360.0
-        # heading relative to randomized compass basis
+        clock = ""
+        if sun_time is not None:
+            clock = f"{int(sun_time) % 24:02d}:{int((sun_time * 60.0) % 60):02d}"
+        car_dir = car.body.rot.rotate(np.array([0, 0, 1]))
         comp_n = getattr(self.render_ctx, "compass_north", np.array([0.0, 0.0, 1.0]))
         comp_e = getattr(self.render_ctx, "compass_east", np.array([1.0, 0.0, 0.0]))
-        heading_deg = math.degrees(
-            math.atan2(
-                float(np.dot(car_dir, comp_e)),
-                float(np.dot(car_dir, comp_n)),
-            )
-        )
-        dirty_rects = render_hud(
-            self.hud_surf,
-            self.font_small,
-            self.font_big,
-            speed_mph,
-            fps_r,
-            fps_p,
-            steer_angle,
-            car_info=self.car_info,
-            rpm=getattr(self.car, "engine_rpm", None),
-            gear=getattr(self.car, "current_gear", None),
-            surface_info=self.surface_info,
-            render_mode=self.render_mode,
-            camera_mode=self.camera_mode,
-            wind_speed_mph=wind_speed,
-            wind_direction_deg=wind_dir,
-            wind_label=wind_label,
-            wind_vectors_enabled=self.wind_vectors_enabled,
-            controller_name=self._controller_hud[0],
-            steer_label=self._controller_hud[1],
-            sun_time_hours=sun_time,
-            sun_cardinal=sun_card,
-            scene_top_cardinal=top_card,
-            sun_azimuth_deg=sun_az,
+        heading_deg = math.degrees(math.atan2(float(np.dot(car_dir, comp_e)), float(np.dot(car_dir, comp_n))))
+
+        on = lambda flag: "On" if flag else "Off"  # noqa: E731
+        model = self.car_info.split(" (")[0].split(" ", 1)[-1]
+        states = {
+            "auto": on(following and not openpilot),
+            "terrain": self._terrain_label(),
+            "wet": on(getattr(self.render_ctx, "wetness", 0.0) > 0.0),
+            "clock": clock,
+            "car": model,
+            "camera": CAMERA_NAMES[self.camera_mode] if 0 <= self.camera_mode < len(CAMERA_NAMES) else "",
+            "signal": self.turn_signal.title(),
+            "openpilot": "On" if openpilot else "",
+            "render": on(self.render_mode == 0),
+            "car_wire": on(self.car_wire),
+            "sensors": on(self.show_ranging),
+            "wind": on(self.wind_vectors_enabled),
+            "details": on(self.hud.show_details),
+        }
+
+        details = ()
+        if self.hud.show_details:
+            steer_angle = next(w.steer_angle for w in car.wheels if w.is_front)
+            wind = "calm"
+            if self.wind_sample is not None and self.wind_sample.speed_mph > 0.15:
+                wind = f"{self.wind_sample.compass_label} {self.wind_sample.speed_mph:.1f} mph"
+            rows = [
+                ("FPS", f"{self.clock.get_fps():.0f} draw  ·  {self._physics_rate_hz():.0f} physics"),
+                ("Driver", " · ".join(self._controller_hud)),
+                ("Steer", f"{math.degrees(steer_angle):.1f}°"),
+            ]
+            plan = self._plan_hud()
+            if plan:
+                parts = plan.split("  |  ")
+                rows.append(("Plan", parts[0].replace("Plan: ", "")))
+                rows += [("", part) for part in parts[1:]]
+            rows += [("Wind", wind), ("Surface", self.surface_info.replace(" | ", " · ")), ("Car", self.car_info)]
+            details = tuple(rows)
+
+        # Parked: at rest or creeping in gear, with no one pressing the pedal or driving.
+        command = self.__dict__.get("_last_driver_command")
+        parked = speed < 1.1 and not following and (command is None or command.throttle < 0.05)
+
+        info = HudInfo(
+            speed_mph=speed * 2.23694,
+            gear=gear_label,
+            rpm=getattr(car, "engine_rpm", None),
+            driver=driver,
+            auto=following and not override,
+            override=override,
+            signal=self.turn_signal,
+            clock=clock,
             heading_deg=heading_deg,
-            plan_info=self._plan_hud(),
+            parked=parked,
+            free_camera=self.camera_mode == 3,
+            states=states,
+            details=details,
         )
-        self.render_ctx.render_hud(self.hud_surf, dirty_rects)
+        dirty_rects = self.hud.draw(self.hud_surf, info)
+        # Nothing changed: show what the graphics card already has.
+        self.render_ctx.render_hud(self.hud_surf, dirty_rects, upload=bool(dirty_rects))
 
     def render_camera(self, position, forward, right, up, size=(1928, 1208), fov_deg: float = 40.0,
                       onboard: bool = True) -> np.ndarray:
@@ -2177,40 +2221,59 @@ class Environment:
                 events = pygame.event.get()
             for e in events:
                 if e.type == pygame.KEYDOWN:
+                    on_off = lambda flag: "on" if flag else "off"  # noqa: E731
                     if e.key == pygame.K_F1:
                         self.render_mode = 0
+                        self.hud_note("Wireframe")
                     elif e.key == pygame.K_F2:
                         self.render_mode = 1
+                        self.hud_note("Textured")
+                    elif e.key == pygame.K_F3:
+                        self._hud_call("toggle_details")
+                    elif e.key == pygame.K_h:
+                        self._hud_call("toggle_keys")
                     elif e.key == pygame.K_ESCAPE:
                         if self.camera_mode == 3:
                             self._set_camera_mode(getattr(self, "_last_car_camera_mode", 0))
                     elif e.key == pygame.K_c:
                         self._cycle_camera_mode()
+                        self.hud_note("Camera", CAMERA_NAMES[self.camera_mode])
                     elif e.key == pygame.K_f:
                         self._toggle_free_camera()
+                        if self.camera_mode == 3:
+                            self.hud_note("Free camera", "WASD to fly, Esc to return")
+                        else:
+                            self.hud_note("Camera", CAMERA_NAMES[self.camera_mode])
                     elif e.key == pygame.K_l:
                         self.show_ranging = not self.show_ranging
+                        self.hud_note("Sensors", on_off(self.show_ranging))
                     elif e.key == pygame.K_b:
                         self.car_wire = not self.car_wire
+                        self.hud_note("Car wireframe", on_off(self.car_wire))
                     elif e.key == pygame.K_v:
                         self.render_ctx.wetness = (
                             0.0 if self.render_ctx.wetness > 0.0 else 1.0
                         )
+                        self.hud_note("Wet road", on_off(self.render_ctx.wetness > 0.0))
                     elif e.key == pygame.K_t:
                         self._cycle_surface()
+                        self.hud_note("Terrain", self._terrain_label())
                     elif e.key == pygame.K_w:
                         self.wind_vectors_enabled = not self.wind_vectors_enabled
                         if self.car is not None:
                             self.car.show_wind_vectors = self.wind_vectors_enabled
+                        self.hud_note("Wind arrows", on_off(self.wind_vectors_enabled))
                     elif e.key in (pygame.K_q, pygame.K_e):
                         side = "left" if e.key == pygame.K_q else "right"
                         self.set_turn_signal("" if self.turn_signal == side else side)
                     elif e.key == pygame.K_r:
                         obs = self.reset()
                         self.init_renderer()
+                        self.hud_note("Starting over")
                         return obs, 0.0, False, False, {"reset": True}
                     elif pygame.K_1 <= e.key <= pygame.K_6:
                         self.switch_car(e.key - pygame.K_1)
+                        self.hud_note("Car", self.car_info)
 
             if self.camera_mode == 3:
                 self._update_free_camera(pygame)

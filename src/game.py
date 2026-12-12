@@ -143,6 +143,9 @@ def main() -> None:
                             env.attach_controller(controller)
                             controller.enable()
                         auto_steer_enabled = controller.press_cruise()
+                        env.hud_note("openpilot", "engaged" if auto_steer_enabled else "standing by")
+                    else:
+                        env.hud_note("openpilot", "not available")
                 elif event.key == pygame.K_s:
                     if controller is builtin:
                         auto_steer_enabled = controller.toggle()
@@ -152,6 +155,7 @@ def main() -> None:
                         controller.enable()
                         auto_steer_enabled = True
                     print(f"{controller.name} {'engaged' if auto_steer_enabled else 'disengaged'}")
+                    env.hud_note("Auto-steer", "on" if auto_steer_enabled else "off")
 
         keys = pygame.key.get_pressed()
         steer, accel, brake, _ = get_controls(keys)
