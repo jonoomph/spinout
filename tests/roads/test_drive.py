@@ -88,6 +88,7 @@ def _check_wheel_is_still_at_rest(log) -> None:
     assert len(moved) and moved.sum() < 0.5
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("template,seed,seconds", [("town", 2, 260.0), ("interchange", 2, 240.0)])
 def test_car_drives_the_whole_route(template, seed, seconds):
     env, log = _drive(template, seed, seconds)

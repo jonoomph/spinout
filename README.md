@@ -70,10 +70,12 @@ While the world is being built a loading screen plays: a car picked at random ro
 
 ## For Developers
 
-Run the tests (headless):
+Run the tests (headless, fast-forward, in parallel, every one seeded so it is the same each run):
 
 ```bash
-pytest -q
+pytest -q                      # everything but the long drives
+SLOW=1 pytest -q               # with the whole-route drives too
+VISUALIZE=1 pytest -k s_curve  # watch in a window at real speed, one test at a time
 ```
 
 Read what a device on the windscreen would record:

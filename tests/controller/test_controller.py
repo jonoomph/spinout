@@ -1403,54 +1403,35 @@ def _write_s_curve_debug_csv(
             writer.writerow({name: trace[name][idx] for name in fieldnames})
 
 
-def test_pid_follows_s_curve():
-    """PID must track a straight → S-curve → straight road at 20, 40, and 60 mph.
-
-    Success criteria:
-      * S-curve section  : max |lateral_error| < 3.0 m  (60 % of 5 m amplitude)
-      * Exit straight    : within ±0.5 m for 5 s continuously
-    """
-    trials = [
+@pytest.mark.parametrize(
+    "direction,label,speed_mph,max_err",
+    [
         (1.0, "left_first_20mph", 20.0, 3.0),
         (-1.0, "right_first_20mph", 20.0, 3.0),
         (1.0, "left_first_40mph", 40.0, 3.0),
         (-1.0, "right_first_40mph", 40.0, 3.0),
         (1.0, "left_first_60mph", 60.0, 3.0),
         (-1.0, "right_first_60mph", 60.0, 3.0),
-    ]
-    failures: list[str] = []
+    ],
+)
+def test_pid_follows_s_curve(direction, label, speed_mph, max_err):
+    """PID must track a straight → S-curve → straight road at 20, 40, and 60 mph.
 
-    for direction, label, speed_mph, max_err in trials:
-        ok, msg = _run_s_curve_trial(
-            direction, label, max_s_error_m=max_err, target_speed_mph=speed_mph
-        )
-        print(f"  {label}: {'PASS' if ok else 'FAIL'} — {msg}")
-        if not ok:
-            failures.append(msg)
+    Success criteria:
+      * S-curve section  : max |lateral_error| < 3.0 m  (60 % of 5 m amplitude)
+      * Exit straight    : within ±0.5 m for 5 s continuously
 
-    if failures:
-        pytest.fail("\n".join(failures))
+    Each trial is its own test, so they run side by side.
+    """
+    ok, msg = _run_s_curve_trial(direction, label, max_s_error_m=max_err, target_speed_mph=speed_mph)
+    assert ok, msg
 
 
-def test_pid_follows_road_roll():
+@pytest.mark.parametrize(
+    "label,speed_mph,max_err",
+    [("road_roll_20mph", 20.0, 2.0), ("road_roll_40mph", 40.0, 2.5), ("road_roll_60mph", 60.0, 3.0)],
+)
+def test_pid_follows_road_roll(label, speed_mph, max_err):
     """PID must hold a straight target through smooth left/right road roll."""
-
-    trials = [
-        ("road_roll_20mph", 20.0, 2.0),
-        ("road_roll_40mph", 40.0, 2.5),
-        ("road_roll_60mph", 60.0, 3.0),
-    ]
-    failures: list[str] = []
-
-    for label, speed_mph, max_err in trials:
-        ok, msg = _run_road_roll_trial(
-            label,
-            target_speed_mph=speed_mph,
-            max_roll_error_m=max_err,
-        )
-        print(f"  {label}: {'PASS' if ok else 'FAIL'} — {msg}")
-        if not ok:
-            failures.append(msg)
-
-    if failures:
-        pytest.fail("\n".join(failures))
+    ok, msg = _run_road_roll_trial(label, target_speed_mph=speed_mph, max_roll_error_m=max_err)
+    assert ok, msg
