@@ -26,7 +26,7 @@ def _font(size: int, bold: bool = False) -> pygame.font.Font:
 
 
 def draw_pause(surf: pygame.Surface, stats: Sequence[Tuple[str, str]], title: str = "Paused",
-               hint: str = "Esc  quit        any other key  keep driving") -> None:
+               hint: str = "Esc  exit        Enter  start over        any other key  keep driving") -> None:
     """Fill ``surf`` (full screen, with transparency) with the pause screen."""
     w, h = surf.get_size()
     surf.fill(_DIM)
