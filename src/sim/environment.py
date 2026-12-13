@@ -1877,7 +1877,8 @@ class Environment:
         key = (tuple(rows), tuple(sorted((k, repr(v)) for k, v in text.items())))
         self._pause_fresh = key != self.__dict__.get("_pause_key")
         if self._pause_fresh:
-            draw_pause(surf, rows, **text)
+            # Where each row is, for clicks (game.py: the seed is copied when clicked).
+            self.pause_rows = draw_pause(surf, rows, **text)
             self._pause_key = key
         overlay = getattr(self.render_ctx, "render_overlay", None)
         self._paused_overlay = surf if overlay is not None else None

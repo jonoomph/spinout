@@ -37,6 +37,48 @@ DEFAULT_GAME_ENV_CFG = {
 }
 
 
+class SeedClick:
+    """The seed on the pause screen: a hand over it, and a click copies it, saying "Copied"."""
+
+    SHOW = 1.5          # s the word stays
+
+    def __init__(self) -> None:
+        self.until = 0.0
+
+    def handle(self, env, event) -> bool:
+        """Look at one event; True if it was a click that copied the seed."""
+        rect = (getattr(env, "pause_rows", None) or {}).get("Seed")
+        if rect is None or event.type not in (pygame.MOUSEMOTION, pygame.MOUSEBUTTONDOWN):
+            return False
+        over = rect.inflate(8, 4).collidepoint(event.pos)
+        if event.type == pygame.MOUSEMOTION:
+            _cursor(pygame.SYSTEM_CURSOR_HAND if over else pygame.SYSTEM_CURSOR_ARROW)
+            return False
+        if event.button == 1 and over:
+            from src.sim.window import copy_text
+
+            if copy_text(str(env.cfg.get("seed"))):
+                self.until = time.monotonic() + self.SHOW
+                return True
+        return False
+
+    def notes(self):
+        return {"Seed": "Copied"} if time.monotonic() < self.until else None
+
+    def leave(self, env) -> None:
+        """Back to driving: the card is gone, and so is what it had under the pointer."""
+        self.until = 0.0
+        env.pause_rows = {}
+        _cursor(pygame.SYSTEM_CURSOR_ARROW)
+
+
+def _cursor(kind) -> None:
+    try:
+        pygame.mouse.set_cursor(kind)
+    except pygame.error:            # no pointer (offscreen and dummy displays)
+        pass
+
+
 def rebuild(env, seed: int) -> bool:
     """Build a new world from ``seed`` with the loading screen turning over the last scene.
 
@@ -150,6 +192,7 @@ def main(argv=None) -> None:
     lever_held = 0.0            # how long the key that would change direction has been held at a standstill
     info: dict = {}
     start_over = (pygame.K_RETURN, pygame.K_KP_ENTER)
+    seed_click = SeedClick()
 
     def restart() -> None:
         # The same drive again when a seed was asked for; otherwise a new one.
@@ -174,13 +217,16 @@ def main(argv=None) -> None:
                         done = True
                     else:
                         paused = False
+                        seed_click.leave(env)
                         if event.key in start_over:
                             restart()
                         else:
                             env.resume()
                         break
+                else:
+                    seed_click.handle(env, event)
             if paused and not done:
-                env.show_paused()
+                env.show_paused(notes=seed_click.notes())
                 clock.tick(30)
             continue
         if any(e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE for e in events) and env.camera_mode != 3:
@@ -243,7 +289,7 @@ def main(argv=None) -> None:
         )
 
         if paused:
-            env.show_paused()
+            env.show_paused(notes=seed_click.notes())
             continue
         obs, reward, terminated, truncated, info = env.step(command, events)
         if (terminated or truncated) and not done:
@@ -256,9 +302,13 @@ def main(argv=None) -> None:
                         done = True
                     elif event.type == pygame.KEYDOWN and event.key in start_over:
                         again = True
+                    else:
+                        seed_click.handle(env, event)
                 if not done and not again:
-                    env.show_paused(title=title, actions=ENDED_ACTIONS, alert=info.get("reason") == "crash")
+                    env.show_paused(title=title, actions=ENDED_ACTIONS, alert=info.get("reason") == "crash",
+                                    notes=seed_click.notes())
                     clock.tick(30)
+            seed_click.leave(env)
             if again:
                 restart()
                 continue

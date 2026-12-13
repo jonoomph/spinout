@@ -659,7 +659,9 @@ class PIDDriveController(PIDSteeringController):
         self._shift_line(self.evader.target, telemetry.state.v_ego)
         self._pass(telemetry, dt)
         brake_now = self._yield(telemetry)
-        self._go_round(telemetry, side, emergency=brake_now is not None)
+        # A swerve only when braking cannot stop the car short of them: a driver
+        # who can stop, stops, rather than swing into the oncoming lane.
+        self._go_round(telemetry, side, emergency=brake_now is not None and self.yielder.cannot_stop)
         if manual.throttle > self.pedal_deadband or manual.brake > self.pedal_deadband:
             # The driver has the pedals; start afresh when they let go.
             self.speed.reset()

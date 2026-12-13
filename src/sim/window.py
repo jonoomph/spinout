@@ -40,6 +40,27 @@ def prefer_native_display() -> None:
         os.environ["SDL_VIDEODRIVER"] = "wayland,x11"
 
 
+def copy_text(text: str) -> bool:
+    """Put ``text`` on the clipboard; True if it is there.
+
+    Through SDL itself (the one pygame has loaded), which has the clipboard
+    under Wayland and X11 alike; pygame's own ``scrap`` is X11 only.
+    """
+    import ctypes
+
+    try:
+        path = next(line.split()[-1] for line in open("/proc/self/maps") if "libSDL2-2" in line)
+        sdl = ctypes.CDLL(path)
+    except (OSError, StopIteration):
+        try:
+            sdl = ctypes.CDLL("libSDL2-2.0.so.0")
+        except OSError:
+            return False
+    sdl.SDL_SetClipboardText.argtypes = [ctypes.c_char_p]
+    sdl.SDL_SetClipboardText.restype = ctypes.c_int
+    return sdl.SDL_SetClipboardText(text.encode("utf-8")) == 0
+
+
 def _window():
     """The game's window, as one Window object made once and kept.
 
@@ -101,4 +122,4 @@ def toggle() -> bool:
     return _state["fullscreen"]
 
 
-__all__ = ["apply", "is_fullscreen", "prefer_native_display", "size", "toggle"]
+__all__ = ["apply", "copy_text", "is_fullscreen", "prefer_native_display", "size", "toggle"]

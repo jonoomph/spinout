@@ -120,3 +120,19 @@ def test_a_stop_that_moves_with_them_redraws_the_plan():
     sp.update(1.0, 13.0, 0.0, 0.2, following=True)
     assert sp.replans == before + 1
     assert sp.profile.speed_at(70.0) == pytest.approx(0.0, abs=0.05)
+
+
+def test_hard_braking_that_will_stop_in_time_is_not_a_reason_to_swerve():
+    # Someone standing in the car's path. Close enough to brake hard, but the brakes
+    # can still stop it short of them: stop, and do not swing into the oncoming lane.
+    y = Yielder()
+    _, cap = y.step(_users((7, 5, 12.0, 0.0, 0.0, 0.0)), 10.0, 12.0)
+    assert cap is not None and "braking hard" in y.reason
+    assert not y.cannot_stop
+    # Too close for the brakes alone at this speed: going round is allowed.
+    y = Yielder()
+    y.step(_users((7, 5, 9.0, 0.0, 0.0, 0.0)), 14.0, 14.0)
+    assert y.cannot_stop
+    # And nothing ahead, nothing to judge.
+    y.step(None, 14.0, 14.0)
+    assert not y.cannot_stop

@@ -6,11 +6,11 @@ thin line the keys that can be pressed, drawn as keys.
 
 from __future__ import annotations
 
-from typing import Optional, Sequence, Tuple
+from typing import Dict, Mapping, Optional, Sequence, Tuple
 
 import pygame
 
-from .hud import AMBER, DIM, EDGE, FAINT, INK, _font, _round_rect, _text, keycap
+from .hud import ACCENT, AMBER, DIM, EDGE, FAINT, INK, _font, _round_rect, _text, keycap
 
 _DIM = (8, 10, 14, 150)
 _CARD = (12, 14, 18, 235)
@@ -21,11 +21,14 @@ ENDED_ACTIONS: Tuple[Tuple[str, str], ...] = (("Esc", "Exit"), ("Enter", "Start 
 
 
 def draw_pause(surf: pygame.Surface, stats: Sequence[Tuple[str, str]], title: str = "Paused",
-               actions: Optional[Sequence[Tuple[str, str]]] = None, alert: bool = False) -> None:
+               actions: Optional[Sequence[Tuple[str, str]]] = None, alert: bool = False,
+               notes: Optional[Mapping[str, str]] = None) -> Dict[str, pygame.Rect]:
     """Fill ``surf`` (full screen, with transparency) with the pause screen.
 
     ``stats`` are ``(label, value)`` rows; a label starting with two spaces is a
     detail of the row above it.  ``alert`` shows the title in amber (a crash).
+    ``notes`` puts a word in blue before a row's value (``{"Seed": "Copied"}``).
+    Returns where each row is on ``surf``, by label, for clicks.
     """
     w, h = surf.get_size()
     surf.fill(_DIM)
@@ -42,12 +45,22 @@ def draw_pause(surf: pygame.Surface, stats: Sequence[Tuple[str, str]], title: st
     indent = int(16 * u)
     col_gap = int(40 * u)
 
+    notes = notes or {}
     lines = []
     for label, value in stats:
         sub = label.startswith("  ")
         f = sub_font if sub else row_font
-        lines.append((sub, _text(f, label.strip(), FAINT if sub else DIM),
-                      _text(sub_font if sub else value_font, value, DIM if sub else INK)))
+        shown = _text(sub_font if sub else value_font, value, DIM if sub else INK)
+        note = notes.get(label)
+        if note:
+            word = _text(row_font, note, ACCENT)
+            gap = int(10 * u)
+            both = pygame.Surface((word.get_width() + gap + shown.get_width(),
+                                   max(word.get_height(), shown.get_height())), pygame.SRCALPHA)
+            both.blit(word, (0, (both.get_height() - word.get_height()) // 2))
+            both.blit(shown, (word.get_width() + gap, (both.get_height() - shown.get_height()) // 2))
+            shown = both
+        lines.append((sub, _text(f, label.strip(), FAINT if sub else DIM), shown, label))
     row_h = int(row_font.get_linesize() * 1.5)
     sub_h = int(sub_font.get_linesize() * 1.35)
 
@@ -60,10 +73,10 @@ def draw_pause(surf: pygame.Surface, stats: Sequence[Tuple[str, str]], title: st
     act_h = max((c.get_height() for c, _ in pieces), default=0)
 
     head = _text(title_font, title, AMBER if alert else INK)
-    table_w = max((l.get_width() + (indent if sub else 0) for sub, l, _ in lines), default=0) + col_gap + \
-        max((v.get_width() for _, _, v in lines), default=0)
+    table_w = max((l.get_width() + (indent if sub else 0) for sub, l, _, _ in lines), default=0) + col_gap + \
+        max((v.get_width() for _, _, v, _ in lines), default=0)
     card_w = max(table_w, act_w, head.get_width(), int(360 * u)) + 2 * pad_x
-    table_h = sum(sub_h if sub else row_h for sub, _, _ in lines)
+    table_h = sum(sub_h if sub else row_h for sub, _, _, _ in lines)
     rule_gap = int(20 * u)
     card_h = pad_y + head.get_height() + int(16 * u) + table_h + rule_gap * 2 + act_h + pad_y
     card = _round_rect((card_w, card_h), 16 * u, _CARD, EDGE)
@@ -72,10 +85,12 @@ def draw_pause(surf: pygame.Surface, stats: Sequence[Tuple[str, str]], title: st
     card.blit(head, (pad_x, y))
     y += head.get_height() + int(16 * u)
     right = card_w - pad_x
-    for sub, label, value in lines:
+    rows: Dict[str, pygame.Rect] = {}
+    for sub, label, value, key in lines:
         step = sub_h if sub else row_h
         card.blit(label, (pad_x + (indent if sub else 0), y + (step - label.get_height()) // 2))
         card.blit(value, (right - value.get_width(), y + (step - value.get_height()) // 2))
+        rows[key] = pygame.Rect(pad_x, y, card_w - 2 * pad_x, step)
         y += step
     y += rule_gap
     card.fill((255, 255, 255, 28), (pad_x, y, card_w - 2 * pad_x, max(1, int(u))))
@@ -87,7 +102,9 @@ def draw_pause(surf: pygame.Surface, stats: Sequence[Tuple[str, str]], title: st
         card.blit(text, (x, y + (act_h - text.get_height()) // 2))
         x += text.get_width() + act_gap
 
-    surf.blit(card, ((w - card_w) // 2, max(int(16 * u), (h - card_h) // 2)))
+    at = ((w - card_w) // 2, max(int(16 * u), (h - card_h) // 2))
+    surf.blit(card, at)
+    return {key: rect.move(at) for key, rect in rows.items()}
 
 
 __all__ = ["draw_pause", "PAUSED_ACTIONS", "ENDED_ACTIONS"]

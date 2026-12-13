@@ -66,7 +66,7 @@ python -m src.game
 
 Press `S` in the demo to toggle self-driving, or `O` to engage openpilot (see [Driving with openpilot](#driving-with-openpilot)). `Esc` pauses: the scene freezes, dimmed, with your score (one point a second plus any crash penalty, lower is better), distance, speeds, route progress, stop signs and the drive's seed; `Esc` again exits, `Enter` starts the drive over, and any other key drives on. The same screen shows when a drive ends, with `Esc` to exit and `Enter` to start over.
 
-Every drive is made from a seed (a six-digit number) that rebuilds the same world, traffic and sky: `python -m src.game --seed 482913` drives it again, and `Enter` then starts that same drive over rather than a new one.
+Every drive is made from a seed (a six-digit number, which a click on the pause screen copies) that rebuilds the same world, traffic and sky: `python -m src.game --seed 482913` drives it again, and `Enter` then starts that same drive over rather than a new one.
 
 Starting over (`R`, or `Enter` on the pause screen) builds the new world in the background: the last scene stays on screen, dimmed, with a turning ring and the new drive's seed until it is ready.
 

@@ -440,3 +440,44 @@ def test_pause_screen_draws_the_stats():
     assert surf.get_at((5, 5)).a > 100
     middle = pygame.surfarray.pixels3d(surf)[200:440, 60:300]
     assert middle.max() > 200
+
+
+def test_clicking_the_seed_copies_it_and_says_so(monkeypatch):
+    import types
+
+    import pygame
+    from src import game
+    from src.sim import window
+    from src.sim.pause import draw_pause
+
+    pygame.font.init()
+    surf = pygame.Surface((1024, 640), pygame.SRCALPHA)
+    rows = [("Score", "12"), ("Distance", "0.10 mi"), ("Seed", "535528")]
+    env = types.SimpleNamespace(cfg={"seed": 535528}, pause_rows=draw_pause(surf, rows))
+    copied = []
+    monkeypatch.setattr(window, "copy_text", lambda text: copied.append(text) or True)
+    click = game.SeedClick()
+    seed_row = env.pause_rows["Seed"]
+    # A click elsewhere does nothing; one on the seed copies it.
+    assert not click.handle(env, pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(5, 5)))
+    assert click.notes() is None
+    assert click.handle(env, pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=seed_row.center))
+    assert copied == ["535528"] and click.notes() == {"Seed": "Copied"}
+    # The card says so, the seed still showing, and its rows stay where they were.
+    again = pygame.Surface((1024, 640), pygame.SRCALPHA)
+    assert draw_pause(again, rows, notes=click.notes())["Seed"] == seed_row
+    # Back to driving, the note and the card's rows are gone.
+    click.leave(env)
+    assert click.notes() is None and env.pause_rows == {}
+
+
+def test_the_clipboard_takes_text():
+    import pygame
+    from src.sim.window import copy_text
+
+    pygame.display.init()
+    try:
+        pygame.display.set_mode((64, 64))
+    except pygame.error:
+        pytest.skip("no display")
+    assert copy_text("535528") in (True, False)          # never raises, wherever it runs

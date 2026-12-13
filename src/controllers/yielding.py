@@ -45,6 +45,8 @@ class YieldGains:
       emergency: braking needed above which the car brakes at once rather than
         through the (smoothed) plan [m/s^2]
       max_brake: hardest braking asked for [m/s^2]
+      sure_brake: the share of ``max_brake`` relied on when judging whether the
+        car can still stop short of someone at all; if not, it may swerve
     """
 
     horizon: float = 5.0
@@ -59,6 +61,7 @@ class YieldGains:
     pull_away: float = 1.5
     emergency: float = 3.5
     max_brake: float = 8.0
+    sure_brake: float = 0.85
 
 
 @dataclass
@@ -87,9 +90,11 @@ class Yielder:
     def __init__(self, gains: Optional[YieldGains] = None) -> None:
         self.gains = gains or YieldGains()
         self.reason = ""
+        self.cannot_stop = False
 
     def reset(self) -> None:
         self.reason = ""
+        self.cannot_stop = False
 
     def _arrival(self, dist: np.ndarray, v: float, want: float) -> np.ndarray:
         """When the car would reach ``dist`` ahead at its speed, pulling away if slow [s]."""
@@ -110,6 +115,7 @@ class Yielder:
         """
         g = self.gains
         self.reason = ""
+        self.cannot_stop = False      # braking alone will not stop it short of someone
         stops: Dict[int, float] = {}
         if users is None or not len(users.uid):
             return stops, None
@@ -152,6 +158,9 @@ class Yielder:
             if needed > g.emergency:
                 ask = -min(needed * 1.15, g.max_brake)
                 cap = ask if cap is None else min(cap, ask)
+            # Short of touching them, not of the gap kept: can the brakes alone do it?
+            if v * v / (2.0 * max(near - 0.5, 0.1)) > g.sure_brake * g.max_brake:
+                self.cannot_stop = True
         return stops, cap
 
 
