@@ -10,12 +10,13 @@
 
 Forget the bloated dependencies and high-fidelity rendering of other simulators—Spinout is all about **speed, physics accuracy, and control evaluation**.
 
-[Watch Video Demo](https://github.com/user-attachments/assets/329bb3c3-9c3f-4c3b-9294-0d1080335e63)
+![SpinOut: 34 seconds of generated roads, town traffic, rain and night, lidar, the planner passing a slow car, and openpilot driving](img/video.png)
 
-![sunset.png](img/sunset.png)
-![grass.png](img/grass.png)
-![rain.png](img/rain.png)
-![dirt.png](img/dirt.png)
+| | |
+|---|---|
+| ![Rolling countryside](img/hills.png) | ![A busy town](img/city.png) |
+| ![Rain and fog in town](img/rain.png) | ![Lidar and radar while turning after a stop sign](img/lidar.png) |
+| ![Sunset](img/sunset.png) | ![Night under the street lights](img/night.png) |
 
 **Early-stage, but already usable for controller experiments and sim development.**
 
@@ -209,9 +210,9 @@ The meshes are about 1,500 triangles each, so nothing is swapped for a simpler s
 
 The built-in driver (`S`) is an expert that knows where everything really is, played fair (`src/sim/truth.py`): it knows only what the cameras could see (a 120° view ahead, nothing hidden behind a vehicle), half a second late, as a driver reacting, carried on from there; anything that drops out of view is remembered for 1.5 s. A model trained on its driving gets the same view. It is an adaptive cruise control: it picks out the nearest vehicle, person or cyclist in the car's own path, matches its speed, keeps a 1.6 s gap and queues down to a standstill (`src/controllers/follow.py`).
 
-It gives way (`src/controllers/yielding.py`): anyone who will be in the car's path when it gets there is a stop on the plan, drawn on the road as a red bar a few metres short of them, and the car brakes as hard as that takes; it brakes at once when even that is not enough. It goes round what stands in the way (`src/controllers/around.py`): the line eases over in good time, by as little as passes with air (0.6 m, a metre for people), keeps to the side it picked, and comes back once past; into the other lane only when nothing is coming. When braking alone cannot stop in time it swerves as well, towards where the person is not heading, as far as the tyres allow.
+It gives way (`src/controllers/yielding.py`): anyone who will be in the car's path when it gets there is a stop on the plan, drawn on the road as a red bar a few metres short of them, and the car brakes as hard as that takes; it brakes at once when even that is not enough. It goes round what stands in the way (`src/controllers/around.py`): the line eases over in good time, by as little as passes with air (0.6 m, a metre for people), keeps to the side it picked, and comes back once past. It never goes up onto a kerb: on a town street that leaves only a little room on the car's own side, so it goes round on the other side or waits; into the other lane only when nothing is coming. When braking alone cannot stop in time it swerves as well, towards where the person is not heading, as far as the tyres allow.
 
-It also makes room (`src/controllers/avoid.py`): when something coming the other way would pass too close, the driving line moves towards the car's own side of the road, by up to 1.8 m, which on a one-lane road puts the outside wheels off the pavement as the traffic itself does. It stays over until everything has gone by, then comes back. Where moving over cannot make room it slows, to a stop if it must. People and cyclists near the road get more: the line eases away from them where it can, and the car slows the closer they are (someone 1 m from the car's side is passed at about 6 m/s over their own speed, someone 3 m off at about 14 m/s), so a sidewalk in town costs nothing but a walker on a country shoulder does. Nobody drives along the middle lane of a three or five lane road: it belongs to neither direction.
+It also makes room (`src/controllers/avoid.py`): when something coming the other way would pass too close, the driving line moves towards the car's own side of the road, by up to 1.8 m, which on a one-lane road puts the outside wheels off the pavement as the traffic itself does; beside a kerb it moves over only as far as keeps the car 0.3 m clear of it, and never towards the kerb through a turn. Town turns themselves swing a little wide of the corner, so the inside rear wheel stays off the kerb. It stays over until everything has gone by, then comes back. Where moving over cannot make room it slows, to a stop if it must. People and cyclists near the road get more: the line eases away from them where it can, and the car slows the closer they are (someone 1 m from the car's side is passed at about 6 m/s over their own speed, someone 3 m off at about 14 m/s), so a sidewalk in town costs nothing but a walker on a country shoulder does. Nobody drives along the middle lane of a three or five lane road: it belongs to neither direction.
 
 The car has a blind-spot monitor (`src/sim/blindspot.py`), the rear corner radars a Toyota has: someone in the lane beside, from the mirrors to a few metres back, or coming up in it fast enough to be there within 3.5 s. openpilot gets it as the car's `BSM` message (and then will not change lanes into someone), a recorded frame has it as `frame.blindspot`, and the built-in driver checks it like a mirror before it moves over.
 
