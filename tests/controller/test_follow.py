@@ -79,3 +79,28 @@ def test_far_traffic_on_a_bend_is_placed_in_its_own_lane():
     # Carried on straight from the car, the same car looks to be 30 m off to the left:
     # and on a right-hand bend, it would look to be in the car's own lane.
     assert abs(car[0] - 0.0) > 30.0
+
+
+
+def test_the_line_heading_where_each_is_is_measured_for_its_width_across_the_line():
+    """On a bend a truck square to the road is as wide as it is, however it is turned to the car."""
+    import math
+    from types import SimpleNamespace
+
+    from src.controllers.follow import LeadFinder
+    from src.sim.planner import PlannerPreviewer
+
+    bend = math.radians(20.0)
+    pts = [(0.0, float(z)) for z in range(0, 101, 5)]
+    pts += [(math.sin(bend) * d, 100.0 + math.cos(bend) * d) for d in range(5, 121, 5)]
+    planner = PlannerPreviewer()
+    planner.set_plan(pts, [{"start_s": 0.0, "end_s": 1e9, "speed_mph": 30.0}])
+    planner._last_projection = (0.0, 0.0, 0.0)
+    env = SimpleNamespace(_planner=planner)
+    pose = (np.zeros(3), np.array([0.0, 0.0, 1.0]), np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]))
+    far = 100.0 + math.cos(bend) * 60.0
+    angles = np.full(2, np.nan)
+    LeadFinder._beside_line(env, pose, np.array([50.0, far]), np.array([0.0, -math.sin(bend) * 60.0]),
+                            np.full((2, 2), np.nan), angles)
+    assert angles[0] == pytest.approx(0.0, abs=0.02)
+    assert abs(angles[1]) == pytest.approx(bend, abs=0.03)

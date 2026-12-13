@@ -136,3 +136,30 @@ def test_hard_braking_that_will_stop_in_time_is_not_a_reason_to_swerve():
     # And nothing ahead, nothing to judge.
     y.step(None, 14.0, 14.0)
     assert not y.cannot_stop
+
+
+def test_a_stop_is_steadied_not_flickered_on_and_off():
+    """Someone at the edge of the path, in it one moment and out the next, gets one steady stop."""
+    from src.controllers.yielding import Users, Yielder
+
+    def users(beside):
+        return Users(uid=np.array([7]), kind=np.array([5]), ahead=np.array([50.0]), beside=np.array([beside]),
+                     along=np.array([0.3]), across=np.array([0.3]), speed=np.array([0.0]), cross=np.array([0.0]))
+
+    y = Yielder()
+    s, v, dt = 0.0, 10.0, 0.1
+    seen = []
+    for i in range(30):
+        inside = i % 3 != 2                     # in the path two periods in three
+        stops, _ = y.step(users(0.0 if inside else 3.0), v, v, s=s, dt=dt)
+        seen.append(7 in stops)
+        s += v * dt
+    # Not at once (it is not urgent), then held through every gap.
+    assert not seen[0] and not seen[1]
+    first = seen.index(True)
+    assert all(seen[first:])
+    # And let go a while after they are gone for good.
+    for _ in range(15):
+        stops, _ = y.step(users(3.0), v, v, s=s, dt=dt)
+        s += v * dt
+    assert 7 not in stops

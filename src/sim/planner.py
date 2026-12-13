@@ -108,10 +108,15 @@ class PlannerPreviewer:
         self.plan_meta = dict(plan_meta or {})
         self._last_projection = None
         self._last_index = None
+        # A new route starts clean: nothing of the last one's line or clock.
         self._merge = None
+        self._merge_start_s = 0.0
+        self.line_shift = 0.0
         self.lane_move = None
         self.nudge = None
         self.room = None
+        self._time = 0.0
+        self._following_speed = False
         self._build_speed_route()
 
     # ------------------------------------------------------------------

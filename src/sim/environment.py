@@ -726,15 +726,17 @@ class Environment:
             calm=calm,
         )
         self.wind_sample = self.wind_system.update(0.0)
-        self.render_ctx.setup_weather(
-            weather,
-            terrain_type,
-            self.road_type,
-            getattr(self, "precipitation", "none"),
-            getattr(self, "precipitation_strength", 0.0),
-        )
-        # Refresh fog tint to sky color immediately after weather changes
-        self.render_ctx.regenerate_sky_for_sun()
+        # Headless (a replay, a recording) there is nothing to repaint.
+        if getattr(self, "render_ctx", None) is not None:
+            self.render_ctx.setup_weather(
+                weather,
+                terrain_type,
+                self.road_type,
+                getattr(self, "precipitation", "none"),
+                getattr(self, "precipitation_strength", 0.0),
+            )
+            # Refresh fog tint to sky color immediately after weather changes
+            self.render_ctx.regenerate_sky_for_sun()
 
         self.terrain.terrain_type = terrain_type
         self.terrain.color = t["color"]
@@ -2077,6 +2079,10 @@ class Environment:
             self._controller.reset()
         self._controller_enabled_last_step = bool(self._controller and self._controller.enabled)
         self._controller_following_last_step = self._controller_enabled_last_step
+        # Nothing of the last drive's commands is held for the driver to take over from.
+        self._manual_override_active = False
+        self._override_base_steer = 0.0
+        self._last_driver_command = DriverCommand()
         self._controller_hud = self._resolve_hud_labels()
         return self._get_obs()
 
@@ -2309,7 +2315,8 @@ class Environment:
         return obs, reward, terminated, truncated, info
 
     # ------------------------------------------------------------------
-    def step(self, command: DriverCommand | Dict[str, float] | None = None, events=None):
+    def step(self, command: DriverCommand | Dict[str, float] | None = None, events=None,
+             steps: Optional[int] = None):
         """Advance the simulation by one step.
 
         Parameters
@@ -2322,6 +2329,10 @@ class Environment:
             Optional iterable of pygame events to process for keybinds when in
             evaluation mode.  If ``None`` the function will poll ``pygame``
             directly.
+        steps:
+            How many fixed simulation steps to run; left out, the clock decides
+            (one, or more to catch up in real time).  A replay passes the
+            number each frame of the recorded drive ran.
         """
 
         if self.mode == "eval":
@@ -2404,7 +2415,10 @@ class Environment:
         ).clipped()
 
         steps_to_run = 1
-        if self.mode == "eval":
+        if steps is not None:
+            steps_to_run = max(int(steps), 1)
+            self._last_realtime_steps_dropped = 0
+        elif self.mode == "eval":
             steps_to_run = self._eval_step_budget()
 
         total_reward = 0.0
@@ -2427,13 +2441,16 @@ class Environment:
             if terminated or truncated:
                 break
 
+        # How many fixed steps this call ran: what a recording keeps to replay it.
+        self.last_step_count = steps_ran
         if steps_ran > 1:
             info["step_cost"] = self.dt * steps_ran
             info["sim_steps"] = steps_ran
         if self._last_realtime_steps_dropped > 0:
             info["realtime_steps_dropped"] = self._last_realtime_steps_dropped
 
-        if self.mode == "eval" and getattr(self, "render_ctx", None):
+        # ``skip_render``: a replay running ahead to where it is to be watched from.
+        if self.mode == "eval" and getattr(self, "render_ctx", None) and not getattr(self, "skip_render", False):
             render_period = 0.0 if self.render_fps <= 0.0 else 1.0 / self.render_fps
             sim_advanced = self.dt * steps_ran
             self._render_accum += sim_advanced

@@ -42,6 +42,41 @@ _LEAD_WINDOW_FRAC: float = 0.5
 # steers (about 0.1 s at 10 mph, 0.45 s at 40 mph, 0.7 s at 60 mph).
 _YAW_LAG_PER_SPEED: float = 1.0 / 40.0
 
+# How far past the line of the next stop sign or signal road users still
+# count for moving the line sideways [m]: those in the junction or beyond it
+# are the car's to wait for there, not to edge away from or go round now.
+_JUNCTION_REACH_M: float = 1.0
+
+
+def junction_ahead(stops, s_now: float, setback: float) -> float:
+    """Metres from ``s_now`` to the line of the next stop sign, signal or route end not yet passed.
+
+    ``stops`` are the planner's ``StopPoint``s (each where the car's centre
+    stops, ``setback`` short of the line itself); inf when there is none.
+    """
+    best = math.inf
+    for stop in stops:
+        if stop.cleared or stop.kind not in ("stop_sign", "signal", "end"):
+            continue
+        line = float(stop.s) + setback - s_now
+        if line > -setback and line < best:
+            best = line
+    return best
+
+
+def short_of(seen, users, reach: float):
+    """``seen`` and ``users`` (see ``LeadFinder``) less whatever is more than ``reach`` ahead."""
+    if math.isinf(reach):
+        return seen, users
+    if seen is not None:
+        keep = np.asarray(seen[0]) <= reach
+        seen = tuple(np.asarray(a)[keep] for a in seen)
+    if users is not None:
+        keep = np.asarray(users.ahead) <= reach
+        users = type(users)(**{k: np.asarray(v)[keep] for k, v in vars(users).items()})
+    return seen, users
+
+
 _GRAVITY: float = 9.81
 # Dry-road tyre friction coefficient used by the physics tyre model.
 _TIRE_MU: float = 1.2
@@ -520,6 +555,8 @@ class PIDDriveController(PIDSteeringController):
         self.passer = Passer(pass_gains)
         self.yielder = Yielder(yield_gains)
         self.around = Around(around_gains)
+        # The road users that may move the line this step (those short of the next junction).
+        self._avoid_users = None
         self._road: Optional[RouteAhead] = None
         self._signalled = ""
         self.lead: Optional[Lead] = None
@@ -603,7 +640,8 @@ class PIDDriveController(PIDSteeringController):
         if planner is None or planner._last_projection is None:
             return
         s = float(planner._last_projection[0])
-        planner.nudge = self.around.step(self.leads.users, s, telemetry.state.v_ego, side,
+        planner.nudge = self.around.step(self._avoid_users, s,
+                                         telemetry.state.v_ego, side,
                                          planner.nudge_at, emergency=emergency, kerb=self._kerb_room)
 
     def _give_way(self, stops) -> None:
@@ -621,7 +659,8 @@ class PIDDriveController(PIDSteeringController):
             return None
         s = float(planner._last_projection[0])
         want = planner._speed_limit_at(s) * float(planner.comfort.limit_factor)
-        stops, cap = self.yielder.step(self.leads.users, telemetry.state.v_ego, want)
+        stops, cap = self.yielder.step(self.leads.users, telemetry.state.v_ego, want, s=s,
+                                       dt=max(self.dt or 0.1, 1e-6))
         self._give_way(stops)
         return cap
 
@@ -663,10 +702,16 @@ class PIDDriveController(PIDSteeringController):
         side = float(getattr(getattr(world, "convention", None), "side_sign", -1.0))
         planner = getattr(self._env, "_planner", None)
         kerb = math.inf
+        # Only what is short of the next junction moves the line: traffic
+        # across or beyond a stop sign or signal is waited for there.
+        seen, users = self.leads.seen, self.leads.users
         if planner is not None and planner._last_projection is not None:
             s = float(planner._last_projection[0])
             kerb = self._kerb_room(s, s + max(30.0, self.evader.gains.horizon * telemetry.state.v_ego))
-        _, room = self.evader.step(self.leads.seen, telemetry.state.v_ego, side, dt, kerb_room=kerb)
+            reach = junction_ahead(planner.stops, s, float(planner.config.stop_setback_m)) + _JUNCTION_REACH_M
+            seen, users = short_of(seen, users, reach)
+        self._avoid_users = users
+        _, room = self.evader.step(seen, telemetry.state.v_ego, side, dt, kerb_room=kerb)
         self._shift_line(self.evader.target, telemetry.state.v_ego)
         self._pass(telemetry, dt)
         brake_now = self._yield(telemetry)

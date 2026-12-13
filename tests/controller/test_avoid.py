@@ -209,3 +209,15 @@ def test_slowing_to_pass_someone_eases_on_rather_than_switching():
     seen = _seen((20.0, -1.0, 0.0, 5))
     below, above = (_run(Evader(), seen, v=v, seconds=0.5, moving=False) or 0.0 for v in (4.95, 5.05))
     assert abs(above - below) < 0.2
+
+
+def test_holds_its_lane_and_slows_rather_than_edge_towards_people_at_the_roadside():
+    evader = Evader()
+    # An oncoming car over the line, and someone walking on the car's own side, 4 m off.
+    cap = _run(evader, _seen((50.0, 0.5, -12.0, 4), (30.0, -4.0, 1.5, 5)), v=11.0)
+    assert evader.shift == 0.0
+    assert cap is not None and cap < 0.0 and "people" in evader.reason
+    # With them well back from the road it moves over as before.
+    evader = Evader()
+    _run(evader, _seen((50.0, 0.5, -12.0, 4), (30.0, -7.0, 1.5, 5)), v=11.0)
+    assert evader.shift < 0.0

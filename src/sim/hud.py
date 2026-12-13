@@ -55,6 +55,7 @@ KEYS: Sequence[Tuple[str, Sequence[Tuple[Tuple[str, ...], str, Optional[str]]]]]
         (("←", "→"), "Steer", None),
         (("S",), "Auto-steer", "auto"),
         (("R",), "Start over", None),
+        (("M",), "Mark a moment to debug", None),
         (("Esc",), "Pause and score", None),
     )),
     ("World", (

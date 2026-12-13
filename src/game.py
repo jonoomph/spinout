@@ -9,6 +9,7 @@ helper.  The script is intentionally small – all simulation details live in
 """
 
 import argparse
+import atexit
 import os
 import secrets
 import threading
@@ -20,6 +21,7 @@ import pygame
 from src import splash
 from src.controllers.pid import PIDDriveController
 from src.sim.control_api import DriverCommand
+from src.sim.debug_session import Session
 from src.sim.pause import ENDED_ACTIONS
 from src.sim.controls import (
     get_controls,
@@ -118,6 +120,36 @@ def rebuild(env, seed: int) -> bool:
     return not closed
 
 
+MARK_ACTIONS = (("Enter", "Save"), ("Esc", "Cancel"))
+
+
+def ask_mark_note(env, number: int, rows) -> tuple:
+    """The mark's box: type a note (or none), Enter keeps the mark, Esc drops it.
+
+    Returns ``(kept, note, quit)``; the scene stands still meanwhile.
+    """
+    text = ""
+    pygame.key.start_text_input()
+    pygame.event.clear(pygame.TEXTINPUT)      # the M that opened the box
+    clock = pygame.time.Clock()
+    while True:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                return False, "", True
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    return False, "", False
+                if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                    return True, text.strip(), False
+                if event.key == pygame.K_BACKSPACE:
+                    text = text[:-1]
+            elif event.type == pygame.TEXTINPUT and len(text) < 200:
+                text += event.text
+        env.show_paused(stats=[("Note", text + "_" if text else "_  (optional)"), *rows],
+                        title=f"Mark {number}", actions=MARK_ACTIONS)
+        clock.tick(30)
+
+
 def new_seed() -> int:
     """A seed for a new drive: six digits, short enough to read off the pause screen."""
     return 100000 + secrets.randbelow(900000)
@@ -182,6 +214,31 @@ def main(argv=None) -> None:
     env.attach_controller(controller)
     auto_steer_enabled = False
 
+    # Every drive is recorded so it can be replayed exactly (tools/replay.py);
+    # M marks a moment worth looking into.  The folder is printed on exit.
+    session = Session()
+
+    def start_recording(first: bool) -> None:
+        nonlocal drive
+        drive = session.new_drive(env, int(env.cfg["seed"]), autosteer=auto_steer_enabled and controller is builtin)
+        drive.info["start"] = "first" if first else "restart"
+        drive.info["surface_idx"] = int(getattr(env, "surface_idx", 0))
+        if controller is not builtin:
+            drive.not_replayable("driven by openpilot")
+
+    drive = None
+    start_recording(True)
+
+    def finish_recording() -> None:
+        # Also on the way out after an error, so the drive up to it can be replayed.
+        if session.closed:
+            return
+        session.closed = True
+        drive.end(env, "quit")
+        print(session.summary())
+
+    atexit.register(finish_recording)
+
     done = False
     # Esc pauses: the scene freezes, dimmed, with the drive's stats over it.
     # Esc again exits, Enter starts the drive over, any other key drives on.
@@ -197,6 +254,7 @@ def main(argv=None) -> None:
     def restart() -> None:
         # The same drive again when a seed was asked for; otherwise a new one.
         seed = args.seed if args.seed is not None else new_seed()
+        drive.end(env, "restart")
         if not rebuild(env, seed):
             nonlocal done
             done = True
@@ -205,9 +263,11 @@ def main(argv=None) -> None:
         env.attach_controller(controller)
         if auto_steer_enabled:
             controller.reset()
+        start_recording(False)
 
     while not done:
         events = pygame.event.get()
+        actions: list = []          # what the game did to the car this frame, for the recording
         if paused:
             for event in events:
                 if event.type == pygame.QUIT:
@@ -236,6 +296,19 @@ def main(argv=None) -> None:
             # R: a new drive, as Enter on the pause screen (with a new seed, and the loading ring).
             restart()
             continue
+        if any(e.type == pygame.KEYDOWN and e.key == pygame.K_m for e in events) and not paused:
+            # M: mark this moment.  The state is kept as it stands; the box asks for a note.
+            number = len(session.all_marks()) + 1
+            picture = env.still_frame()
+            rows = [("Seed", str(env.cfg.get("seed"))),
+                    ("At", f"{env.distance_m / 1609.344:.2f} mi, {env.time:.1f} s")]
+            kept, note, quit_now = ask_mark_note(env, number, rows)
+            if kept:
+                drive.mark(env, note, picture)
+                env.hud_note("Marked", f"#{number}")
+            done = done or quit_now
+            env.resume()
+            continue
         for event in events:
             if event.type == pygame.QUIT:
                 done = True
@@ -244,6 +317,7 @@ def main(argv=None) -> None:
                     if openpilot is None:
                         openpilot = _start_openpilot()
                     if openpilot is not None:
+                        drive.not_replayable("driven by openpilot")
                         if controller is not openpilot:
                             # The car stays connected to openpilot from here on;
                             # until it engages, the driver drives.
@@ -255,6 +329,7 @@ def main(argv=None) -> None:
                     else:
                         env.hud_note("openpilot", "not available")
                 elif event.key == pygame.K_s:
+                    actions.append("s")
                     if controller is builtin:
                         auto_steer_enabled = controller.toggle()
                     else:
@@ -279,6 +354,7 @@ def main(argv=None) -> None:
             lever_held = lever_held + env.dt if (back and not other and stopped) else 0.0
             if lever_held > 0.35 and car.select_reverse(not car.in_reverse):
                 lever_held = 0.0
+                actions.append(["reverse", bool(car.in_reverse)])
             if car.in_reverse:
                 accel, brake = (ACCEL_MAX if keys[pygame.K_DOWN] and not keys[pygame.K_UP] else 0,
                                 BRAKE_MAX if keys[pygame.K_UP] and not keys[pygame.K_DOWN] else 0)
@@ -292,6 +368,9 @@ def main(argv=None) -> None:
             env.show_paused(notes=seed_click.notes())
             continue
         obs, reward, terminated, truncated, info = env.step(command, events)
+        drive.frame(env, info, command, events, actions)
+        if terminated or truncated:
+            drive.end(env, str(info.get("reason") or "over"))
         if (terminated or truncated) and not done:
             # The drive is over: show how it went until Esc exits or Enter starts over.
             title = "Crashed" if info.get("reason") == "crash" else "Drive over"
@@ -318,7 +397,11 @@ def main(argv=None) -> None:
             env.attach_controller(controller)
             if auto_steer_enabled:
                 controller.reset()
+            drive.end(env, "reset")
+            start_recording(False)
+            drive.not_replayable("started over from inside the environment")
 
+    finish_recording()
     if openpilot is not None:
         openpilot.stack.close()
     print("episode_cost:", info.get("episode_cost"))

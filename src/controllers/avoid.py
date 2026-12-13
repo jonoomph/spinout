@@ -118,6 +118,7 @@ class Evader:
         reason = ""
         oncoming_near = False
         crowded = False      # someone where easing towards the middle would take the car
+        people_room = float("inf")   # how far towards its own side the line may go, for people there
         if seen is None or not len(seen[0]):
             self._oncoming_for = 0.0
         else:
@@ -135,6 +136,12 @@ class Evader:
             room = 0.0
             for i in np.where(onrushing & (meet < g.horizon) & (out > -1.0) & (out < side_clear))[0]:
                 room = max(room, float(side_clear - out[i]))
+            # People and cyclists on the car's own side, about where it would meet
+            # the oncoming traffic, are not edged towards: it holds its lane and
+            # slows instead, keeping them ``people_band`` from its line.
+            meeting = np.isin(kind, _PEOPLE) & (out < 0.0) & (ahead > -2.0) & (ahead < max(30.0, g.horizon * v))
+            if meeting.any():
+                people_room = max(float(np.min(-out[meeting])) - g.people_band, 0.0)
             # A little is not worth moving for, and a glimpse is not a car over the line.
             self._oncoming_for = self._oncoming_for + dt if room >= g.oncoming_least else 0.0
             # Once over to its own side it stays ready: a frame missed is not a car gone.
@@ -167,12 +174,13 @@ class Evader:
         want = 0.0
         # As far over as the road allows: to the edge of a narrow road, but on a
         # kerbed street only as far as keeps the car off the kerb.
-        reach = min(g.max_shift, max(kerb_room - g.car_half - g.kerb_margin, 0.0))
+        reach = min(g.max_shift, max(kerb_room - g.car_half - g.kerb_margin, 0.0), people_room)
         if own > 0.0:
             want = side * min(own, reach)
             if own > reach + 0.3:
                 # There is not the room: stop short and let it come by.
-                cap, reason = -3.5, "stopping: no room to pass"
+                cap, reason = -3.5, ("stopping: no room to pass" if people_room >= reach + 0.3
+                                     else "holding the lane: people at the roadside")
             elif own > 0.25 and v > g.pass_speed:
                 cap = -1.5 if cap is None else min(cap, -1.5)
             if cross > 0.0:
