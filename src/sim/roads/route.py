@@ -28,6 +28,7 @@ TURN_EASE = 1.0        # m a turn starts before, and ends after, the corner itse
                        # a wider arc than the kerb's that a car can steer comfortably
 CLOSURE_MARGIN = 75.0  # m to be out of a closed lane before its closure (cones start 45 m ahead)
 LANE_SETTLE = 60.0     # m to be in the right lane before a turn or exit
+EXIT_LEAD = 2.0        # s at highway speed to be in the exit lane before braking for the ramp
 END_MARGIN = 12.0      # m before the end of the road where the route stops
 STOP_DWELL = 1.0       # s to wait at a stop sign once stopped (it stands about 1.5 s in all)
 ROAD_SMOOTHING = 12    # passes of the 1-2-1 average along the line (about a 2.5 m Gaussian on roads)
@@ -64,6 +65,20 @@ def travel_lanes(spec: RoadSpec, direction: int, convention: Convention = US) ->
     if convention.drive_side == "left":
         offsets = [-o for o in offsets]
     return offsets
+
+
+def exit_settle(highway_mph: float, ramp_mph: float, taper: float, decel: float = 2.0) -> float:
+    """How far before an exit the car is to be in the exit lane [m].
+
+    Into the exit lane at the speed of traffic, then slow down: the lane change
+    is done before the braking for the ramp begins, never in the middle of it.
+    The ramp's limit starts halfway along the taper; braking down to it at the
+    speed plan's comfortable ``decel`` (ComfortLimits.decel) reaches back from
+    there, and ``EXIT_LEAD`` seconds more allows for the plan easing in early.
+    """
+    fast, slow = highway_mph * 0.44704, min(ramp_mph, highway_mph) * 0.44704
+    braking = (fast * fast - slow * slow) / (2.0 * decel) + EXIT_LEAD * fast
+    return max(LANE_SETTLE, braking - 0.5 * taper)
 
 
 def edge_speed_limits(built: BuiltNetwork, b: BuiltEdge, terrain) -> Tuple[np.ndarray, np.ndarray]:
@@ -195,7 +210,8 @@ class _Builder:
 
     # -- pieces ---------------------------------------------------------
 
-    def _lane_plan(self, length, off_start, off_end, lanes, change_len, rng, wander, closed=()):
+    def _lane_plan(self, length, off_start, off_end, lanes, change_len, rng, wander, closed=(),
+                   lane_settle=LANE_SETTLE):
         """Lane changes over a stretch: ``[(from dist, to dist, from off, to off, why)]``.
 
         ``why`` is "closure" (out of a shut lane), "route" (wandering) or
@@ -206,7 +222,7 @@ class _Builder:
         """
         moves = []
         current, pos = off_start, 0.0
-        settle = change_len + LANE_SETTLE if off_end is not None else 40.0
+        settle = change_len + lane_settle if off_end is not None else 40.0
         guard = [(a - CLOSURE_MARGIN, b + 15.0, o) for a, b, o in closed]
 
         def shut(lane, a, b):
@@ -240,14 +256,15 @@ class _Builder:
         if off_end is not None and abs(off_end - current) > 1e-6:
             last = moves[-1][1] if moves else 0.0
             span = change_len * max(1.0, abs(off_end - current) / max(abs(lanes[0] - lanes[-1]) / max(len(lanes) - 1, 1), 1.0) * 0.6)
-            start = max(last, length - LANE_SETTLE - span)
+            start = max(last, length - lane_settle - span)
             end = min(start + span, length)
             moves.append((start, max(end, start + 1e-3), current, off_end, "end"))
         return moves
 
     def road(self, b: BuiltEdge, d: int, s_a: float, s_b: float, off_start: float,
              off_end: Optional[float], rng, *, wander: bool = False, stop: Optional[dict] = None,
-             stop_s: Optional[float] = None, reason: str = "turn") -> float:
+             stop_s: Optional[float] = None, reason: str = "turn",
+             lane_settle: float = LANE_SETTLE) -> float:
         """Drive along an edge from ``s_a`` to ``s_b``; returns the lane offset at the end.
 
         The car changes lanes only for a reason: to be in the lane it needs
@@ -266,7 +283,8 @@ class _Builder:
             for c in getattr(self.built.network, "closures", [])
             if c.edge == b.edge.id and c.direction == d
         ]
-        moves = self._lane_plan(length, off_start, off_end, lanes, change_len, rng, wander, closed)
+        moves = self._lane_plan(length, off_start, off_end, lanes, change_len, rng, wander, closed,
+                                lane_settle)
         dist = np.arange(0.0, length, STEP)
         extra = [length]
         stop_dist = None
@@ -554,9 +572,10 @@ def build_route(
                 continue
             visited.add(junction.id)
             lanes = travel_lanes(edge.spec, d, convention)
-            off = out.road(b, d, s, junction.major_s, off, lanes[kerb], rng, reason="exit")
-            out.mark_maneuver("exit", junction, side=convention.drive_side)
             taper = min(junction.taper, ramp.length - 5.0)
+            off = out.road(b, d, s, junction.major_s, off, lanes[kerb], rng, reason="exit",
+                           lane_settle=exit_settle(edge.spec.speed_mph, ramp.spec.speed_mph, taper))
+            out.mark_maneuver("exit", junction, side=convention.drive_side)
             along = np.arange(0.0, taper + 1e-6, STEP)
             rb = b_of(ramp)
             hw_s = junction.major_s + d * along
