@@ -1660,7 +1660,8 @@ class Environment:
         paused = self.__dict__.get("_paused_overlay")
         if paused is not None:
             self.render_ctx.render_overlay(paused, upload=self.__dict__.get("_pause_fresh", True))
-        pygame.display.flip()
+        if not self.__dict__.get("_hold_frame"):
+            pygame.display.flip()
 
     def _ranging_overlay(self) -> np.ndarray:
         """What the lidar and radar see now, as coloured marks: ``(n, 7)`` line vertices.
@@ -1882,6 +1883,35 @@ class Environment:
         self._paused_overlay = surf if overlay is not None else None
         self._render(0.0)
         self._paused_overlay = None
+
+    def still_frame(self):
+        """The scene as it stands, with the HUD, as a picture (None before there is one).
+
+        For a screen drawn over it while a new world is built (``loading.py``):
+        once the building starts the scene itself may no longer be drawn.
+        """
+        import pygame
+
+        if getattr(self, "render_ctx", None) is None or self.car is None:
+            return None
+        self._hold_frame = True
+        try:
+            self._render(0.0)
+        finally:
+            self._hold_frame = False
+        w, h = int(self.render_ctx.width), int(self.render_ctx.height)
+        data = self.render_ctx.ctx.screen.read(viewport=(0, 0, w, h), components=3)
+        return pygame.transform.flip(pygame.image.frombuffer(data, (w, h), "RGB"), False, True)
+
+    def show_picture(self, surf) -> None:
+        """Show a full-screen picture on its own (the scene is not drawn) and put it on screen."""
+        import pygame
+
+        ctx = self.render_ctx.ctx
+        ctx.screen.use()
+        ctx.clear(0.0, 0.0, 0.0, 1.0)
+        self.render_ctx.render_overlay(surf)
+        pygame.display.flip()
 
     def resume(self) -> None:
         """Carry on after a pause from where the clock stood (no catching up)."""

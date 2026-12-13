@@ -11,6 +11,8 @@ helper.  The script is intentionally small – all simulation details live in
 import argparse
 import os
 import secrets
+import threading
+import time
 
 import numpy as np
 import pygame
@@ -33,6 +35,45 @@ DEFAULT_GAME_ENV_CFG = {
     # Other road users: anything from empty roads to a busy town, well or badly driven.
     "traffic": "random",
 }
+
+
+def rebuild(env, seed: int) -> bool:
+    """Build a new world from ``seed`` with the loading screen turning over the last scene.
+
+    The world and its meshes are made on a background thread (they need no
+    GPU) while the main thread draws the screen, then the renderer is started
+    here, which is quick.  Returns False if the window was closed meanwhile.
+    """
+    from src.sim import loading
+
+    size = (int(env.render_ctx.width), int(env.render_ctx.height))
+    base = loading.backdrop(size, env.still_frame(), "Building a new world", f"Seed {seed}")
+    result: dict = {}
+
+    def build() -> None:
+        try:
+            env.cfg["seed"] = seed
+            env.reset(seed=seed)
+            env.prepare_renderer()
+        except BaseException as error:           # raised again on the main thread
+            result["error"] = error
+
+    worker = threading.Thread(target=build, daemon=True)
+    worker.start()
+    screen = pygame.Surface(size, pygame.SRCALPHA)
+    clock = pygame.time.Clock()
+    start, closed = time.monotonic(), False
+    while worker.is_alive():
+        closed |= any(e.type == pygame.QUIT for e in pygame.event.get())
+        loading.draw_loading(screen, base, time.monotonic() - start)
+        env.show_picture(screen)
+        clock.tick(30)
+    worker.join()
+    if "error" in result:
+        raise result["error"]
+    pygame.event.clear(pygame.KEYDOWN)       # keys pressed while waiting do not drive the new world
+    env.init_renderer()
+    return not closed
 
 
 def new_seed() -> int:
@@ -113,9 +154,10 @@ def main(argv=None) -> None:
     def restart() -> None:
         # The same drive again when a seed was asked for; otherwise a new one.
         seed = args.seed if args.seed is not None else new_seed()
-        env.cfg["seed"] = seed
-        env.reset(seed=seed)
-        env.init_renderer()
+        if not rebuild(env, seed):
+            nonlocal done
+            done = True
+            return
         controller.attach(env)
         env.attach_controller(controller)
         if auto_steer_enabled:
@@ -144,6 +186,10 @@ def main(argv=None) -> None:
         if any(e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE for e in events) and env.camera_mode != 3:
             paused = True
             events = [e for e in events if not (e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE)]
+        if any(e.type == pygame.KEYDOWN and e.key == pygame.K_r for e in events):
+            # R: a new drive, as Enter on the pause screen (with a new seed, and the loading ring).
+            restart()
+            continue
         for event in events:
             if event.type == pygame.QUIT:
                 done = True

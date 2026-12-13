@@ -68,6 +68,8 @@ Press `S` in the demo to toggle self-driving, or `O` to engage openpilot (see [D
 
 Every drive is made from a seed (a six-digit number) that rebuilds the same world, traffic and sky: `python -m src.game --seed 482913` drives it again, and `Enter` then starts that same drive over rather than a new one.
 
+Starting over (`R`, or `Enter` on the pause screen) builds the new world in the background: the last scene stays on screen, dimmed, with a turning ring and the new drive's seed until it is ready.
+
 While the world is being built a loading screen plays: a car picked at random rolls out of the dark and settles on its springs, mirrored in a black floor, as people walk, run and cycle past in front of it. It is a different car and a different crowd every time, and no two people on screen are the same. When the world is ready it keeps playing until you press a key.
 
 ## For Developers
