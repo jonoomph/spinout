@@ -630,13 +630,15 @@ class Environment:
         """
         if self.traffic is None or getattr(self, "render_ctx", None) is None:
             return None
+        from .paint import ACTOR_FRAGMENT
         from .shaders import fragment_shader_lit
         from .traffic.render import RANGE_FRAGMENT, ActorRenderer, TrafficView
 
         ctx = self.render_ctx.ctx
         actors = self.__dict__.get("_actor_renderer")
         if actors is None or actors.ctx is not ctx:
-            actors = self._actor_renderer = ActorRenderer(ctx, {"lit": fragment_shader_lit, "range": RANGE_FRAGMENT})
+            actors = self._actor_renderer = ActorRenderer(
+                ctx, {"lit": fragment_shader_lit, "range": RANGE_FRAGMENT, "gloss": ACTOR_FRAGMENT})
             self._traffic_drawn = None
         view = self.__dict__.get("_traffic_view")
         if view is None or view.traffic is not self.traffic:
@@ -657,11 +659,21 @@ class Environment:
         actors = self._sync_traffic()
         if actors is None:
             return
+        from .paint import CarPaint, traffic_enabled
+
         scene = self.render_ctx
-        program = actors.programs["lit"]
+        name = "lit"
+        if traffic_enabled() and "gloss" in actors.programs and scene.mode != 0:
+            # Glossy paint, reflecting the picture drawn so far (``paint.py``).
+            name = "gloss"
+            glossy = scene.__dict__.get("car_paint")
+            if glossy is None or glossy.ctx is not scene.ctx:
+                glossy = scene.car_paint = CarPaint(scene.ctx)
+            glossy.capture([actors.programs[name]])
+        program = actors.programs[name]
         scene._apply_common_uniforms(program)
         dark = float(np.clip(1.0 - float(getattr(scene, "sun_intensity", 1.0)) / 0.35, 0.0, 1.0))
-        actors.draw("lit", mvp, {"noise_scale": 0.0, "terrain_mode": 0, "lamps_on": dark})
+        actors.draw(name, mvp, {"noise_scale": 0.0, "terrain_mode": 0, "lamps_on": dark})
 
     def _ego_box(self):
         """The car as traffic and collisions see it: position, velocity, heading, size."""
@@ -1707,7 +1719,8 @@ class Environment:
         """
         import numpy as np
         from .car import collect_car_vertices
-        from .carmodel import GLASS, body_vertices, car_model, wheel_vertices
+        from .carmodel import GLASS, _paint, body_vertices, car_model, wheel_vertices
+        from .paint import gloss
         from .utils import compute_mvp
 
         car_dir = self.car.body.rot.rotate(np.array([0, 0, 1]))
@@ -1822,6 +1835,8 @@ class Environment:
                 self.render_ctx.render_car_solid(
                     np.concatenate([body, wheel_vertices(self.car, model, self.wheel_spin)]),
                     mvp,
+                    finish=(_paint(self.car), GLASS,
+                            gloss(str(getattr(self.car, "model_name", "")), self.cfg.get("seed"))),
                 )
             self.render_ctx.render_car(car_lines, mvp)
         self.render_ctx.render_weather(mvp, dt)

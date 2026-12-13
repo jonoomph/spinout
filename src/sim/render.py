@@ -125,7 +125,7 @@ class RenderContext:
         self.main_vao = None
         self.shock_vao = None
         self.model_vbo = None
-        self.model_vao = None
+        self.model_vaos = {}
         self.skid_vbo = None
         self.skid_vao = None
 
@@ -1269,31 +1269,50 @@ class RenderContext:
             shock_count = int(shock_array.size // 7)
             self.shock_vao.render(moderngl.LINES, vertices=shock_count)
 
-    def render_car_solid(self, vertices, mvp):
-        """Draw a car's painted body and wheels: ``(n, 10)`` x y z, normal, r g b a."""
+    def render_car_solid(self, vertices, mvp, finish=None):
+        """Draw a car's painted body and wheels: ``(n, 10)`` x y z, normal, r g b a.
+
+        ``finish`` is ``(paint, glass, gloss)``: the body and glass colours, and
+        how glossy the paint is (0 to 1).  Given it, paint and glass reflect the
+        picture drawn so far (``paint.py``); without it the car is drawn plain.
+        """
         if vertices is None or not len(vertices):
             return
+        glossy = None
+        if finish is not None:
+            from .paint import CarPaint, enabled
+            if enabled():
+                glossy = self.__dict__.get("car_paint")
+                if glossy is None or glossy.ctx is not self.ctx:
+                    glossy = self.car_paint = CarPaint(self.ctx)
+        program = glossy.program if glossy is not None else self.prog_lit
         data = np.ascontiguousarray(vertices, dtype='f4').tobytes()
         if self.model_vbo is None or len(data) > self.model_vbo.size:
             if self.model_vbo:
                 self.model_vbo.release()
             self.model_vbo = self.ctx.buffer(data, dynamic=True)
-            self.model_vao = self.ctx.vertex_array(
-                self.prog_lit,
-                [(self.model_vbo, '3f 3f 4f', 'in_vert', 'in_normal', 'in_color')],
-            )
+            self.model_vaos = {}
         else:
             self.model_vbo.write(data, 0)
+        vaos = self.__dict__.setdefault("model_vaos", {})
+        vao = vaos.get(id(program))
+        if vao is None:
+            vao = vaos[id(program)] = self.ctx.vertex_array(
+                program, [(self.model_vbo, '3f 3f 4f', 'in_vert', 'in_normal', 'in_color')],
+            )
         was_wire = self.ctx.wireframe
         self.ctx.wireframe = False
         try:
-            self.prog_lit['mvp'].write(mvp.T.tobytes())
-            self._apply_common_uniforms(self.prog_lit)
-            if 'noise_scale' in self.prog_lit:
-                self.prog_lit['noise_scale'].value = 0.0
-            if 'terrain_mode' in self.prog_lit:
-                self.prog_lit['terrain_mode'].value = 0
-            self.model_vao.render(moderngl.TRIANGLES, vertices=len(data) // 40)
+            if glossy is not None:
+                glossy.capture()
+                glossy.set_car(*finish)
+            program['mvp'].write(mvp.T.tobytes())
+            self._apply_common_uniforms(program)
+            if 'noise_scale' in program:
+                program['noise_scale'].value = 0.0
+            if 'terrain_mode' in program:
+                program['terrain_mode'].value = 0
+            vao.render(moderngl.TRIANGLES, vertices=len(data) // 40)
         finally:
             self.ctx.wireframe = was_wire
 

@@ -36,7 +36,7 @@ INSTANCE_NAMES = ("i_pos", "i_rot", "i_paint", "i_second", "i_anim", "i_brake", 
 MAX_INSTANCES = 192      # of one mesh
 
 # Tags: how a vertex takes its colour.
-PLAIN, FIRST, SECOND, HEADLIGHT, TAILLIGHT = 0.0, 1.0, 2.0, 4.0, 5.0
+PLAIN, FIRST, SECOND, GLASS, HEADLIGHT, TAILLIGHT = 0.0, 1.0, 2.0, 3.0, 4.0, 5.0
 
 
 @dataclass
@@ -74,6 +74,7 @@ def _tagged(model, first: Part, second: Optional[Part]) -> np.ndarray:
         shade = np.clip(light / typical, 0.45, 1.5) if typical > 0.03 else np.ones_like(light)
         out[chosen, 6:9] = shade[:, None]
         out[chosen, 10] = tag
+    out[parts == int(Part.GLASS), 10] = GLASS
     out[parts == int(Part.HEADLIGHT), 10] = HEADLIGHT
     out[parts == int(Part.TAILLIGHT), 10] = TAILLIGHT
     return out
@@ -171,6 +172,8 @@ out float dist;
 out vec3 v_pos;
 out float v_fade;
 flat out float v_kind;
+out vec3 v_normal;
+out float v_shine;            // for glossy paint (``paint.py``): 0 none .. 1 mirror; glass as -0.8
 
 mat4 bone(float row) {
     int x = int(in_bone + 0.5) * 3;
@@ -232,6 +235,12 @@ void main() {
     dist = length(world - cam_pos);
     v_pos = world;
     v_kind = i_id.x + 32.0 * i_id.y;
+    v_normal = N;
+    // Vehicles' paint shines, each its own amount (from its colours), and their glass.
+    float vehicle = step(3.5, i_id.x) * step(i_id.x, 4.5);
+    float pick = fract(sin(dot(i_paint + 0.37 * i_second, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+    float gloss = 0.12 + 0.86 * pow(pick, 1.4);
+    v_shine = vehicle * ((in_tag > 0.5 && in_tag < 1.5) ? gloss : ((in_tag > 2.5 && in_tag < 3.5) ? -0.8 : 0.0));
 }
 """
 
