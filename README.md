@@ -10,7 +10,7 @@
 
 Forget the bloated dependencies and high-fidelity rendering of other simulators—Spinout is all about **speed, physics accuracy, and control evaluation**.
 
-![SpinOut: 34 seconds of generated roads, town traffic, rain and night, lidar, the planner passing a slow car, and openpilot driving](img/video.png)
+https://github.com/user-attachments/assets/d72d63fa-b51e-49f2-900e-656cca77a985
 
 | | |
 |---|---|
