@@ -591,6 +591,12 @@ class PIDDriveController(PIDSteeringController):
         if planner is not None:
             planner.nudge = None
 
+    def _kerb_room(self, s0: float, s1: float) -> float:
+        """Least room from the route's line to a kerb on the car's own side between two stations."""
+        route = getattr(getattr(self._env, "world", None), "route", None)
+        over = getattr(route, "kerb_room_over", None)
+        return math.inf if over is None else over(s0, s1)
+
     def _go_round(self, telemetry: TelemetrySnapshot, side: float, emergency: bool) -> None:
         """Bend the line round whatever stands in the way."""
         planner = getattr(self._env, "_planner", None)
@@ -598,7 +604,7 @@ class PIDDriveController(PIDSteeringController):
             return
         s = float(planner._last_projection[0])
         planner.nudge = self.around.step(self.leads.users, s, telemetry.state.v_ego, side,
-                                         planner.nudge_at, emergency=emergency)
+                                         planner.nudge_at, emergency=emergency, kerb=self._kerb_room)
 
     def _give_way(self, stops) -> None:
         """Put the stops short of road users in the way into the speed plan."""
@@ -655,7 +661,12 @@ class PIDDriveController(PIDSteeringController):
         # line moves over and the steering above follows it from the next step.
         world = getattr(self._env, "world", None)
         side = float(getattr(getattr(world, "convention", None), "side_sign", -1.0))
-        _, room = self.evader.step(self.leads.seen, telemetry.state.v_ego, side, dt)
+        planner = getattr(self._env, "_planner", None)
+        kerb = math.inf
+        if planner is not None and planner._last_projection is not None:
+            s = float(planner._last_projection[0])
+            kerb = self._kerb_room(s, s + max(30.0, self.evader.gains.horizon * telemetry.state.v_ego))
+        _, room = self.evader.step(self.leads.seen, telemetry.state.v_ego, side, dt, kerb_room=kerb)
         self._shift_line(self.evader.target, telemetry.state.v_ego)
         self._pass(telemetry, dt)
         brake_now = self._yield(telemetry)

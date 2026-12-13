@@ -86,7 +86,7 @@ def build_paths(world, seed: int, per_start: int = 2) -> PathTable:
             for _ in range(per_start):
                 try:
                     route = build_route(built, rng, world.terrain, convention=world.convention,
-                                        start=(edge.id, direction), min_length=150.0)
+                                        start=(edge.id, direction), min_length=150.0, widen_turns=False)
                 except Exception:                      # a road too short to start a drive on
                     continue
                 if route.length < 60.0:

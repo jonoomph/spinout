@@ -50,6 +50,7 @@ class AvoidGains:
       lat_accel: how sharply the line bends over from the car to make room [m/s^2]
       people_ease_speed: the line eases away from people only above this speed;
         slower, the car holds its lane and creeps, as a driver does in a crowd [m/s]
+      kerb_margin: air kept between the car's side and a kerb [m]
     """
 
     car_half: float = 0.92
@@ -71,6 +72,7 @@ class AvoidGains:
     oncoming_margin: float = 0.3
     oncoming_least: float = 0.4
     oncoming_settle: float = 0.4
+    kerb_margin: float = 0.3
 
 
 _PEOPLE = (5, 6)
@@ -94,7 +96,8 @@ class Evader:
         self.target = 0.0           # where the line is going, which it reaches as a bend from the car
         self._oncoming_for = self._people_for = 0.0
 
-    def step(self, seen, v: float, side: float, dt: float) -> Tuple[float, Optional[float]]:
+    def step(self, seen, v: float, side: float, dt: float, kerb_room: float = float("inf")
+             ) -> Tuple[float, Optional[float]]:
         """Move the line for this control period.
 
         ``seen`` is ``(ahead, left, speed, kind)`` arrays of the road users
@@ -102,8 +105,11 @@ class Evader:
         metres left of the driving line as it now is, speed
         along the car's heading, and kind (the line's present shift is added
         back here, so everything is reckoned from the road's own line).  ``side`` is -1 where traffic keeps
-        right.  Returns the line's shift (left-positive) and a cap on the
-        car's acceleration, or None where the speed plan can stand.
+        right.  ``kerb_room`` is the least room between the road's line and a
+        kerb on the car's own side over the stretch ahead (inf for none): the
+        line moves over no further than keeps the car clear of it.  Returns
+        the line's shift (left-positive) and a cap on the car's acceleration,
+        or None where the speed plan can stand.
         """
         g = self.gains
         own = 0.0            # room wanted towards the car's own side of the road
@@ -159,9 +165,12 @@ class Evader:
                 there = (kind != _VEHICLE) & (ahead > -2.0) & (ahead < max(30.0, 4.0 * v))
                 crowded = bool(np.any(there & (out > -g.car_half) & (np.abs(left) < g.people_band)))
         want = 0.0
+        # As far over as the road allows: to the edge of a narrow road, but on a
+        # kerbed street only as far as keeps the car off the kerb.
+        reach = min(g.max_shift, max(kerb_room - g.car_half - g.kerb_margin, 0.0))
         if own > 0.0:
-            want = side * min(own, g.max_shift)
-            if own > g.max_shift + 0.3:
+            want = side * min(own, reach)
+            if own > reach + 0.3:
                 # There is not the room: stop short and let it come by.
                 cap, reason = -3.5, "stopping: no room to pass"
             elif own > 0.25 and v > g.pass_speed:

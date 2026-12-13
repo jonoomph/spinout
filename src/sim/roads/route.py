@@ -26,6 +26,11 @@ STEP = 1.0             # m between driving-line points on a road
 TURN_STEP = 0.5        # m between points through a turn
 TURN_EASE = 1.0        # m a turn starts before, and ends after, the corner itself:
                        # a wider arc than the kerb's that a car can steer comfortably
+TURN_KERB_CLEAR = 1.7  # m a town turn's line keeps from the corner's kerb: half the car, and the
+                       # inside rear wheel's cut across the corner (it runs inside the front)
+TURN_WIDEN = 0.8       # m furthest a turn is moved out to keep that clearance (the car stays in its half)
+TURN_WIDEN_SPREAD = 5.0  # m either side of a shortfall over which that move is spread
+TURN_WIDEN_LEAD = 12.0   # m of the lane before and after a turn over which that move fades in and out
 CLOSURE_MARGIN = 75.0  # m to be out of a closed lane before its closure (cones start 45 m ahead)
 LANE_SETTLE = 60.0     # m to be in the right lane before a turn or exit
 EXIT_LEAD = 2.0        # s at highway speed to be in the exit lane before braking for the ramp
@@ -127,6 +132,20 @@ class Route:
     # NaN where there is none (across junctions, and beyond the outer lanes).
     lines: np.ndarray = field(default_factory=lambda: np.zeros((0, 4, 3)))
     edges: np.ndarray = field(default_factory=lambda: np.zeros((0, 2, 3)))
+    # How far the driving line is from a kerb on the side traffic keeps to
+    # [m]: the room there is to move over before a wheel meets it.  Infinite
+    # where that side has none (a shoulder, verge or ditch), 0 across a town
+    # junction, whose corners are kerbed.
+    kerb_room: np.ndarray = field(default_factory=lambda: np.zeros(0))
+
+    def kerb_room_over(self, s0: float, s1: float) -> float:
+        """The least :attr:`kerb_room` from station ``s0`` to ``s1``."""
+        room = self.kerb_room
+        if len(room) != len(self.s) or not len(room):
+            return math.inf
+        i0, i1 = np.searchsorted(self.s, [s0, s1])
+        span = room[max(i0 - 1, 0):min(i1 + 1, len(room))]
+        return float(np.min(span)) if span.size else math.inf
 
     def intent_at(self, s: float, reach: float = INTENT_REACH) -> Tuple[str, float]:
         """What the route does next from station ``s``: ``(intent, metres to it)``.
@@ -201,6 +220,9 @@ class _Builder:
         self.mph: List[np.ndarray] = []
         self.markings: List[np.ndarray] = []
         self.passing: List[np.ndarray] = []
+        self.kerb: List[np.ndarray] = []
+        self.town_turns: List[Tuple[int, np.ndarray, np.ndarray]] = []   # (chunk, direction in, direction out)
+        self.widen_turns = True
         self.road_chunk: List[bool] = []                # a stretch of road, not a turn or taper
         self.marks: List[Tuple[int, int, dict]] = []   # (chunk, index in chunk, stop)
         self.maneuvers: List[Tuple[int, dict]] = []     # (chunk, maneuver)
@@ -310,7 +332,7 @@ class _Builder:
         starts, limits = edge_speed_limits(self.built, b, self.terrain)
         mph = limits[np.clip(np.searchsorted(starts, s_edge, side="right") - 1, 0, len(limits) - 1)]
         chunk = self._add(pts, height, roll, mph, self._markings(b, d, s_edge, off, pitch, centre),
-                          self._passing(dist, off, lanes, spec.lane_width, closed))
+                          self._passing(dist, off, lanes, spec.lane_width, closed), self._kerb_room(b, d, off))
         for a, e, o0, o1, why in moves:
             if abs(o1 - o0) < 0.5 * spec.lane_width:
                 continue
@@ -333,6 +355,22 @@ class _Builder:
         for c0, c1, lane in closed:
             there &= ~((dist >= c0 - CLOSURE_MARGIN) & (dist <= c1 + 15.0) & (np.abs(target - lane) < 0.3))
         return np.where(centred & there, side * width, 0.0)
+
+    def _kerb_room(self, b: BuiltEdge, d: int, off) -> np.ndarray:
+        """Distance from the driving line to the kerb on the side traffic keeps to, or inf.
+
+        A town street is kerbed both sides; elsewhere a road with a sidewalk on
+        that side (see ``streetscape.sidewalk_stretches``).  The kerb stands at
+        the paved edge, shoulder included.  ``off`` is left of travel.
+        """
+        spec = b.edge.spec
+        keep = -1.0 if self.convention.drive_side == "right" else 1.0      # left of travel
+        edge_side = keep * d                                                # the same side, in the edge's own frame
+        kerbed = self.net.template == "town" or (
+            spec.sidewalk > 0.0 and spec.sidewalk_side in (0, int(edge_side)))
+        if not kerbed:
+            return np.full(len(off), math.inf)
+        return np.maximum(spec.half_width - keep * np.asarray(off, dtype=float), 0.0)
 
     def _markings(self, b: BuiltEdge, d: int, s_edge, off, pitch, centre) -> np.ndarray:
         """Lane lines and pavement edges beside a stretch of road, ``(n, 6, 3)``.
@@ -359,9 +397,12 @@ class _Builder:
             out[ok, k, 0], out[ok, k, 1], out[ok, k, 2] = pts[ok, 0], y[ok], pts[ok, 1]
         return out
 
-    def _add(self, pts, height, roll, mph, markings=None, passing=None) -> int:
+    def _add(self, pts, height, roll, mph, markings=None, passing=None, kerb=None) -> int:
         self.road_chunk.append(markings is not None)
         self.passing.append(np.zeros(len(pts)) if passing is None else np.asarray(passing, dtype=float))
+        if kerb is None:
+            kerb = np.full(len(pts), math.inf)
+        self.kerb.append(np.asarray(kerb, dtype=float))
         self.markings.append(
             np.full((len(pts), 6, 3), np.nan) if markings is None else np.asarray(markings, dtype=float)
         )
@@ -383,13 +424,97 @@ class _Builder:
         c0, c1 = p0 + np.asarray(d0) * reach, p1 - np.asarray(d1) * reach
         t = np.linspace(0.0, 1.0, max(6, int(1.3 * dist / TURN_STEP)))[:, None]
         pts = ((1 - t) ** 3) * p0 + 3 * ((1 - t) ** 2) * t * c0 + 3 * (1 - t) * t * t * c1 + (t ** 3) * p1
+        if self.net.template == "town" and self.widen_turns:
+            self.town_turns.append((len(self.pts), np.asarray(d0, dtype=float), np.asarray(d1, dtype=float)))
         height = h0 + (h1 - h0) * t[:, 0]
         # The junction's own surface, where it can be found near that height.
         for i, (x, z) in enumerate(pts):
             hit = self.built.surface.query(float(x), float(z), False, None, float(height[i]) + 1.0)
             if hit is not None and abs(hit[0] - height[i]) < 1.5:
                 height[i] = hit[0]
-        self._add(pts, height, np.zeros(len(pts)), np.full(len(pts), float(mph)))
+        self._add(pts, height, np.zeros(len(pts)), np.full(len(pts), float(mph)),
+                  kerb=self._turn_kerb(d0, d1, len(pts)))
+
+    def _widen(self, pts: np.ndarray, taper: np.ndarray, d0, d1) -> np.ndarray:
+        """Move a turn out from the corner where it runs closer to the kerb than :data:`TURN_KERB_CLEAR`.
+
+        The curve eases round inside the arc of the kerb, and the inside rear
+        wheel cuts further in than the line: on a tight town corner it would
+        mount the kerb.  So, as a driver swings a little wide, the line is moved
+        out where it is short of room, the move spread smoothly along it.
+        ``pts`` are the turn with a stretch of lane either side, over which
+        ``taper`` (0 to 1) fades the move in and out: within the lane, so the
+        turn itself keeps its radius.
+        """
+        turn = float(d0[0] * d1[1] - d0[1] * d1[0])
+        if abs(turn) < 0.3 or len(pts) < 5:
+            return pts
+        tangent = np.gradient(pts, axis=0)
+        tangent /= np.maximum(np.linalg.norm(tangent, axis=1, keepdims=True), 1e-9)
+        # Towards the corner (the inside of the turn).
+        inside = np.sign(turn) * np.stack((-tangent[:, 1], tangent[:, 0]), axis=1)
+        surface = self.built.surface
+        steps = np.arange(0.1, TURN_KERB_CLEAR + 1e-9, 0.1)
+
+        def room(line):
+            out = np.full(len(line), TURN_KERB_CLEAR)
+            for i, (x, z) in enumerate(line):
+                for step in steps:
+                    if not surface.on_deck(float(x + inside[i, 0] * step), float(z + inside[i, 1] * step)):
+                        out[i] = step - 0.1
+                        break
+            return out
+
+        # Spread over a few metres, so the line bends out and back gently.
+        half = max(int(round(TURN_WIDEN_SPREAD / TURN_STEP)), 1)
+        window = np.hanning(2 * half + 3)[1:-1]
+        window /= window.sum()
+        shift = np.zeros(len(pts))
+        line = pts
+        for _ in range(4):
+            short = np.clip(TURN_KERB_CLEAR - room(line), 0.0, None)
+            if short.max() < 0.05:
+                break
+            want = np.clip(shift + short, 0.0, TURN_WIDEN)
+            # Each shortfall widened to the spread first, so smoothing keeps its
+            # peak: a narrow notch in the corner is cleared in full, not in part.
+            padded = np.pad(want, half, mode="edge")
+            held = np.max(np.lib.stride_tricks.sliding_window_view(padded, 2 * half + 1), axis=1)
+            spread = np.convolve(np.pad(held, half, mode="edge"), window, mode="valid")
+            shift = np.clip(np.maximum(spread, shift), 0.0, TURN_WIDEN) * taper
+            line = pts - inside * shift[:, None]
+        return line
+
+    def _widen_turn(self, pts: np.ndarray, offsets, chunk: int, d0, d1) -> np.ndarray:
+        """:meth:`_widen` one turn of the whole line, with :data:`TURN_WIDEN_LEAD` of lane either side."""
+        a, b = int(offsets[chunk]), int(offsets[chunk + 1])
+        if b - a < 3:
+            return pts
+        step = np.r_[0.0, np.linalg.norm(np.diff(pts, axis=0), axis=1)]
+        along = np.cumsum(step)
+        i0 = int(np.searchsorted(along, along[a] - TURN_WIDEN_LEAD))
+        i1 = int(np.searchsorted(along, along[b - 1] + TURN_WIDEN_LEAD, side="right"))
+        u = along[i0:i1]
+        lead_in, lead_out = max(along[a] - u[0], 1e-6), max(u[-1] - along[b - 1], 1e-6)
+        taper = _smooth((u - u[0]) / lead_in) * _smooth((u[-1] - u) / lead_out)
+        pts = pts.copy()
+        pts[i0:i1] = self._widen(pts[i0:i1], taper, d0, d1)
+        return pts
+
+    def _turn_kerb(self, d0, d1, n: int) -> np.ndarray:
+        """Kerb room across a junction: none on a town turn towards the car's own side.
+
+        That turn hugs the corner, which in town is kerbed; going straight on or
+        turning across the road the corners are well clear, and the room is the
+        road's on the way in.  Outside town the corners are open ground.
+        """
+        before = self.kerb[-1][-1] if self.kerb and len(self.kerb[-1]) else math.inf
+        if self.net.template != "town":
+            return np.full(n, math.inf)
+        keep = -1.0 if self.convention.drive_side == "right" else 1.0
+        d0, d1 = np.asarray(d0, dtype=float), np.asarray(d1, dtype=float)
+        towards_left = float(d1[0] * -d0[1] + d1[1] * d0[0])      # d1 along the left of d0
+        return np.full(n, 0.0 if keep * towards_left > 0.3 else before)
 
     def blend(self, pts_a, pts_b, h_a, h_b, roll, mph_a: float, mph_b: float) -> None:
         """Slide sideways from one line to another running beside it (a ramp taper)."""
@@ -410,6 +535,8 @@ class _Builder:
     def finish(self) -> Route:
         offsets = np.cumsum([0] + [len(p) for p in self.pts])
         pts = np.concatenate(self.pts)
+        for chunk, d0, d1 in self.town_turns:
+            pts = self._widen_turn(pts, offsets, chunk, d0, d1)
         height = np.concatenate(self.height)
         roll = np.concatenate(self.roll)
         mph = np.concatenate(self.mph)
@@ -419,6 +546,7 @@ class _Builder:
         pts, height, roll, mph = pts[keep], height[keep], roll[keep], mph[keep]
         markings = np.concatenate(self.markings)[keep]
         passing = np.concatenate(self.passing)[keep]
+        kerb_room = np.concatenate(self.kerb)[keep]
         on_road = np.concatenate([np.full(len(c), r) for c, r in zip(self.pts, self.road_chunk)])[keep]
         # Roads are polylines, so a lane sampled from one turns a little at
         # some points and not at all at others.  Averaging each point with its
@@ -463,7 +591,7 @@ class _Builder:
         stops.sort(key=lambda item: item["s"])
         return Route(points=pts, s=s, height=height, roll=roll, mph=mph, stops=stops,
                      maneuvers=maneuvers, lane_changes=lane_changes, pass_shift=passing, legs=self.legs,
-                     lines=markings[:, :4], edges=markings[:, 4:])
+                     lines=markings[:, :4], edges=markings[:, 4:], kerb_room=kerb_room)
 
 
 def _stop_for(approach, junction: Junction) -> Optional[dict]:
@@ -498,14 +626,18 @@ def build_route(
     min_length: float = 900.0,
     start: Optional[Tuple[int, int]] = None,
     max_events: int = 40,
+    widen_turns: bool = True,
 ) -> Route:
     """Pick a drive through ``built`` and return its driving line.
 
     ``start`` is ``(edge id, direction)``; left out, one of the network's
     entries is drawn.  The same ``rng`` state always gives the same route.
+    ``widen_turns`` swings town turns wide of the corner's kerb (see
+    ``_Builder._widen``); traffic's own paths are left as drawn.
     """
     net = built.network
     out = _Builder(built, terrain, convention)
+    out.widen_turns = widen_turns
     if start is None:
         entries = net.entries or [(next(iter(net.edges)), 1)]
         # The first entry is the template's main road: usually start there.

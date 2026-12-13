@@ -53,6 +53,7 @@ class AroundGains:
         traffic until the car is past and back [m]
       creep_speed / creep_margin: below this speed, with no way round at the
         full margin, the car goes by slowly with this much room instead [m/s, m]
+      kerb_margin: air kept between the car's side and a kerb [m]
     """
 
     car_half: float = 0.92
@@ -73,6 +74,7 @@ class AroundGains:
     lane_spare: float = 0.6
     creep_speed: float = 3.0
     creep_margin: float = 0.5
+    kerb_margin: float = 0.3
 
 
 class Around:
@@ -88,12 +90,15 @@ class Around:
         self._side = 0.0
 
     def step(self, users: Optional[Users], s: float, v: float, side: float, now_offset: float,
-             emergency: bool = False) -> Optional[Nudge]:
+             emergency: bool = False, kerb=None) -> Optional[Nudge]:
         """One control period.
 
         ``users`` are measured from the line as it is now, which is
         ``now_offset(s)`` (a function of station) from the road's own line.
-        ``side`` is -1 where traffic keeps right.  Returns the nudge to drive.
+        ``side`` is -1 where traffic keeps right.  ``kerb(s0, s1)`` is the least
+        room between the road's line and a kerb on the car's own side over a
+        stretch (``Route.kerb_room_over``); none means no kerb.  Returns the
+        nudge to drive.
         """
         g = self.gains
         nudge = self.nudge
@@ -165,6 +170,13 @@ class Around:
         coming = vehicles & (users.speed < -1.0) & (-side * base > 0.0) & (ahead > 0.0)
         if coming.any() and np.any(ahead[coming] / np.maximum(v - users.speed[coming], 0.1) < seconds):
             fits &= -side * offsets <= g.lane_spare
+        if kerb is not None and not emergency:
+            # Towards its own side no further than a kerb allows, all the way
+            # from here to back in line: not up onto the sidewalk, nor round a
+            # kerbed corner.  (In an emergency the kerb is the lesser harm.)
+            back = nudge_length(g.max_own, v, g.lat_accel)
+            room = kerb(s, past + s + back) - g.car_half - g.kerb_margin
+            fits &= side * offsets <= max(room, 0.0) + 1e-9
         if not fits.any():
             return self._settle(s, v, None)
         # The gentlest fit offset: least far over, the middle costs a little more,
