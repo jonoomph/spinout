@@ -1854,6 +1854,9 @@ class Environment:
         crash = getattr(self, "crash", None)
         if crash:
             rows.append(("Crash", f"hit a {crash['kind']} at {crash['speed'] * 2.23694:.0f} mph"))
+        if self.cfg.get("seed") is not None:
+            # Read off to drive the same world again (game.py --seed).
+            rows.append(("Seed", str(int(self.cfg["seed"]))))
         return rows
 
     def show_paused(self, stats: Optional[List[Tuple[str, str]]] = None, **text) -> None:

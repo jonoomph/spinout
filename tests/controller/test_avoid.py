@@ -189,3 +189,23 @@ def test_room_is_made_as_a_bend_from_the_car_not_a_slide():
     pid._shift_line(0.0, v=15.0)
     assert planner.room_at(110.0) == pytest.approx(here)
     assert planner.room_at(110.0 + planner.room.length) == pytest.approx(0.0)
+
+
+def test_a_flickering_oncoming_car_does_not_make_the_line_flutter():
+    # Seen one moment, missed the next: where the line is going is set once and held.
+    evader = Evader()
+    car = _seen((50.0, 0.5, -12.0, 4))
+    _run(evader, car, v=8.0, seconds=2.0)          # past the moment it waits before moving
+    aims = {evader.target}
+    for i in range(30):
+        _run(evader, car if i % 2 else None, v=8.0, seconds=0.1)
+        aims.add(evader.target)
+    assert len(aims) == 1 and evader.target < 0.0
+
+
+def test_slowing_to_pass_someone_eases_on_rather_than_switching():
+    # Too close beside the path to give room: no step in the braking either side of 5 m/s,
+    # where a brake switched on and off would make the car pulse.
+    seen = _seen((20.0, -1.0, 0.0, 5))
+    below, above = (_run(Evader(), seen, v=v, seconds=0.5, moving=False) or 0.0 for v in (4.95, 5.05))
+    assert abs(above - below) < 0.2

@@ -10,6 +10,7 @@ helper.  The script is intentionally small – all simulation details live in
 
 import argparse
 import os
+import secrets
 
 import numpy as np
 import pygame
@@ -32,6 +33,11 @@ DEFAULT_GAME_ENV_CFG = {
     # Other road users: anything from empty roads to a busy town, well or badly driven.
     "traffic": "random",
 }
+
+
+def new_seed() -> int:
+    """A seed for a new drive: six digits, short enough to read off the pause screen."""
+    return 100000 + secrets.randbelow(900000)
 
 
 def _prefer_native_display() -> None:
@@ -57,10 +63,14 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Drive in SPINOUT.")
     parser.add_argument("--scenario", help="drive a scenario level instead of a random world "
                         "(cones, crossing or crowd; see src/sim/scenario.py)")
+    parser.add_argument("--seed", type=int, help="drive the world with this seed again "
+                        "(the pause screen shows each drive's seed)")
     args = parser.parse_args(argv)
     env_cfg = dict(DEFAULT_GAME_ENV_CFG)
     if args.scenario:
         env_cfg["scenario"] = args.scenario
+    # Every drive has a seed, which makes it again: the world, the traffic and the sky.
+    env_cfg["seed"] = args.seed if args.seed is not None else new_seed()
     _prefer_native_display()
     pygame.init()
     screen = splash.open_window()
@@ -101,7 +111,10 @@ def main(argv=None) -> None:
     start_over = (pygame.K_RETURN, pygame.K_KP_ENTER)
 
     def restart() -> None:
-        env.reset()
+        # The same drive again when a seed was asked for; otherwise a new one.
+        seed = args.seed if args.seed is not None else new_seed()
+        env.cfg["seed"] = seed
+        env.reset(seed=seed)
         env.init_renderer()
         controller.attach(env)
         env.attach_controller(controller)

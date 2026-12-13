@@ -51,6 +51,8 @@ class AroundGains:
       lane_spare: how far towards the middle the line may go and keep the car
         in its own lane; further needs the other lane clear of oncoming
         traffic until the car is past and back [m]
+      creep_speed / creep_margin: below this speed, with no way round at the
+        full margin, the car goes by slowly with this much room instead [m/s, m]
     """
 
     car_half: float = 0.92
@@ -69,6 +71,8 @@ class AroundGains:
     cross_cost: float = 0.3
     replan: float = 0.3
     lane_spare: float = 0.6
+    creep_speed: float = 3.0
+    creep_margin: float = 0.5
 
 
 class Around:
@@ -146,7 +150,13 @@ class Around:
         # In an emergency any way past without touching beats none.
         need = np.full_like(margin[idx], 0.2) if emergency else margin[idx]
         fits = (gap >= need[None, :]).all(axis=1)
-        in_way = idx[trigger[idx] & (np.abs(lateral[idx]) - users.across[idx] - g.car_half < margin[idx])]
+        if not emergency and v < g.creep_speed and not fits.any():
+            # Up close at walking pace, as a driver does: by slowly, with less room.
+            fits = (gap >= np.minimum(need, g.creep_margin)[None, :]).all(axis=1)
+        # In the way of the road's own line, or of the way round being taken.
+        taken = np.array([nudge.sample(x)[0] for x in stations[idx]]) if nudge is not None else 0.0
+        clear_by = np.minimum(np.abs(lateral[idx]), np.abs(lateral[idx] - taken)) - users.across[idx] - g.car_half
+        in_way = idx[trigger[idx] & (clear_by < margin[idx])]
         if in_way.size == 0:
             return self._settle(s, v, None)
         # Into the other lane only with no one coming the other way before the car is past.
@@ -169,6 +179,12 @@ class Around:
             cost = np.abs(offsets) - 10.0 * np.minimum(air, 0.0)
         cost = np.where(fits, cost, np.inf)
         target = float(offsets[int(np.argmin(cost))])
+        if not emergency and self.nudge is not None:
+            # Committed: the way round already taken is kept while it still fits,
+            # not traded for whatever looks a little better this moment.
+            kept = fits & (np.abs(offsets - self.nudge.offset) < 0.5 * g.step)
+            if kept.any():
+                target = float(self.nudge.offset)
         # Past them all, then back.
         clear_of = float(np.max(stations[in_way] + along[in_way])) + g.after
         first = float(np.min(stations[in_way] - along[in_way]))

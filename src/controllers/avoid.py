@@ -32,7 +32,8 @@ class AvoidGains:
       max_cross: furthest it moves the other way, towards oncoming traffic [m]
       horizon: how many seconds ahead a meeting is prepared for
       rate / back_rate: how fast the line moves over and returns [m/s]
-      hold: how long it stays over after the last thing has gone by [s]
+      hold: how long it stays over after the last thing has gone by: long enough
+        that a stream of oncoming cars is one move over and back, not one each [s]
       pass_speed: speed for squeezing by with the line moved over [m/s]
       people_band: how far either side of the line a person or cyclist is
         reason to take care [m]
@@ -58,7 +59,7 @@ class AvoidGains:
     horizon: float = 5.0
     rate: float = 1.5
     back_rate: float = 0.7
-    hold: float = 1.0
+    hold: float = 2.0
     lat_accel: float = 1.0
     people_ease_speed: float = 4.0
     pass_speed: float = 9.0
@@ -130,8 +131,8 @@ class Evader:
                 room = max(room, float(side_clear - out[i]))
             # A little is not worth moving for, and a glimpse is not a car over the line.
             self._oncoming_for = self._oncoming_for + dt if room >= g.oncoming_least else 0.0
-            if self._oncoming_for >= g.oncoming_settle or (room > 0.0 and abs(self.shift) > 0.05
-                                                           and "oncoming" in self.reason):
+            # Once over to its own side it stays ready: a frame missed is not a car gone.
+            if self._oncoming_for >= g.oncoming_settle or (room > 0.0 and self.target * side > 0.05):
                 if room > own:
                     own, reason = room, "making room for oncoming traffic"
             # People and cyclists close to the road: more room, and less speed.
@@ -175,21 +176,28 @@ class Evader:
                 if self._people_for >= g.oncoming_settle or abs(self.shift) > 0.05:
                     want, reason = -side * cross, "giving someone room"
             elif v > 5.0:
-                cap, reason = min(cap if cap is not None else 0.0, -2.0), "slowing to pass someone"
+                # Down towards walking-past pace, more firmly the faster the car is:
+                # an even easing, not a brake that is on above 5 m/s and off below.
+                slow = -min(2.0, 0.8 * (v - 5.0))
+                if slow < -0.05:
+                    cap, reason = min(cap if cap is not None else 0.0, slow), "slowing to pass someone"
         # Over promptly, back unhurriedly, and not back at all until it has been clear a moment.
         held = self.shift
         if abs(want) > 1e-3:
             self._quiet = 0.0
         else:
             self._quiet += dt
-        if abs(want) >= abs(held) or want * held < 0.0:
-            self.shift = held + float(np.clip(want - held, -g.rate * dt, g.rate * dt))
-            self.target = want
-        elif self._quiet > g.hold or abs(want) > 1e-3:
-            self.shift = held + float(np.clip(want - held, -g.back_rate * dt, g.back_rate * dt))
-            self.target = want
-        else:
-            self.target = held
+        # Where the line is going is decided as a driver does: once over, stay
+        # over until it has been clear a moment; only further out for more room.
+        # (What is wanted flickers from moment to moment; the line must not.)
+        target = self.target
+        if abs(want) > 1e-3 and (abs(want) > abs(target) or want * target < 0.0):
+            target = float(np.sign(want) * np.ceil(abs(want) / 0.1 - 1e-6) * 0.1)
+        elif abs(want) < 1e-3 and self._quiet > g.hold:
+            target = 0.0
+        self.target = target
+        rate = g.rate if abs(target) >= abs(held) or target * held < 0.0 else g.back_rate
+        self.shift = held + float(np.clip(target - held, -rate * dt, rate * dt))
         self.reason = reason if (abs(self.shift) > 0.05 or cap is not None) else ""
         return self.shift, cap
 

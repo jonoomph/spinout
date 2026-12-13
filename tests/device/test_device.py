@@ -426,6 +426,7 @@ def test_stats_count_the_drive():
     assert rows["Time driving"] == "0:15"
     assert rows["Score (cost, lower is better)"] == "15"
     assert rows["Route"].endswith("mi") and "%" in rows["Route"]
+    assert rows["Seed"] == "4"          # to drive the same world again (game.py --seed)
 
 
 def test_pause_screen_draws_the_stats():
