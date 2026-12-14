@@ -158,6 +158,43 @@ def render_variety(out_dir: Path) -> None:
         print(f"{game.name}: done", flush=True)
     (out_dir / "index.tsv").write_text("\n".join(lines), encoding="utf-8")
 
+
+def render_glare(out_dir: Path) -> None:
+    """Looking into a low sun with the glare off (in ``out_dir/off``) and on, over country and town."""
+    os.environ["SDL_VIDEODRIVER"] = "offscreen"
+    os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+    os.environ["VISUALIZE"] = "1"
+    import pygame
+
+    from src.sim.sky import sample_look
+
+    pygame.init()
+    (out_dir / "off").mkdir(exist_ok=True)
+    lines = []
+    for template, seed in (("country", 3), ("town", 2)):
+        game = Game(template, seed)
+        env, scene = game.env, game.env.render_ctx
+        b = max(game.world.built.edges.values(), key=lambda e: e.edge.length)
+        eye = game.on_road(b, 0.45 * b.edge.length, _driving_offset(game.world, b), 1.4)
+        for day in (1, 4, 9, 5):
+            look = scene.sky_look = sample_look(np.random.default_rng([day, 99]))
+            scene._sky_overcast = look.cover
+            for hour, when in ((7.0, "early morning"), (16.3, "late afternoon"), (17.4, "before sunset"), (17.8, "sunset")):
+                scene.set_sun_time_hours(hour)
+                scene.setup_weather("dry", env.terrain_type, env.road_type, "none", 0.0)
+                sun = np.array([scene.light_dir[0], 0.0, scene.light_dir[2]], dtype=float)
+                sun /= max(np.linalg.norm(sun), 1e-6)
+                side = np.array([sun[2], 0.0, -sun[0]])
+                for turn, note in ((0.25, "the sun ahead"), (1.1, "the sun off to one side")):
+                    stem = f"{game.name}_day{day:02d}_{hour:04.1f}_{int(turn * 100):03d}"
+                    for on in (False, True):
+                        env.sun_glare = on
+                        game.shot(eye, eye + (sun + turn * side) * 50.0 + np.array([0.0, 7.0, 0.0]), 62.0).save(
+                            (out_dir if on else out_dir / "off") / f"{stem}.jpg", quality=88)
+                    lines.append(f"{stem}\t{game.name}, {look.palette} sky, cloud {look.cover:.0%}: {note}\t{when}\t")
+        print(f"{game.name}: done", flush=True)
+    (out_dir / "index.tsv").write_text("\n".join(lines), encoding="utf-8")
+
 # Sunrise and sunset, close up: the sky and the haze in each kind of weather.
 SKY_TIMES = ((5.5, "before dawn"), (6.0, "sunrise"), (6.5, "just after sunrise"), (7.2, "early morning"),
              (17.0, "late afternoon"), (17.6, "just before sunset"), (18.0, "sunset"), (18.4, "dusk"), (19.0, "last light"))
@@ -272,16 +309,17 @@ def main(argv=None) -> None:
     parser.add_argument("--before", metavar="DIR", help="pictures saved earlier, to show beside the new ones")
     parser.add_argument("--sky", action="store_true", help="sunrise and sunset in clear, misty and rainy weather instead")
     parser.add_argument("--variety", action="store_true", help="many different days' skies over the same spot instead")
+    parser.add_argument("--glare", action="store_true", help="looking into a low sun with the glare off and on instead")
     parser.add_argument("--render", metavar="DIR", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.render:
-        (render_variety if args.variety else render_sky if args.sky else render)(Path(args.render))
+        (render_glare if args.glare else render_variety if args.variety else render_sky if args.sky else render)(Path(args.render))
         return
     with tempfile.TemporaryDirectory() as scratch:
         target = Path(args.save) if args.save else Path(scratch)
         target.mkdir(parents=True, exist_ok=True)
         done = subprocess.run([sys.executable, "-m", "tools.lighting_review", "--render", str(target)]
-                              + (["--sky"] if args.sky else []) + (["--variety"] if args.variety else []))
+                              + (["--sky"] if args.sky else []) + (["--variety"] if args.variety else []) + (["--glare"] if args.glare else []))
         if done.returncode != 0:
             raise SystemExit("The renderer stopped early: no page written.")
         if args.save:

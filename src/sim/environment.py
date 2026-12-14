@@ -23,6 +23,7 @@ from itertools import product
 
 import numpy as np
 
+from .glare import SunGlare
 from .physics import Terrain, Car, _cross3
 from .roads.plan import (
     DRIVE_LINE_HEIGHT,
@@ -1858,6 +1859,15 @@ class Environment:
                 )
             self.render_ctx.render_car(car_lines, mvp)
         self.render_ctx.render_weather(mvp, dt)
+        # Last of all, the glare of a low sun over the whole picture (``sun_glare = False`` for none).
+        scene = self.render_ctx
+        if getattr(self, "sun_glare", True) and scene.mode != 0:
+            glare = scene.__dict__.get("sun_glare_pass")
+            if glare is None or glare.ctx is not scene.ctx:
+                glare = scene.sun_glare_pass = SunGlare(scene.ctx)
+            world = getattr(self, "world", None)
+            glare.draw(scene, mvp, (int(width), int(height)), getattr(self, "terrain", None),
+                       (getattr(world, "buildings", None) or {}).get("instances"))
 
     def stats(self) -> List[Tuple[str, str]]:
         """How the drive has gone so far, as ``(label, value)`` rows for a person to read."""

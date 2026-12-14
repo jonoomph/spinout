@@ -78,3 +78,69 @@ def test_light_is_sane_at_every_hour():
 def test_a_moonless_night_is_darker_than_a_moonlit_one():
     dark, bright = (Scene(SkyLook(moon=m), 23.0) for m in (0.0, 1.0))
     assert dark.light_color.mean() * dark.ambient_k < bright.light_color.mean() * bright.ambient_k
+
+
+def test_sun_glare_only_when_the_sun_is_low_and_in_view():
+    """Glare needs a graphics card to count the sun; its own sums are checked here."""
+    from src.sim import glare
+
+    class Card:
+        """Stands in for the graphics card."""
+
+        wireframe = False
+        blend_func = None
+
+        def enable(self, _):
+            pass
+
+        disable = enable
+
+    class Part(dict):
+        value = None
+
+        def __missing__(self, key):
+            self[key] = Part()
+            return self[key]
+
+        def render(self, *_):
+            pass
+
+    def strength(hour, facing_sun=True, weather="dry", rain=0.0, look=SkyLook(cover=0.1)):
+        scene = Scene(look, hour, weather, rain)
+        scene.camera_pos = np.zeros(3)
+        pass_ = object.__new__(glare.SunGlare)
+        pass_.ctx, pass_._seen, pass_._boxes = Card(), {}, (None, None)
+        pass_.veil, pass_.veil_vao = Part(), Part()
+        ahead = np.array([scene.light_dir[0], 0.0, scene.light_dir[2]], dtype=float)
+        ahead = (ahead if facing_sun else -ahead) / np.linalg.norm(ahead)
+        from src.sim.utils import compute_mvp
+        mvp = compute_mvp(1280, 720, (0, 0, 0), (ahead[2], 0.0, -ahead[0]), ahead, (0, 1, 0), fov_deg=50.0)
+        return pass_.draw(scene, mvp, (1280, 720))
+
+    low = strength(17.5)
+    assert 0.2 < low <= glare.STRENGTH
+    assert strength(17.5, facing_sun=False) == 0.0          # behind the driver
+    assert strength(23.0) == 0.0                            # night
+    assert strength(17.5, weather="wet", rain=1.0) == 0.0   # no sun through rain
+    assert strength(17.5, look=SkyLook(cover=0.95)) < 0.04  # nor through a full deck of cloud
+
+
+def test_hills_and_buildings_hide_the_sun():
+    from types import SimpleNamespace
+
+    from src.sim.glare import _boxes, sun_shows
+
+    sun = np.array([math.cos(0.1), math.sin(0.1), 0.0])      # low in the east
+    flat = SimpleNamespace(get_height=lambda x, z, include_features=True: 0.0)
+    hill = SimpleNamespace(get_height=lambda x, z, include_features=True: 60.0 if x > 200.0 else 0.0)
+    eye = (0.0, 1.5, 0.0)
+    assert sun_shows(eye, sun, flat) == 1.0
+    assert sun_shows(eye, sun, hill) == 0.0
+
+    def house(x, z, top, rotation=0.3):
+        return SimpleNamespace(center=(x, z), rotation=rotation, width=12.0, depth=10.0, top=top)
+
+    assert sun_shows(eye, sun, flat, _boxes([house(40.0, 0.0, 9.0)])) == 0.0       # in the way
+    assert sun_shows(eye, sun, flat, _boxes([house(40.0, 0.0, 3.0)])) == 1.0       # too low to hide it
+    assert sun_shows(eye, sun, flat, _boxes([house(40.0, 30.0, 9.0)])) == 1.0      # off to one side
+    assert sun_shows(eye, sun, flat, _boxes([house(-40.0, 0.0, 9.0)])) == 1.0      # behind
