@@ -476,6 +476,7 @@ uniform sampler2D tex;
 uniform float wetness;
 uniform float fog_density;
 uniform vec3  fog_color;
+uniform vec3  cam_pos;
 
 uniform vec3 light_dir;
 uniform vec3 light_color;
@@ -515,30 +516,37 @@ void main() {
     }
     vec3 base = s.rgb * mix(1.0, 0.88, w);
 
-    // simple lighting using a flat normal facing +Z
-    vec3 N = vec3(0.0, 0.0, 1.0);
+    // The sign's own face, turned towards whoever is looking at it.
+    vec3 N = normalize(cross(dFdx(v_pos), dFdy(v_pos)));
+    vec3 V = normalize(cam_pos - v_pos);
+    if (dot(N, V) < 0.0) N = -N;
     vec3 L = normalize(light_dir);
     float ndotl = max(dot(N, L), 0.0);
-    vec3 lit = base * (ambient_k + ndotl) * light_color;
+    // Sheeting is made to be read: it throws back a good share of the sky's
+    // light even with the sun behind it.
+    float daylight = ambient_k * 1.5 + 0.06 + 0.85 * ndotl;
+    vec3 lit = base * daylight * light_color;
 
-    // headlights contribution
+    // Headlights.  A sign's face sends light straight back where it came
+    // from, so it shows from several times further off than the road does,
+    // and whatever angle it stands at.  Its bare back does not.
+    bool front = handed * BACK_SIGN <= 0.0;
+    float reach = headlight_range * (front ? 4.0 : 1.0);
     vec3 Hdir = normalize(headlight_dir);
     float hl = 0.0;
-    vec3 H0 = headlight_pos0;
-    vec3 H1 = headlight_pos1;
     for (int i = 0; i < 2; ++i) {
-        vec3 hp = (i == 0) ? H0 : H1;
+        vec3 hp = (i == 0) ? headlight_pos0 : headlight_pos1;
         vec3 toL = v_pos - hp;
         float distL = length(toL);
-        if (distL < headlight_range && distL > 0.001) {
-            vec3 Lh = toL / distL;
-            float spot = max(dot(Lh, Hdir), 0.0);
-            float att = pow(max(0.0, 1.0 - distL / headlight_range), 2.0);
-            float face = max(abs(dot(N, Hdir)), 0.25);
-            hl += spot * att * face;
+        if (distL < reach && distL > 0.001) {
+            float spot = max(dot(toL / distL, Hdir), 0.0);
+            float fall = 1.0 - distL / reach;
+            hl += spot * spot * fall * fall * (front ? 0.45 : 0.5);
         }
     }
-    lit += base * (headlight_intensity * hl);
+    // Headlights fill in what daylight leaves dark; they never bleach a sign already in the sun.
+    float room = clamp(1.05 - daylight * dot(light_color, vec3(0.333)), 0.0, 1.0);
+    lit += base * min(headlight_intensity * hl, 1.0) * room;
 
     // mild height grade
     float gmin = (grade_min_y == 0.0 && grade_max_y == 0.0) ? -10.0 : grade_min_y;

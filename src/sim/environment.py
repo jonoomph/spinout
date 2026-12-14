@@ -78,6 +78,9 @@ TERRAIN_TYPES = {
 }
 
 SURFACES = list(product(WEATHER_MODIFIERS, TERRAIN_TYPES))
+# The car's headlights come on by themselves once the sun is this weak (about 13 degrees up).
+HEADLIGHTS_ON_BELOW = 0.12
+HEADLIGHT_RANGE_M = 42.0
 CAMERA_NAMES = ("Follow far", "Follow near", "Windscreen", "Free camera")
 
 # Absolute path to bundled data (e.g. car definitions)
@@ -219,6 +222,7 @@ class Environment:
         # Rendering state ------------------------------------------------------
         self.render_mode = 1
         self.camera_mode = 0
+        self.headlights = "auto"   # True, False, or "auto": on as it gets dark
         # The car is drawn as wire, or painted with B (always wire in wireframe, F1).
         self.car_wire = True
         # Sensors drawn fitted to the car ("radar", "lidar"); see ranging.py.
@@ -1752,7 +1756,12 @@ class Environment:
         tilt_rad = math.radians(3.0)
         beam_dir = car_dir * math.cos(tilt_rad) - car_up_vec * math.sin(tilt_rad)
         beam_dir /= max(np.linalg.norm(beam_dir), 1e-6)
-        self.render_ctx.set_headlights(left, right, beam_dir, intensity=1.6, range_m=28.0)
+        # On as the light goes (or as ``headlights`` says: True, False or "auto").
+        lights = getattr(self, "headlights", "auto")
+        if lights == "auto":
+            sun_up = float(getattr(self.render_ctx, "sun_intensity", 0.0))
+            lights = float(np.clip((HEADLIGHTS_ON_BELOW - sun_up) / (0.6 * HEADLIGHTS_ON_BELOW), 0.0, 1.0))
+        self.render_ctx.set_headlights(left, right, beam_dir, intensity=1.6 * float(lights), range_m=HEADLIGHT_RANGE_M)
 
         scene = self.render_ctx
         ctx = scene.ctx

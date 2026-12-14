@@ -3,6 +3,12 @@ import math
 import moderngl
 import pygame
 import numpy as np
+
+# How the world is lit (see ``regenerate_sky_for_sun``), as shares of full sunlight.
+DAY_SKY_LIGHT = 0.30      # light from the whole sky by day
+NIGHT_SKY_LIGHT = 0.03    # ...and at night: enough to tell a road from a field
+SUN_FLOOR = 0.04          # the sun's strength never falls below this (the moon takes over)
+LIGHT_SCALE = 0.82        # so that level ground at noon comes out as its own colour
 from .colors import (
     FOG_DEFAULT_COLOR,
     FOG_DUST_COLOR,
@@ -323,15 +329,32 @@ class RenderContext:
 
         sun_elev = self.light_dir[1]
         self.sun_intensity = max(0.0, sun_elev) ** 1.4
-        # Update fog and light color based on sun
-        day_scale = 0.01 + 0.99 * self.sun_intensity
         day_light = np.array([0.95, 0.95, 0.92], dtype="f4")
-        tw_light = np.array([1.0, 0.5, 0.3], dtype="f4")
-        night_light = np.array([0.1, 0.1, 0.2], dtype="f4")
         day_fac = smoothstep(-0.1, 0.1, sun_elev)
         tw_fac = smoothstep(0.0, 0.2, 0.2 - abs(sun_elev + 0.1)) * (1.0 - day_fac)
         night_fac = 1.0 - day_fac - tw_fac
-        self.light_color = (day_light * day_fac + tw_light * tw_fac + night_light * night_fac) * (0.70 + 0.30 * (1.0 - self._sky_overcast)) * day_scale
+        clear = 0.70 + 0.30 * (1.0 - self._sky_overcast)
+        # What the sky itself is drawn with: its sun, its glow at the horizon.
+        self.sky_light_color = (
+            day_light * day_fac + np.array([1.0, 0.5, 0.3], dtype="f4") * tw_fac
+            + np.array([0.1, 0.1, 0.2], dtype="f4") * night_fac
+        ) * clear * (0.01 + 0.99 * self.sun_intensity)
+        # What the world is lit with: the sun, and the light of the whole sky.
+        #
+        # The sun's own strength falls only as its light passes through more
+        # air, so it is near full a hand's breadth above the horizon (how
+        # little of it level ground catches then is the shader's business).
+        # The sky lights everything from all round: about a quarter of the
+        # light at noon, most of it at dawn, all of it after sunset, and a
+        # little is left at night.  Shaders compute
+        # ``(ambient_k + n.l) * light_color``, so the sky's share is given
+        # as a fraction of the sun's.
+        sun = max(1.0 - math.exp(-7.0 * max(float(sun_elev), 0.0)), SUN_FLOOR)
+        sky = NIGHT_SKY_LIGHT + (DAY_SKY_LIGHT - NIGHT_SKY_LIGHT) * smoothstep(-0.18, 0.20, sun_elev)
+        tint = (day_light * day_fac + np.array([1.0, 0.66, 0.46], dtype="f4") * tw_fac
+                + np.array([0.42, 0.48, 0.70], dtype="f4") * night_fac)
+        self.light_color = (tint * clear * sun * LIGHT_SCALE).astype("f4")
+        self.ambient_k = float(sky / sun)
         # Fog color dynamic with smooth blend
         day_fog = np.array([0.7, 0.8, 1.0], dtype="f4")
         twilight_fog = np.array([1.0, 0.4, 0.2], dtype="f4")
@@ -1102,10 +1125,7 @@ class RenderContext:
         if 'light_color' in has:
             has['light_color'].value = tuple(self.light_color)
         if 'ambient_k' in has:
-            # ambient tracks sun intensity (dimmer at night)
-            sun_up = float(getattr(self, "sun_intensity", 0.0))
-            ambient = 0.002 + 0.18 * sun_up
-            has['ambient_k'].value = float(ambient)
+            has['ambient_k'].value = float(getattr(self, "ambient_k", 0.3))
         if 'sky_brightness' in has:
             has['sky_brightness'].value = float(getattr(self, 'sky_brightness', 1.0))
         if 'rain_strength' in has:
@@ -1354,7 +1374,7 @@ class RenderContext:
         pv_rot = self.projection @ self.view_rot
         self.prog_sky['mvp'].write(pv_rot.T.tobytes())
         self.prog_sky['light_dir'].value = tuple(self.light_dir)
-        self.prog_sky['light_color'].value = tuple(self.light_color)
+        self.prog_sky['light_color'].value = tuple(getattr(self, "sky_light_color", self.light_color))
         self.prog_sky['ambient_k'].value = 0.002 + 0.18 * self.sun_intensity
         self.prog_sky['time'].value = self._rain_time
         # Clouds follow the weather: more of them the more overcast it is.

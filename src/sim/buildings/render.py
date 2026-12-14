@@ -179,8 +179,9 @@ vec3 roof_colour(vec2 at, float along, float material, float detail, vec2 px) {
 vec3 glass(vec2 cell, float up, float lit_seed) {
     float tone = hash(cell + v_style.w * 3.1);
     vec3 pane = mix(vec3(0.045, 0.06, 0.08), vec3(0.16, 0.22, 0.28), up * 0.75 + 0.1) * (0.7 + 0.6 * tone);
-    pane += 0.35 * fog_color * up * up * (0.3 + ambient_k * 4.0) * 0.5;
-    if (tone > 0.72) pane = mix(pane, vec3(0.55, 0.52, 0.45) * (0.4 + 2.5 * ambient_k), 0.55);   // a blind drawn
+    float daylight = 0.22 * dot(light_color, vec3(0.333));     // 0 at night, about 0.18 at noon
+    pane += 0.35 * fog_color * up * up * (0.3 + daylight * 4.0) * 0.5;
+    if (tone > 0.72) pane = mix(pane, vec3(0.55, 0.52, 0.45) * (0.4 + 2.5 * daylight), 0.55);   // a blind drawn
     float on = step(hash(cell * 1.7 + lit_seed), 0.38) * lamps_on;
     vec3 lamp = mix(vec3(1.0, 0.74, 0.36), vec3(0.85, 0.9, 1.0), step(0.8, hash(cell + 9.0)));
     return pane + on * lamp * (0.55 + 0.4 * tone);
