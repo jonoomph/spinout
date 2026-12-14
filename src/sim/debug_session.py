@@ -219,7 +219,8 @@ class DriveTrace:
         }
 
     # -- frame by frame ----------------------------------------------
-    def _emit(self, env, kind: str, **data) -> dict:
+    def _emit(self, env, kind: str, /, **data) -> dict:
+        # ``kind`` is positional only: an event may carry a "kind" of its own (a stop's, say).
         event = {"frame": self.frame, **self.where(env), "type": kind, **data}
         self.recent.append(event)
         return event

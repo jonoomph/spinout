@@ -102,3 +102,13 @@ def test_old_sessions_are_pruned(sessions):
         made.append(path)
     gone = ds.prune(1)
     assert gone == made[:2] and ds.sessions() == made[2:]
+
+
+def test_a_stop_is_traced_with_its_own_kind():
+    """Arriving at a stop line is an event that says what kind of stop it was."""
+    from types import SimpleNamespace
+
+    trace = ds.DriveTrace()
+    env = SimpleNamespace(time=1.0, distance_m=2.0, _planner=SimpleNamespace(_last_projection=(3.0, 0.0)))
+    event = trace._emit(env, "stop", what="arrived", kind="stop_sign", signal="")
+    assert event["type"] == "stop" and event["kind"] == "stop_sign"
