@@ -226,9 +226,13 @@ void main() {
     vec3 V = normalize(cam_pos - world);
     float spec = pow(max(dot(V, reflect(-L, N)), 0.0), 16.0) * (0.15 + 0.25 * w);
     vec3 col = lambert + spec * light_color;
-    // Lamps give their own light: headlights when lit, tail lights dimly, brake lights brightly.
+    // Lamps give their own light, whatever lights them: headlights when lit, tail lights
+    // dimly, brake lights brightly.  An unlit lens is a dark red, so a lit one stands out by day.
     if (in_tag > 3.5 && in_tag < 4.5) col = max(col, base * lamps_on);
-    if (in_tag > 4.5) col = max(col, base * (0.45 * lamps_on + 1.0 * i_brake));
+    if (in_tag > 4.5) {
+        float glow = max(0.55 * lamps_on, i_brake);
+        col = mix(col * 0.6, vec3(1.0, 0.04 + 0.04 * i_brake, 0.03 + 0.02 * i_brake), glow);
+    }
 
     color = vec4(min(col, vec3(1.0)), in_color.a);
     v_fade = i_fade;

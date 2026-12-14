@@ -128,7 +128,10 @@ def ask_mark_note(env, number: int, rows) -> tuple:
 
     Returns ``(kept, note, quit)``; the scene stands still meanwhile.
     """
+    from src.sim.pause import note_fits
+
     text = ""
+    size = (int(env.width), int(env.height))
     pygame.key.start_text_input()
     pygame.event.clear(pygame.TEXTINPUT)      # the M that opened the box
     clock = pygame.time.Clock()
@@ -143,10 +146,10 @@ def ask_mark_note(env, number: int, rows) -> tuple:
                     return True, text.strip(), False
                 if event.key == pygame.K_BACKSPACE:
                     text = text[:-1]
-            elif event.type == pygame.TEXTINPUT and len(text) < 200:
-                text += event.text
+            elif event.type == pygame.TEXTINPUT and note_fits(size, text + event.text + "_"):
+                text += event.text                       # as much as fits in four lines
         env.show_paused(stats=[("Note", text + "_" if text else "_  (optional)"), *rows],
-                        title=f"Mark {number}", actions=MARK_ACTIONS)
+                        title=f"Mark {number}", actions=MARK_ACTIONS, typed="Note")
         clock.tick(30)
 
 

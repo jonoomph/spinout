@@ -228,7 +228,8 @@ class Environment:
         self.camera_mode = 0
         self.headlights = "auto"   # True, False, or "auto": on as it gets dark
         # The car is drawn as wire, or painted with B (always wire in wireframe, F1).
-        self.car_wire = True
+        # The car is drawn painted; B shows it as wire, with its tyres and shocks.
+        self.car_wire = False
         # Sensors drawn fitted to the car ("radar", "lidar"); see ranging.py.
         self.fitted_sensors: set = set()
         # L draws what the radar and lidar see (see ranging.py).
@@ -537,6 +538,7 @@ class Environment:
         car_index = int(self.cfg.get("car_index", 0))
         car_data = cars[car_index]
         self.car = Car(self.terrain, car_data)
+        self._paint_car(car_data)
         self.car.show_wind_vectors = self.wind_vectors_enabled
         self.car_info = f"{car_data['make']} {car_data['model']} ({car_data['year']})"
 
@@ -682,6 +684,13 @@ class Environment:
         scene._apply_common_uniforms(program)
         dark = float(np.clip(1.0 - float(getattr(scene, "sun_intensity", 1.0)) / 0.35, 0.0, 1.0))
         actors.draw(name, mvp, {"noise_scale": 0.0, "terrain_mode": 0, "lamps_on": dark})
+
+    def _paint_car(self, car_data=None) -> None:
+        """Give the car this drive's paint: any colour, by the seed (unless the car names its own)."""
+        from .carmodel import random_paint
+
+        if getattr(self.car, "paint", None) is None and not (isinstance(car_data, dict) and car_data.get("paint")):
+            self.car.paint = random_paint(self.cfg.get("seed"))
 
     def _ego_box(self):
         """The car as traffic and collisions see it: position, velocity, heading, size."""
@@ -850,12 +859,14 @@ class Environment:
             ground_h = self.terrain.get_height(start_x, start_z)
             rot = self.car.body.rot
             self.car = Car(self.terrain, car_data)
+            self._paint_car(car_data)
             self.car.show_wind_vectors = self.wind_vectors_enabled
             self.car.body.pos = np.array([start_x, ground_h + self.car.cg_height_m, start_z])
             self.car.body.rot = rot
         else:
             pos, rot = get_safe_start_position_and_rot(self.terrain, self.rp, 15.0)
             self.car = Car(self.terrain, car_data)
+            self._paint_car(car_data)
             self.car.show_wind_vectors = self.wind_vectors_enabled
             self.car.body.pos, self.car.body.rot = pos, rot
         self.car_info = f"{car_data['make']} {car_data['model']} ({car_data['year']})"
@@ -953,6 +964,7 @@ class Environment:
             direction += 1.0
         if minus_pressed:
             direction -= 1.0
+        self._setting_clock = direction != 0.0
         if direction == 0.0:
             self._sun_hold_accum = 0.0
             return
@@ -2064,6 +2076,7 @@ class Environment:
             override=override,
             signal=self.turn_signal,
             clock=clock,
+            setting_clock=bool(self.__dict__.get("_setting_clock", False)),
             heading_deg=heading_deg,
             parked=parked,
             free_camera=self.camera_mode == 3,

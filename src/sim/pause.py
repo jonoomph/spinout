@@ -20,8 +20,11 @@ PAUSED_ACTIONS: Tuple[Tuple[str, str], ...] = (("Esc", "Exit"), ("Enter", "Start
 ENDED_ACTIONS: Tuple[Tuple[str, str], ...] = (("Esc", "Exit"), ("Enter", "Start over"))
 
 
-def _wrapped(font, text: str, colour, width: int) -> pygame.Surface:
-    """``text`` on as many lines as it needs to be no wider than ``width`` (a long note)."""
+NOTE_LINES = 4          # the most lines a typed note may run to
+
+
+def _lines(font, text: str, width: int) -> list:
+    """``text`` broken into lines no wider than ``width``."""
     words = []
     for word in text.split(" "):
         while len(word) > 1 and font.size(word)[0] > width:      # too long for a line of its own: cut
@@ -38,7 +41,12 @@ def _wrapped(font, text: str, colour, width: int) -> pygame.Surface:
         else:
             line = trial
     lines.append(line)
-    drawn = [_text(font, part, colour) for part in lines]
+    return lines
+
+
+def _wrapped(font, text: str, colour, width: int) -> pygame.Surface:
+    """``text`` on as many lines as it needs to be no wider than ``width`` (a long note)."""
+    drawn = [_text(font, part, colour) for part in _lines(font, text, width)]
     block = pygame.Surface((max(d.get_width() for d in drawn), sum(d.get_height() for d in drawn)), pygame.SRCALPHA)
     y = 0
     for d in drawn:
@@ -47,20 +55,38 @@ def _wrapped(font, text: str, colour, width: int) -> pygame.Surface:
     return block
 
 
+def _scale(size: Tuple[int, int]) -> float:
+    w, h = size
+    return max(0.6, min(h / 800.0, w / 1100.0))
+
+
+def _note_width(size: Tuple[int, int]) -> int:
+    """How wide a typed note's lines are: the card is that wide from the first letter, so it never grows."""
+    u = _scale(size)
+    return max(int(200 * u), min(int(400 * u), size[0] - int(4 * 32 * u) - int(120 * u)))
+
+
+def note_fits(size: Tuple[int, int], text: str, lines: int = NOTE_LINES) -> bool:
+    """Whether ``text`` typed as a note fits in ``lines`` lines on a screen of ``size``."""
+    return len(_lines(_font("Medium", 15 * _scale(size)), text, _note_width(size))) <= lines
+
+
 def draw_pause(surf: pygame.Surface, stats: Sequence[Tuple[str, str]], title: str = "Paused",
                actions: Optional[Sequence[Tuple[str, str]]] = None, alert: bool = False,
-               notes: Optional[Mapping[str, str]] = None) -> Dict[str, pygame.Rect]:
+               notes: Optional[Mapping[str, str]] = None, typed: Optional[str] = None) -> Dict[str, pygame.Rect]:
     """Fill ``surf`` (full screen, with transparency) with the pause screen.
 
     ``stats`` are ``(label, value)`` rows; a label starting with two spaces is a
     detail of the row above it.  ``alert`` shows the title in amber (a crash).
     ``notes`` puts a word in blue before a row's value (``{"Seed": "Copied"}``).
-    A value too long for one line (a mark's note) is wrapped, and its row made taller.
+    A value too long for one line is wrapped, and its row made taller.  ``typed`` names the
+    row being typed into (a mark's note): it is given its full width from the start, so the
+    card does not stretch as the note grows, only gains lines.
     Returns where each row is on ``surf``, by label, for clicks.
     """
     w, h = surf.get_size()
     surf.fill(_DIM)
-    u = max(0.6, min(h / 800.0, w / 1100.0))
+    u = _scale((w, h))
     title_font = _font("Light", 34 * u)
     row_font = _font("Regular", 15 * u)
     sub_font = _font("Regular", 13 * u)
@@ -82,7 +108,12 @@ def draw_pause(surf: pygame.Surface, stats: Sequence[Tuple[str, str]], title: st
         sub = label.startswith("  ")
         f = sub_font if sub else row_font
         shown = _text(sub_font if sub else value_font, value, DIM if sub else INK)
-        if shown.get_width() > widest:
+        if label == typed:
+            room = _note_width((w, h))
+            text = _wrapped(value_font, value, INK, room)
+            shown = pygame.Surface((room, text.get_height()), pygame.SRCALPHA)
+            shown.blit(text, (0, 0))                     # read from the left, as it is typed
+        elif shown.get_width() > widest:
             shown = _wrapped(sub_font if sub else value_font, value, DIM if sub else INK, widest)
         note = notes.get(label)
         if note:

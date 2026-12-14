@@ -501,3 +501,29 @@ def test_a_long_note_on_the_pause_card_is_wrapped_not_run_off_the_screen():
     # One unbroken word longer than a line is cut too.
     rows = draw_pause(surf, [("Note", "x" * 200)], title="Mark 3")
     assert rows["Note"].right < 1280 and rows["Note"].height > one["Note"].height
+
+
+
+def test_a_note_being_typed_wraps_without_the_card_growing_and_stops_at_four_lines():
+    import pygame
+
+    from src.sim.pause import NOTE_LINES, draw_pause, note_fits
+
+    pygame.font.init()
+    size = (1280, 800)
+    surf = pygame.Surface(size, pygame.SRCALPHA)
+    rows = {"Seed": "123456", "Time": "1:47", "Distance": "0.84 mi"}
+    widths, heights, text = set(), [], ""
+    words = "taillights flicker on traffic cars and they are not emissive either so hard to see ".split() * 6
+    for word in words:
+        trial = (text + " " + word).strip()
+        if not note_fits(size, trial + "_"):
+            break
+        text = trial
+        drawn = draw_pause(surf, [("Note", text + "_"), *rows.items()], title="Mark 1", typed="Note")
+        widths.add(drawn["Seed"].width)
+        heights.append(drawn["Note"].height)
+    assert len(widths) == 1                                  # the card never stretched
+    assert heights[-1] > 3 * heights[0]                      # it gained lines instead
+    assert 150 < len(text) and not note_fits(size, text + " " + "x" * 60)
+    assert note_fits(size, "x") and NOTE_LINES == 4

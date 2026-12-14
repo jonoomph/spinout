@@ -186,6 +186,23 @@ class _Mesh:
         return np.asarray(self.rows, dtype="f4")
 
 
+def random_paint(seed=None) -> Tuple[float, float, float]:
+    """A paint colour for a drive: the same each time for a seed, any colour of the wheel.
+
+    About one car in three is white, silver, grey or black, as on the road; the rest are
+    a colour, from deep and dark to bright.
+    """
+    import colorsys
+
+    rng = np.random.default_rng(None if seed is None else [int(seed) & 0xFFFFFFFF, 4177])
+    if rng.random() < 0.3:
+        value = float(rng.choice([0.90, 0.72, 0.45, 0.16, 0.07]) * rng.uniform(0.9, 1.05))
+        tint = colorsys.hsv_to_rgb(float(rng.random()), 0.06, 1.0)
+        return tuple(float(min(value * c, 1.0)) for c in tint)
+    return tuple(float(c) for c in colorsys.hsv_to_rgb(float(rng.random()), float(rng.uniform(0.5, 0.92)),
+                                                         float(rng.uniform(0.28, 0.88))))
+
+
 def _paint(car) -> Tuple[float, float, float]:
     chosen = getattr(car, "paint", None)
     if chosen is not None:

@@ -63,6 +63,21 @@ def test_a_note_shows_and_goes():
     assert "note" not in hud._drawn
 
 
+def test_the_time_shows_only_while_it_is_being_set_and_as_tall_as_the_keys_chip():
+    hud, surf, clock = _hud()
+    info = HudInfo(clock="08:12", heading_deg=0.0)
+    _run(hud, surf, clock, info, 1.0)
+    assert "where_chip" not in hud._drawn and "keys_chip" in hud._drawn    # calm: just the keys
+    _run(hud, surf, clock, HudInfo(clock="08:22", heading_deg=0.0, setting_clock=True), 0.5)
+    where, keys = hud._drawn["where_chip"][1], hud._drawn["keys_chip"][1]
+    assert hud._drawn["where_chip"][2] == 255
+    assert where.height == keys.height and where.top == keys.top and where.right < keys.left
+    _run(hud, surf, clock, HudInfo(clock="08:22", heading_deg=0.0), 1.0)
+    assert "where_chip" in hud._drawn                                    # a moment to read it
+    _run(hud, surf, clock, HudInfo(clock="08:22", heading_deg=0.0), 1.5)
+    assert "where_chip" not in hud._drawn
+
+
 def test_heading_labels():
     assert heading_label(0.0) == "N"
     assert heading_label(-44.0) == "NW"

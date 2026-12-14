@@ -427,3 +427,53 @@ def test_most_drivers_take_turns_and_some_do_not(town):
         shares[mix] = float(traffic.pushy.mean())
     assert shares["calm"] < shares["normal"] < shares["chaotic"]
     assert 0.15 < shares["normal"] < 0.45
+
+
+def test_at_the_end_of_a_block_people_cross_the_side_street_and_carry_on(town):
+    from src.sim.traffic.sim import CORNER, CORNER_WAIT
+
+    traffic = Traffic(town, TrafficConfig(vehicles=12, walkers=40), seed=3)
+    walks = traffic.sidewalks
+    # Nearly every end of a block has a way on, over the street that crosses it.
+    ways = traffic.onward[~walks.yard]
+    assert (ways[:, :, 0] >= 0).mean() > 0.6
+    centre = np.array([walks.cx.mean(), 0.0, walks.cz.mean()])
+    ego = Ego(centre, np.zeros(3), 0.0)
+    seen, landed, steps = {}, [], []
+    before = traffic.wstate.copy()
+
+    def look(k):
+        now = traffic.wstate
+        lead = traffic.wleader < 0                               # company follows its leader over
+        for i in np.where(lead & (now == CORNER) & (before != CORNER))[0]:
+            seen[i] = (int(traffic.wcorner[i, 6]), float(np.hypot(traffic.wcorner[i, 3] - traffic.wcorner[i, 0],
+                                                                   traffic.wcorner[i, 4] - traffic.wcorner[i, 1])))
+        for i in np.where(lead & (now != CORNER) & (before == CORNER))[0]:
+            if i in seen:
+                landed.append((int(traffic.wstretch[i]), seen[i][0]))
+        steps.append(np.hypot(traffic.wvx, traffic.wvz)[(now == CORNER)].max(initial=0.0))
+        before[:] = now
+
+    run(traffic, 150.0, ego, look)
+    assert len(seen) >= 10                                       # a lively town, not empty streets
+    assert all(5.0 < length < 32.0 for _, length in seen.values()), sorted(seen.values())
+    assert landed and all(now == meant for now, meant in landed), landed   # on along the next stretch
+    assert max(steps) < 7.0                                      # walked (or run) over, not jumped
+
+
+def test_brake_lights_do_not_flicker(town):
+    traffic = Traffic(town, TrafficConfig(vehicles=30, walkers=0), seed=5)
+    ego = far_away()
+    was, held, quick, switches = traffic.brake_light.copy(), np.zeros(traffic.n), [0], [0]
+
+    def look(k):
+        now = traffic.brake_light
+        changed = now != was
+        quick[0] += int((changed & (held > 0.0) & (held < 0.3)).sum())
+        switches[0] += int(changed.sum())
+        held[:] = np.where(changed, 0.0, held + DT)
+        was[:] = now
+
+    run(traffic, 60.0, ego, look)
+    assert switches[0] > 30
+    assert quick[0] <= 0.03 * switches[0]

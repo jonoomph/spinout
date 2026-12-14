@@ -313,8 +313,10 @@ def build_sidewalks(world, seed: int = 0) -> Optional[Sidewalks]:
             if c - a > 12.0:
                 base.append(at); side.append(sign); half.append(hw); lo.append(a); hi.append(c)
                 edge_of.append(edge.id); yard.append(False)
-                # A town's paving is wide and people keep to the middle of it.
-                inner.append(2.1 if town else 0.45); outer.append(3.6 if town else max(width - 0.45, 0.6))
+                # A town's paving is wide and people keep to the middle of it.  Out of town the
+                # traffic is fast and close: people keep to the far half, away from the kerb.
+                far = max(width - 0.45, 0.6)
+                inner.append(2.1 if town else min(max(0.45, 0.55 * width), far)); outer.append(3.6 if town else far)
         at += len(s) + 1
     if not town:
         rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, 7703])

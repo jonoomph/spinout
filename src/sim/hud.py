@@ -2,10 +2,11 @@
 
 Always on screen, on dark glass:
   - a card in the bottom left with the speed, gear and rpm, and who is driving
-  - two chips in the top right: the time and heading, and "H Keys"
+  - a chip in the top right: "H Keys"
 Only when it helps:
   - parked with no one driving, "S Auto-steer  or  ↑ Drive" fades in at the bottom
   - a short note at the top when something is switched (camera, terrain, car ...)
+  - while the time of day is set (+ / −), the time and heading beside "H Keys", the same size
 On demand:
   - H slides in a dark panel of every key, most useful first, with what each is set to
   - F3 shows details for developers: frame rates, the speed plan, wind, steering
@@ -45,6 +46,7 @@ HINT_DELAY = 1.0        # s parked before the hint fades in
 FADE = 0.6              # s for the hint to fade in or out
 NOTE_HOLD = 1.4         # s a note stays before fading
 NOTE_FADE = 0.4
+CLOCK_HOLD = 1.6        # s the time stays after + / − is let go, before fading
 SLIDE = 0.26            # s for the keys panel to slide in or out
 
 # The keys panel, most useful first: (keys, what they do, name of the state shown beside it).
@@ -96,6 +98,7 @@ class HudInfo:
       override: the driver is steering over a controller
       signal: "", "left" or "right"
       clock: the time of day, "08:12"
+      setting_clock: the player is changing the time of day (+ / − held)
       heading_deg: the car's heading, 0 = north
       parked: the car is stopped and no one else is driving
       free_camera: the camera is flying free of the car
@@ -111,6 +114,7 @@ class HudInfo:
     override: bool = False
     signal: str = ""
     clock: str = ""
+    setting_clock: bool = False
     heading_deg: Optional[float] = None
     parked: bool = False
     free_camera: bool = False
@@ -196,6 +200,8 @@ class Hud:
         self.show_details = False
         self._panel = 0.0           # 0 hidden .. 1 fully in
         self._hint = 0.0            # how far the hint has faded in
+        self._where = 0.0           # how far the time chip has faded in
+        self._clock_set = -1e9      # when the time of day was last being set
         self._parked_for = 0.0
         self._note: Optional[Tuple[pygame.Surface, float]] = None   # (picture, when it was made)
         self.last_note: Tuple[str, str] = ("", "")
@@ -288,9 +294,11 @@ class Hud:
         return keycap(label, font, self.u)
 
     def _chip(self, parts: Sequence[pygame.Surface]) -> pygame.Surface:
+        """A small pill of ``parts``; every chip is as tall as the one with a keycap in it."""
         u = self.u
         pad_x, pad_y, gap = int(10 * u), int(5 * u), int(7 * u)
-        hgt = max(p.get_height() for p in parts) + 2 * pad_y
+        tallest = max(self._keycap("H", self.key_font).get_height(), self.small.get_height())
+        hgt = max(max(p.get_height() for p in parts), tallest) + 2 * pad_y
         wid = sum(p.get_width() for p in parts) + gap * (len(parts) - 1) + 2 * pad_x
         surf = _round_rect((wid, hgt), 9 * u, GLASS, EDGE)
         x = pad_x
@@ -403,11 +411,16 @@ class Hud:
                                                                      _text(self.small, "Keys", (217, 222, 228))]))
             x -= pic.get_width()
             out["keys_chip"] = (key, pic, (x, int(16 * u)), chips_alpha)
+            # The time and heading, only while the time of day is being set and a moment after.
+            if info.setting_clock:
+                self._clock_set = now
+            want = now - self._clock_set < CLOCK_HOLD
+            self._where = min(1.0, self._where + dt / 0.15) if want else max(0.0, self._where - dt / FADE)
             where = "  ·  ".join(t for t in (info.clock, heading_label(info.heading_deg)) if t)
-            if where:
+            if where and self._where > 0.0:
                 key, pic = self._piece("where_chip", where, lambda: self._chip([_text(self.small, where, (217, 222, 228))]))
                 x -= pic.get_width() + int(8 * u)
-                out["where_chip"] = (key, pic, (x, int(16 * u)), chips_alpha)
+                out["where_chip"] = (key, pic, (x, int(16 * u)), int(chips_alpha * self._where))
 
         # The hint, while parked with no one driving.
         self._parked_for = self._parked_for + dt if info.parked else 0.0

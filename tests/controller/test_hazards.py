@@ -158,6 +158,99 @@ def test_an_oncoming_car_in_its_own_lane_round_the_corner_is_left_alone():
             assert left_alone(out) and d.reason == "", (along, speed, d.reason)
 
 
+def bend(radius: float = 150.0, side: float = -1.0) -> Path:
+    """A road bending steadily (to the right)."""
+    angle = np.arange(-10.0, 200.0, 1.0) / radius
+    pts = np.column_stack([radius * np.sin(angle), side * radius * (1.0 - np.cos(angle))])
+    along = np.column_stack([np.cos(angle), side * np.sin(angle)])
+    return Path(pts, np.column_stack([-along[:, 1], along[:, 0]]))
+
+
+def beside_the_road(path: Path, ahead: float, off: float, speed: float, kind: int = PERSON) -> Known:
+    """Someone ``off`` metres left of the path ``ahead`` metres along it, going along it at ``speed``."""
+    j = int(np.argmin(np.abs(path.along - ahead)))
+    x, y = path.points[j] + off * path.normal[j]
+    vx, vy = speed * path.tangent[j]
+    return users((kind, x, y, vx, vy))
+
+
+def test_people_walking_along_a_bending_road_stay_beside_it():
+    # Carried on in a straight line, someone on the inside of a bend seems to walk into
+    # the lane.  They follow the road round, either way they are walking.
+    path = bend()
+    for ahead in (30.0, 60.0, 90.0):
+        for speed in (1.4, -1.4):
+            d = Decider()
+            for _ in range(12):
+                out = d.step(beside_the_road(path, ahead, -3.3, speed), path, 100.0, 18.0, 22.0, RIGHT, DT)
+            assert left_alone(out) and d.reason == "", (ahead, speed, d.reason)
+
+
+def test_someone_on_the_sidewalk_is_passed_in_lane_however_fast_the_road():
+    # Half a metre beyond the kerb, walking along the road: the kerb keeps the car from
+    # them.  The line is not moved towards the middle of the road for them, nor the car slowed.
+    path = bend()
+    kerb = lambda s0, s1: 1.89
+    for speed in (1.4, -1.4):
+        d = Decider()
+        for _ in range(12):
+            out = d.step(beside_the_road(path, 60.0, -2.4, speed), path, 100.0, 20.0, 22.0, RIGHT, DT, kerb=kerb)
+        assert left_alone(out) and d.reason == "", (speed, d.reason)
+    # The same person in the road itself, with no kerb between, is given more room at that speed.
+    d = Decider()
+    for _ in range(12):
+        out = d.step(beside_the_road(path, 60.0, -2.4, 1.4), path, 100.0, 20.0, 22.0, RIGHT, DT)
+    assert out.nudge is not None and out.nudge.offset > 0.0
+    # And one who turns to face the road is no longer walking along it.
+    j = int(np.argmin(np.abs(path.along - 40.0)))
+    x, y = path.points[j] - 2.4 * path.normal[j]
+    vx, vy = 1.4 * path.normal[j]
+    d = Decider()
+    for _ in range(12):
+        out = d.step(users((PERSON, x, y, vx, vy)), path, 100.0, 20.0, 22.0, RIGHT, DT, kerb=kerb)
+    assert out.stops or out.cap is not None
+
+
+def test_the_line_is_not_moved_out_while_a_vehicle_ahead_is_turning():
+    # Something at the edge of the lane would be gone round, towards the middle of the road.
+    thing = (THING, 45.0, -1.1, 0.0, 0.0)
+    out, _ = decide(users(thing))
+    assert out.nudge is not None and out.nudge.offset > 0.0
+    # Not while a vehicle is coming round out of a side road ahead: where it will end up is
+    # not known, and the other lane is one of the places.  The car slows or stops instead.
+    who = users(thing, (VEHICLE, 70.0, 12.0, -1.0, -3.5))
+    who.turn[:] = (0.0, 0.3)
+    out, d = decide(who, steps=12)
+    assert out.nudge is None, d.reason
+    assert out.stops or out.cap is not None
+
+
+def test_the_line_comes_back_as_soon_as_what_it_went_round_has_gone():
+    d = Decider()
+    for _ in range(8):
+        out = d.step(users((THING, 55.0, -1.1, 0.0, 0.0)), ROAD, 100.0, 13.0, 13.0, RIGHT, DT)
+    assert out.nudge is not None and abs(out.nudge.sample(150.0)[0]) > 0.3      # held till it is past it
+    for _ in range(15):                                                           # it is taken away
+        out = d.step(users(), ROAD, 102.0, 13.0, 13.0, RIGHT, DT)
+    assert out.nudge is None or abs(out.nudge.sample(150.0)[0]) < 0.02
+
+
+def test_a_move_that_puts_the_car_in_the_way_of_oncoming_traffic_is_given_up():
+    # Round someone standing at the edge of the road, with the other lane empty...
+    standing = (PERSON, 55.0, -1.9, 0.0, 0.0)
+    d = Decider()
+    for _ in range(8):
+        out = d.step(users(standing), ROAD, 100.0, 13.0, 13.0, RIGHT, DT)
+    assert out.nudge is not None and out.nudge.offset > 0.3
+    # ...until a car comes the other way, in its own lane, where the car now is.  The car goes
+    # back to its lane and slows for the person: it does not brake for the car coming.
+    for _ in range(6):
+        out = d.step(users(standing, (VEHICLE, 110.0, 2.5, -13.0, 0.0)), ROAD, 100.0, 13.0, 13.0, RIGHT, DT)
+    assert out.nudge is not None and out.nudge.sample(100.0 + 60.0)[0] < 0.05
+    assert 2 not in (out.stops or {})
+    assert out.cap is not None and out.cap < 0.0
+
+
 def test_what_cannot_matter_is_thrown_out_before_anything_is_worked_out():
     far = [(PERSON, 20.0 + k, 9.0 + (k % 7), 0.0, 0.0) for k in range(100)]          # well off to the side
     behind = [(VEHICLE, -30.0 - k, 0.0, 10.0, 0.0) for k in range(20)]
@@ -261,10 +354,32 @@ def test_does_not_go_round_into_the_way_of_oncoming_traffic():
     assert out.stops or (out.nudge is not None and out.nudge.offset < 0.0)
 
 
+def test_what_is_merely_close_never_takes_the_car_out_of_its_lane():
+    # Someone standing or walking near the edge of the road, however near and however fast
+    # the car: a little room within the lane and a gentle easing of speed, never a move over
+    # the middle of the road, never a stop, never hard braking.
+    rng = np.random.default_rng(11)
+    for _ in range(300):
+        off = -float(rng.uniform(0.92 + 0.25 + 0.45, 3.5))          # clear of the car's side, by a little or a lot
+        who = users((PERSON, rng.uniform(15.0, 90.0), off, rng.choice([-1.4, 0.0, 1.4]), 0.0))
+        v = float(rng.uniform(3.0, 25.0))
+        out, d = decide(who, v=v, steps=10)
+        assert out.nudge is None or 0.0 <= out.nudge.offset <= 0.5 + 1e-9, (who, out)
+        assert not out.stops and (out.cap is None or out.cap >= -1.2 - 1e-9), (who, v, out)
+        assert "hard" not in d.reason and "swerv" not in d.reason
+
+
+def test_what_is_in_the_way_is_gone_round_as_far_as_it_takes():
+    # Standing in the lane itself: the car would hit it.  Out over the middle, the road being clear.
+    out, _ = decide(users((PERSON, 45.0, -0.6, 0.0, 0.0)), v=10.0)
+    assert out.nudge is not None and out.nudge.offset > 0.9
+
+
 def test_someone_close_beside_the_path_is_passed_slowly_not_stopped_for():
     out, d = decide(users((PERSON, 40.0, -1.75, 0.0, 0.0), (VEHICLE, 60.0, 2.4, -10.0, 0.0)))
-    assert not out.stops and out.cap is not None and -2.5 <= out.cap < 0.0
-    assert d.reason == "slowing to pass someone"
+    # Eased for, and given what little more room the lane has with a car coming: no more.
+    assert not out.stops and out.cap is not None and -1.2 <= out.cap < 0.0
+    assert out.nudge is None or 0.0 < out.nudge.offset <= 0.5
     crawling, _ = decide(users((PERSON, 40.0, -1.75, 0.0, 0.0), (VEHICLE, 60.0, 2.4, -10.0, 0.0)), v=2.0)
     assert crawling.cap is None and not crawling.stops
 

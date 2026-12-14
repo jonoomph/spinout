@@ -11,7 +11,8 @@ a person, a stop line) and from then on follows the nearest with the
 "intelligent driver" car-following rule.  Its driver's traits (``actors/
 traits.py``) set how fast, how close, how attentive and how law-abiding it is.
 
-People walk the sidewalks of a town, wait for a gap, and cross.
+People walk the sidewalks of a town, wait for a gap, and cross: over the street they are
+on, or, at the end of a block, over the side street to carry on along the next one.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ LIMIT_AHEAD = np.arange(0.0, 260.0, 10.0)   # metres ahead the speed limit is re
 CROSSING_COS = math.cos(math.radians(35.0))
 NEAR_EGO = 150.0                      # metres within which a collision between others is acted out
 WALK, WAIT, CROSS, STAND, IDLE = 0, 1, 2, 3, 4     # IDLE: stopping a while in the yard
+CORNER_WAIT, CORNER = 5, 6    # at the end of a block, waiting to cross the side street; crossing it
 GRAVITY = 9.81
 EGO = -1                              # the player's car, in a junction's queue
 PULL_OUT_REACH = 26.0                 # metres of its way ahead a driver at a stop sign checks before pulling out
@@ -173,7 +175,7 @@ class Traffic:
         self.tick = 0
         self.events: List[dict] = []                         # what went wrong lately, for labels
 
-        town = world.network.template == "town"
+        town = self.town = world.network.template == "town"
         roads = world.network.total_length()
         count = config.vehicles
         if count is None:
@@ -279,6 +281,7 @@ class Traffic:
         self.glance, self.phantom, self.swerve = f(), f(), f()
         self.crashed, self.retry, self.pull = f(), f(), f()
         self.brake_light = np.zeros(n, dtype=bool)
+        self._brake_off = np.zeros(n)            # how long each has been off the brake [s]
         self.wander_phase = self.rng.uniform(0.0, 2.0 * math.pi, (n, 2))
         self.trait: Dict[str, np.ndarray] = {name: f() for name in (
             "offset", "accel", "decel", "max_brake", "corner", "headway", "min_gap", "reaction", "wander",
@@ -725,7 +728,11 @@ class Traffic:
         away = np.where(facing, self.side, away)
         self.swerve = np.where(emergency | facing, np.clip(self.swerve + away * 2.5 * dt, -1.9, 1.9),
                                self.swerve * (1.0 - min(1.0, 0.25 * dt)))
-        self.brake_light = on & ((acc < -0.7) | ((v < 0.3) & (acc <= 0.0)))
+        # Brake lights as a driver's foot works them: on at a firm press or when stopped, and off
+        # only once off the brake for a moment, not flicking with every small change of pace.
+        pressed = on & ((acc < -0.7) | ((v < 0.3) & (acc <= 0.0)))
+        self._brake_off = np.where(pressed | (on & (acc < -0.25) & self.brake_light), 0.0, self._brake_off + dt)
+        self.brake_light = on & (pressed | (self.brake_light & (self._brake_off < 0.4)))
         self.acc = np.where(on, acc, 0.0)
         self.v = np.where(on, np.maximum(v + self.acc * dt, 0.0), 0.0)
         self.s = self.s + self.v * dt
@@ -898,8 +905,46 @@ class Traffic:
             self.wdir[i] = rng.choice([-1.0, 1.0])
             self.wacross[i] = walks.across(k, rng)
             self.wspeed[i] = self.wtrait["pace"][i]
+        # In a town, people cross where they like more often than in the country.
+        if self.town:
+            self.wtrait["jaywalk"] *= 3.0
+        self.onward = self._onward()
+        self.wcorner = np.zeros((n, 10))        # x0 z0 y0 x1 z1 y1, then the stretch, station, across and way on
         if n:
             self._walk(0.0)
+
+    def _onward(self) -> np.ndarray:
+        """For each end of each stretch of sidewalk, the stretch that carries on beyond the side street.
+
+        ``[k, end]`` (end 0 at ``lo``, 1 at ``hi``) is ``(stretch, its end)`` or ``(-1, -1)``: the
+        nearest stretch end 5 to 32 m on, straight ahead and going the same way, as at a corner
+        of a block where the walk goes on over the street that crosses it.
+        """
+        walks = self.sidewalks
+        if walks is None:
+            return np.zeros((0, 2, 2), dtype=np.int64)
+        n = len(walks.lo)
+        out = np.full((n, 2, 2), -1, dtype=np.int64)
+        ks = np.where(~walks.yard)[0]
+        if not len(ks):
+            return out
+        stretch = np.repeat(ks, 2)
+        at = np.where(np.arange(len(stretch)) % 2 == 0, walks.lo[stretch], walks.hi[stretch])
+        mid = walks.side[stretch] * (walks.half[stretch] + 0.5 * (walks.inner[stretch] + walks.outer[stretch]))
+        x, z, dx, dz = walks.point(stretch, at, mid)
+        sign = np.where(np.arange(len(stretch)) % 2 == 0, -1.0, 1.0)
+        ox, oz = dx * sign, dz * sign                       # the way out of the stretch at that end
+        rx, rz = x[None, :] - x[:, None], z[None, :] - z[:, None]
+        dist = np.hypot(rx, rz)
+        ahead = (rx * ox[:, None] + rz * oz[:, None]) / np.maximum(dist, 1e-6)
+        same_way = -(ox[:, None] * ox[None, :] + oz[:, None] * oz[None, :])   # their way in is our way out
+        other = walks.other[stretch]
+        fits = (dist > 5.0) & (dist < 32.0) & (ahead > 0.9) & (same_way > 0.8)
+        fits &= (stretch[None, :] != stretch[:, None]) & (stretch[None, :] != other[:, None])
+        for a in np.where(fits.any(axis=1))[0]:
+            b = int(np.argmin(np.where(fits[a], dist[a], np.inf)))
+            out[stretch[a], a % 2] = (stretch[b], b % 2)
+        return out
 
     def script_people(self, klasses, seed: int = 0) -> None:
         """Put people and bicycles that a scenario moves in place of the walkers.
@@ -1041,7 +1086,19 @@ class Traffic:
             self.ws[i] = float(np.clip(self.ws[i], walks.lo[k[i]], walks.hi[k[i]]))
             across = int(walks.other[k[i]])
             can = on_foot[i] and across >= 0 and walks.lo[across] + 1.0 < self.ws[i] < walks.hi[across] - 1.0
-            if can and (jay[i] or chance[1, i] < 0.45):
+            end = 1 if self.wdir[i] > 0.0 else 0
+            on, on_end = (int(v) for v in self.onward[k[i], end]) if len(self.onward) else (-1, -1)
+            if ended[i] and on >= 0 and chance[1, i] < 0.7:
+                # The end of the block: over the side street, and on along the next.
+                s1 = float(walks.lo[on] if on_end == 0 else walks.hi[on])
+                a1 = float(walks.across(on, rng))
+                x0, z0, _, _ = walks.point(k[i], self.ws[i], self.wacross[i])
+                x1, z1, _, _ = walks.point(on, s1, a1)
+                self.wcorner[i] = (x0, z0, walks.height(k[i], self.ws[i], self.wacross[i]), x1, z1,
+                                   walks.height(on, s1, a1), on, s1, a1, 1.0 if on_end == 0 else -1.0)
+                self.wstate[i], self.wtimer[i] = CORNER_WAIT, 0.0
+                continue
+            if can and (jay[i] or chance[1, i] < (0.25 if on >= 0 else 0.55)):
                 self.wstate[i], self.wtimer[i] = WAIT, 0.0
                 self.wtarget[i] = np.sign(self.wacross[i]) * (walks.half[k[i]] + 0.45)
                 if jay[i]:
@@ -1066,6 +1123,27 @@ class Traffic:
                 self.wtarget[i] = walks.across(other, rng)
                 if careless:
                     self.events.append({"time": self.time, "kind": "stepped_out", "uid": int(self.wuid[i])})
+        # At the corner: look, and go over the side street when there is a gap.
+        c = self.wcorner
+        for i in np.where(lead & (self.wstate == CORNER_WAIT) & (self.wtimer > 0.6))[0]:
+            if self.tick % 12 != i % 12:
+                continue
+            careless = rng.random() > w["looks"][i]
+            mx, mz = 0.5 * (c[i, 0] + c[i, 3]), 0.5 * (c[i, 1] + c[i, 4])
+            if careless or self.wtimer[i] > 30.0 or (self._gap_at(c[i, 0], c[i, 1], w["gap"][i])
+                                                     and self._gap_at(mx, mz, w["gap"][i])):
+                self.wstate[i], self.wtimer[i] = CORNER, 0.0
+                self.wrun[i] = rng.random() < w["runs"][i]
+                self.wtarget[i] = 0.0                       # metres gone over
+                if careless:
+                    self.events.append({"time": self.time, "kind": "stepped_out", "uid": int(self.wuid[i])})
+        over = lead & (self.wstate == CORNER)
+        length = np.hypot(c[:, 3] - c[:, 0], c[:, 4] - c[:, 1])
+        self.wtarget = np.where(over, np.minimum(self.wtarget + pace * dt, length), self.wtarget)
+        self.wspeed = np.where(over, pace, self.wspeed)
+        for i in np.where(over & (self.wtarget >= length - 1e-6))[0]:
+            self.wstretch[i], self.ws[i], self.wacross[i], self.wdir[i] = int(c[i, 6]), c[i, 7], c[i, 8], c[i, 9]
+            self.wstate[i], self.wrun[i], self.wtarget[i] = WALK, False, 0.0
         # Crossing: now and then stop in the road, or think better of it and turn back.
         in_road = crossing & (np.abs(self.wacross) < walks.half[k] - 0.3)
         stop = in_road & (chance[2] < w["stands"] * 40.0 * dt)
@@ -1093,6 +1171,20 @@ class Traffic:
         sign = np.sign(self.wtarget - self.wacross)
         hx = np.where(moving_across, -dz * sign, dx * self.wdir)
         hz = np.where(moving_across, dx * sign, dz * self.wdir)
+        # Over the side street, straight from corner to corner; stepping down into the road and up again.
+        over = lead & (self.wstate == CORNER)
+        if over.any():
+            c = self.wcorner[over]
+            gone = np.hypot(c[:, 3] - c[:, 0], c[:, 4] - c[:, 1])
+            part = np.clip(self.wtarget[over] / np.maximum(gone, 1e-6), 0.0, 1.0)
+            x[over], z[over] = c[:, 0] + (c[:, 3] - c[:, 0]) * part, c[:, 1] + (c[:, 4] - c[:, 1]) * part
+            kerb = np.clip(np.minimum(self.wtarget[over], gone - self.wtarget[over]) / 2.0, 0.0, 1.0)
+            y[over] = c[:, 2] + (c[:, 5] - c[:, 2]) * part - 0.14 * kerb
+            hx[over], hz[over] = c[:, 3] - c[:, 0], c[:, 4] - c[:, 1]
+        waiting_corner = lead & (self.wstate == CORNER_WAIT)
+        if waiting_corner.any():
+            c = self.wcorner[waiting_corner]
+            hx[waiting_corner], hz[waiting_corner] = c[:, 3] - c[:, 0], c[:, 4] - c[:, 1]
         yaw = np.arctan2(hx, hz)
         # Company keeps its place beside its leader.
         follower = ~lead

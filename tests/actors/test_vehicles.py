@@ -150,3 +150,29 @@ def test_pictures_can_be_drawn_without_a_graphics_card():
     pixels = np.asarray(image)
     assert pixels.shape == (80, 120, 3)
     assert (np.abs(pixels.astype(int) - pixels[0, 0]).sum(axis=2) > 30).mean() > 0.15
+
+
+def test_the_players_car_gets_a_colour_by_the_drive_and_is_drawn_painted():
+    import numpy as np
+
+    from src.sim.carmodel import _paint, random_paint
+    from src.sim.environment import Environment
+    from src.sim.paint import gloss
+
+    # The same for a seed, different from drive to drive, and of every kind: greys and colours.
+    assert random_paint(12) == random_paint(12)
+    many = np.array([random_paint(seed) for seed in range(400)])
+    assert ((many >= 0.0) & (many <= 1.0)).all()
+    spread = many.max(axis=1) - many.min(axis=1)
+    assert 0.15 < (spread < 0.08).mean() < 0.45                    # some are white, silver, grey or black
+    hues = np.argmax(many[spread > 0.2], axis=1)
+    assert all((hues == k).mean() > 0.15 for k in range(3))        # reds, greens and blues alike
+    shine = np.array([gloss("sedan", seed) for seed in range(400)])
+    assert shine.min() < 0.25 and shine.max() > 0.9                # from barely shiny to near a mirror
+
+    one = Environment({"seed": 5, "dt": 0.01, "substeps": 3, "realtime": False}, mode="train")
+    one.reset(seed=5)
+    other = Environment({"seed": 6, "dt": 0.01, "substeps": 3, "realtime": False}, mode="train")
+    other.reset(seed=6)
+    assert _paint(one.car) == random_paint(5) != _paint(other.car)
+    assert one.car_wire is False
