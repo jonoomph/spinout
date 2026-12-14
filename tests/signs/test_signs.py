@@ -123,6 +123,12 @@ def test_text_changes_the_face():
 def test_sizes_are_sane(kind):
     for seed in range(12):
         width, height = sign_size_m(kind, seed)
+        if kind.startswith("overhead_"):
+            # Hung over a freeway: several metres across, and above the lorries.
+            assert 3.0 <= width <= 5.5
+            assert 1.5 <= height <= 3.2
+            assert 6.0 <= sign_mount_height_m(kind, seed) <= 7.5
+            continue
         assert 0.5 <= width <= 2.0
         assert 0.15 <= height <= 1.6
         assert 1.6 <= sign_mount_height_m(kind, seed) <= 3.0

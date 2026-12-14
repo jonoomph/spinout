@@ -1313,15 +1313,17 @@ class Environment:
             furniture = getattr(getattr(self, "world", None), "furniture", None)
             signs = getattr(furniture, "signs", None)
             if signs is None or len(signs) != len(boards):
-                self._sign_centres = (boards, None)
+                self._sign_centres = (boards, None, None)
                 return boards
-            centres = (boards, np.array([s.position for s in signs], dtype=float))
+            # An overhead sign is several metres across and reads from much further off.
+            reach = np.array([2.6 if getattr(s, "overhead", False) else 1.0 for s in signs]) * self._SIGN_DRAW_DISTANCE_M
+            centres = (boards, np.array([s.position for s in signs], dtype=float), reach ** 2)
             self._sign_centres = centres
         if centres[1] is None:
             return boards
         rc = self.render_ctx
         rel = centres[1] - np.asarray(rc.camera_pos, dtype=float)[:3]
-        near = np.einsum("ij,ij->i", rel, rel) < self._SIGN_DRAW_DISTANCE_M ** 2
+        near = np.einsum("ij,ij->i", rel, rel) < centres[2]
         forward = getattr(rc, "camera_forward", None)
         if forward is not None:
             near &= rel @ np.asarray(forward, dtype=float)[:3] > -6.0
@@ -1433,6 +1435,8 @@ class Environment:
                 self.render_ctx.prog, [(vbo, "3f 4f 3f", "in_vert", "in_color", "in_normal")]
             )
             self.road_layers["relief"] = (vao, vbo, self.render_ctx.road_noise)
+        # Patches and sealed cracks are asphalt too, and take its grain.
+        _store_layer("marks", road_layers.get("marks", np.zeros(0, dtype="f4")), self.render_ctx.road_noise)
         _store_layer("lines", road_layers.get("lines", np.zeros(0, dtype="f4")), 0.0)
         _store_layer("driveline", road_layers.get("driveline", np.zeros(0, dtype="f4")), 0.0)
         structures = road_layers.get("structures", np.zeros(0, dtype="f4"))
@@ -1793,10 +1797,11 @@ class Environment:
                 draw_layer(name, depth_rank)
             ctx.polygon_offset = (0.0, 0.0)
             scene.render_terrain(self.t_vao, mvp, scene.road_noise)
+            draw_layer("marks", 2.5)
             draw_layer("lines", 3)
         else:
             scene.render_terrain(self.t_vao, mvp, scene.road_noise)
-            for name, depth_rank in (("skirt", 1), ("deck", 2), ("relief", 2), ("lines", 3)):
+            for name, depth_rank in (("skirt", 1), ("deck", 2), ("relief", 2), ("marks", 2.5), ("lines", 3)):
                 draw_layer(name, depth_rank)
         # The green guide is the live driving line: it starts under the car and
         # blends back onto the road line.

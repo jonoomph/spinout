@@ -499,6 +499,109 @@ def _face_route_marker(c, text):
     c.text(digits, (0.5 * S - half_w * S, 0.34 * S, 0.5 * S + half_w * S, 0.70 * S), c.pal["black"], squeeze=0.75)
 
 
+# -- Overhead freeway signs --------------------------------------------------
+
+_PLACES = (
+    "Riverton", "Lakeside", "Fairview", "Oakdale", "Milford", "Ashland", "Brookfield", "Clayton",
+    "Dover", "Easton", "Franklin", "Georgetown", "Hillsboro", "Kingston", "Madison", "Newport",
+    "Oxford", "Salem", "Trenton", "Winchester", "Airport", "Downtown", "Harbor Blvd", "Mill Rd",
+)
+
+
+def _fields(text, count):
+    parts = [p.strip() for p in str(text or "").split("|")]
+    return parts + [""] * (count - len(parts))
+
+
+def _arrow_down(c, cx, top, bottom, fill):
+    size = bottom - top
+    c.stroke([(cx, top), (cx, bottom - 0.45 * size)], 0.22 * size, fill)
+    c.arrow_head((cx, bottom), (0, 1), 0.58 * size, 0.72 * size, fill)
+
+
+def _shield(c, box, number):
+    """A route shield: white, with the number in black."""
+    x0, y0, x1, y1 = box
+    w, h = x1 - x0, y1 - y0
+    half = (
+        _quad_curve((0.50, 0.04), (0.72, 0.14), (0.96, 0.06))
+        + _quad_curve((0.96, 0.06), (0.86, 0.22), (0.91, 0.40))
+        + _quad_curve((0.91, 0.40), (1.02, 0.78), (0.50, 0.98))
+    )
+    outline = half + [(1.0 - x, y) for x, y in reversed(half)]
+    c.d.polygon([(x0 + x * w, y0 + y * h) for x, y in outline], fill=c.pal["white"])
+    digits = str(number)
+    half_w = 0.20 if len(digits) < 2 else 0.30
+    c.text(digits, (x0 + (0.5 - half_w) * w, y0 + 0.30 * h, x0 + (0.5 + half_w) * w, y0 + 0.74 * h), c.pal["black"], squeeze=0.75)
+
+
+def _face_overhead_guide(c, text):
+    """``route|way|place|arrows``: a shield and compass point, a place, and an arrow down to each lane."""
+    route, way, place, arrows = _fields(text, 4)
+    W, H = c.W, c.H
+    _panel(c, (0, 0, W, H), c.pal["green"], c.pal["white"], 0.05 * H, 0.022 * H, 0.022 * H)
+    count = int(arrows) if arrows.isdigit() else 0
+    low = 0.70 if count else 0.90
+    side = 0.30 * H
+    x = 0.5 * W - 0.5 * (side + 0.06 * H + 0.9 * side * max(len(way), 1) * 0.42)
+    _shield(c, (x, 0.09 * H, x + side, 0.09 * H + side), route)
+    if way:
+        c.text(way, (x + side + 0.06 * H, 0.16 * H, W - 0.07 * W, 0.32 * H), c.pal["white"], squeeze=0.8)
+    c.text(place, (0.07 * W, 0.46 * H, 0.93 * W, (low - 0.05) * H), c.pal["white"], squeeze=0.75)
+    for k in range(count):
+        _arrow_down(c, W * (k + 0.5) / count, 0.73 * H, 0.94 * H, c.pal["white"])
+
+
+def _face_overhead_exit(c, text):
+    """``number|place|only``: an exit's number and where it leads; ``only`` adds the yellow EXIT ONLY band."""
+    number, place, only = _fields(text, 3)
+    W, H = c.W, c.H
+    _panel(c, (0, 0, W, H), c.pal["green"], c.pal["white"], 0.05 * H, 0.022 * H, 0.022 * H)
+    c.text(f"EXIT {number}".strip(), (0.50 * W, 0.08 * H, 0.93 * W, 0.22 * H), c.pal["white"], squeeze=0.8)
+    if only:
+        c.text(place, (0.07 * W, 0.32 * H, 0.93 * W, 0.56 * H), c.pal["white"], squeeze=0.75)
+        inset = 0.035 * H
+        c.d.rounded_rectangle([inset, 0.68 * H, W - inset, H - inset], 0.03 * H, fill=c.pal["yellow"])
+        c.text("EXIT", (0.07 * W, 0.74 * H, 0.38 * W, 0.90 * H), c.pal["black"], squeeze=0.8)
+        _arrow_down(c, 0.5 * W, 0.72 * H, 0.93 * H, c.pal["black"])
+        c.text("ONLY", (0.62 * W, 0.74 * H, 0.93 * W, 0.90 * H), c.pal["black"], squeeze=0.8)
+    else:
+        c.text(place, (0.07 * W, 0.36 * H, 0.70 * W, 0.62 * H), c.pal["white"], squeeze=0.75)
+        cx, cy, a = 0.83 * W, 0.62 * H, 0.15 * H
+        c.stroke([(cx - a, cy + a), (cx + a * 0.35, cy - a * 0.35)], 0.075 * H, c.pal["white"])
+        c.arrow_head((cx + a * 1.05, cy - a * 1.05), (1, -1), 0.21 * H, 0.24 * H, c.pal["white"])
+
+
+def _face_overhead_distance(c, text):
+    """``place miles|place miles|...``: how far it is to the next few places."""
+    rows = [r for r in _fields(text, 1) if r][:3]
+    W, H = c.W, c.H
+    _panel(c, (0, 0, W, H), c.pal["green"], c.pal["white"], 0.05 * H, 0.022 * H, 0.022 * H)
+    pitch = 0.84 / max(len(rows), 1)
+    for k, row in enumerate(rows):
+        name, _, miles = row.rpartition(" ")
+        top = (0.08 + k * pitch + 0.2 * pitch) * H
+        bottom = (0.08 + (k + 1) * pitch - 0.2 * pitch) * H
+        c.text(name or miles, (0.07 * W, top, 0.68 * W, bottom), c.pal["white"], squeeze=0.75)
+        if name:
+            c.text(miles, (0.76 * W, top, 0.93 * W, bottom), c.pal["white"], squeeze=0.8)
+
+
+def overhead_text(kind: str, seed: int, lanes: int = 2, exit_only: bool = False) -> str:
+    """What an overhead sign says: the same seed always names the same places."""
+    rng = _rng("overhead", kind, int(seed))
+    # Capitals throughout, as on older signs: every line then stands the same height.
+    places = [str(_PLACES[int(i)]).upper() for i in rng.permutation(len(_PLACES))[:3]]
+    if kind == "overhead_exit":
+        number = f"{int(rng.integers(1, 180))}{'AB'[int(rng.integers(2))] if rng.random() < 0.25 else ''}"
+        return f"{number}|{places[0]}|{'only' if exit_only else ''}"
+    if kind == "overhead_distance":
+        miles = np.sort(rng.integers(2, 90, 3))
+        return "|".join(f"{place} {int(m)}" for place, m in zip(places, miles))
+    way = ("NORTH", "SOUTH", "EAST", "WEST")[int(rng.integers(4))]
+    return f"{int(rng.integers(1, 100))}|{way}|{places[0]}|{max(int(lanes), 1)}"
+
+
 # -- Registry ---------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -517,6 +620,8 @@ class SignDef:
     center_height_m: Tuple[float, float] = (1.9, 2.5)
     bolts: Tuple[Tuple[float, float], ...] = ((0.5, 0.115), (0.5, 0.885))
     default_text: object = None
+    # Wear never goes past this: nobody reaches a sign hung over a freeway with a spray can.
+    max_wear: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -567,6 +672,18 @@ _US = SignSet(
             bolts=((0.5, 0.05), (0.5, 0.955)),
             default_text=lambda rng: str(int(rng.integers(1, 100))),
         ),
+        "overhead_guide": SignDef(
+            _face_overhead_guide, (512, 308), (4.3, 5.0), "guide", center_height_m=(6.6, 6.9), bolts=(), max_wear=0.6,
+            default_text="40|NORTH|RIVERTON|2",
+        ),
+        "overhead_exit": SignDef(
+            _face_overhead_exit, (512, 358), (3.5, 4.1), "guide", center_height_m=(6.6, 6.9), bolts=(), max_wear=0.6,
+            default_text="24|LAKESIDE|only",
+        ),
+        "overhead_distance": SignDef(
+            _face_overhead_distance, (512, 282), (4.3, 5.0), "guide", center_height_m=(6.6, 6.9), bolts=(), max_wear=0.6,
+            default_text="RIVERTON 4|LAKESIDE 12|FAIRVIEW 31",
+        ),
     },
 )
 
@@ -605,14 +722,14 @@ def sign_wear(kind: str, seed: int = 0, sign_set: str = "us") -> float:
     About 60% of signs are clean (below 0.25), 30% weathered (0.3 to 0.68) and
     10% vandalised (0.7 and up, which is where graffiti appears).
     """
-    _sign_def(kind, sign_set)
+    most = _sign_def(kind, sign_set).max_wear
     rng = _rng(sign_set, kind, int(seed), "wear-level")
     roll, u = float(rng.random()), float(rng.random())
     if roll < 0.60:
-        return 0.02 + 0.21 * u
+        return min(0.02 + 0.21 * u, most)
     if roll < 0.90:
-        return 0.30 + 0.38 * u
-    return 0.70 + 0.30 * u
+        return min(0.30 + 0.38 * u, most)
+    return min(0.70 + 0.30 * u, most)
 
 
 def sign_text(kind: str, seed: int = 0, sign_set: str = "us") -> Optional[str]:

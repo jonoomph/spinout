@@ -1,7 +1,7 @@
 """What the player's car can run into, and whether it has.
 
 Nothing here pushes anything: a touch ends the drive.  The car is a box on
-the ground; buildings and other vehicles are boxes, and posts, trees and
+the ground; buildings, walls and other vehicles are boxes, and posts, trees and
 people are upright cylinders.  Each has a height range, so a car passing under
 a bridge does not hit the one crossing over it.
 """
@@ -23,6 +23,7 @@ CRASH_PENALTIES: Dict[str, float] = {
     "cyclist": 1000.0,
     "vehicle": 400.0,
     "building": 300.0,
+    "wall": 250.0,
     "tree": 250.0,
     "pole": 200.0,
     "sign": 100.0,
@@ -59,17 +60,24 @@ class Obstacles:
     box: np.ndarray = field(default_factory=lambda: np.zeros((0, 7)))      # x z yaw half_len half_wid y0 y1
     post: np.ndarray = field(default_factory=lambda: np.zeros((0, 5)))     # x z radius y0 y1
     post_kind: list = field(default_factory=list)
+    box_kind: list = field(default_factory=list)                           # "building" where left out
 
     @classmethod
     def of(cls, world=None, buildings: Optional[dict] = None) -> "Obstacles":
         """The buildings, signs, signal poles, lamps, trees and benches of ``world``."""
-        boxes, posts, kinds = [], [], []
+        boxes, posts, kinds, box_kinds = [], [], [], []
         if buildings is None and world is not None:
             buildings = world.buildings
         for b in (buildings or {}).get("instances", []):
             boxes.append((b.center[0], b.center[1], b.rotation, 0.5 * b.depth, 0.5 * b.width, b.base_height - 3.0, b.top))
+            box_kinds.append("building")
         if world is not None:
+            for row in getattr(world, "wall_boxes", ()):
+                boxes.append(tuple(row))
+                box_kinds.append("wall")
             for sign in world.furniture.signs:
+                if getattr(sign, "overhead", False):
+                    continue                      # high over the road; its posts are among the poles
                 x, y, z = sign.position
                 posts.append((x, z, 0.07, y - 0.5 * sign.size[1] - 3.5, y + 0.5 * sign.size[1]))
                 kinds.append("sign")
@@ -80,7 +88,8 @@ class Obstacles:
                 kind, radius, height = _SITES[name]
                 posts.append((x, z, radius, y - 0.5, y + height))
                 kinds.append(kind)
-        return cls(np.asarray(boxes, dtype=float).reshape(-1, 7), np.asarray(posts, dtype=float).reshape(-1, 5), kinds)
+        return cls(np.asarray(boxes, dtype=float).reshape(-1, 7), np.asarray(posts, dtype=float).reshape(-1, 5), kinds,
+                   box_kinds)
 
 
 def _box_hits(x, z, yaw, half_len, half_wid, bx, bz, byaw, bhl, bhw) -> np.ndarray:
@@ -158,7 +167,8 @@ def find_hit(position, velocity, yaw: float, half_len: float, half_wid: float, b
             hit = near[_box_hits(x, z, yaw, half_len, half_wid, *(box[near, k] for k in range(5)))]
             if len(hit):
                 i = int(hit[0])
-                return Hit("building", (float(box[i, 0]), float(box[i, 1])), speed)
+                kind = obstacles.box_kind[i] if i < len(obstacles.box_kind) else "building"
+                return Hit(kind, (float(box[i, 0]), float(box[i, 1])), speed)
     return None
 
 

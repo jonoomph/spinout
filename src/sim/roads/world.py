@@ -16,6 +16,7 @@ import numpy as np
 
 from . import plan as cfg
 from .assemble import BuiltNetwork, build_network
+from .barriers import build_walls, plan_walls
 from .conventions import Convention, US
 from .furniture import Furniture, place_furniture
 from .scenery import build_trees
@@ -48,6 +49,11 @@ class World:
     plants: Dict[str, np.ndarray] = field(default_factory=dict)
     # Ponds dug in the low ground (see sim/water.py).
     ponds: List = field(default_factory=list)
+    road_type: str = "asphalt"
+    # Concrete walls beside the road (see barriers.py), and the boxes a car hits:
+    # ``x z yaw half_len half_wid y0 y1``.
+    walls: List = field(default_factory=list)
+    wall_boxes: np.ndarray = field(default_factory=lambda: np.zeros((0, 7)))
     _meshes: Optional[Dict[str, np.ndarray]] = field(default=None, repr=False)
 
     def road_vertices(self) -> Dict[str, np.ndarray]:
@@ -59,6 +65,7 @@ class World:
                 road_color=self.plan.get("road_color", cfg.ROAD_COL),
                 skirt_color=self.plan.get("skirt_color"),
                 convention=self.convention,
+                marks=self.road_type != "gravel",
             )
             if self.streetscape is not None and len(self.streetscape):
                 self._meshes["structures"] = np.concatenate(
@@ -74,7 +81,7 @@ class World:
 
         road = self.road_vertices()
         out = [build_terrain_triangles(self.terrain)[0]]
-        for name in ("skirt", "deck", "lines"):
+        for name in ("skirt", "deck", "marks", "lines"):
             out.append(road[name].reshape(-1, 7))
         if road["relief"].size:
             out.append(road["relief"].reshape(-1, 10)[:, :7])
@@ -261,6 +268,7 @@ def build_world(
     plan["bump_amp"], plan["hole_amp"] = wear
     furniture = place_furniture(terrain, built, convention)
     world = World(terrain, network, built, route, plan, furniture, convention)
+    world.road_type = road_type
     world.look_seed = int(rng.integers(0, 2**30))
     world.streetscape, furniture.glow = build_streetscape(terrain, built, world.look_seed, world.sites)
     world.streetscape = np.concatenate([world.streetscape, build_roadworks(built, convention)])
@@ -269,6 +277,11 @@ def build_world(
 
         world.buildings = generate_network_buildings(terrain, built, rng)
         world.plants = _plant(terrain, built, world.buildings, world.look_seed)
+    # Walls keep clear of the buildings, so they come after them.
+    homes = [b.center for b in (world.buildings or {}).get("instances", [])]
+    world.walls = plan_walls(built, convention, np.asarray(homes, dtype=float).reshape(-1, 2))
+    wall_mesh, world.wall_boxes = build_walls(built, world.walls)
+    world.streetscape = np.concatenate([world.streetscape, wall_mesh])
     # Ponds go where nothing else is, after the buildings and before the trees.
     from ..water import dig_ponds
 

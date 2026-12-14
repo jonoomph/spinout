@@ -45,7 +45,7 @@ Every drive is also recorded, exactly, in `debug/sessions/`. When you quit, the 
 
 ## Features
 
-**Endless worlds.** Country roads, hills, crossroads, highway interchanges and town grids, with stop signs, traffic lights, speed limits, lane closures, buildings, trees and ponds. Weather, wind and time of day change from drive to drive.
+**Endless worlds.** Country roads, hills, crossroads, highway interchanges and town grids, with stop signs, traffic lights, speed limits, overhead freeway signs, lane closures, concrete walls, buildings, trees and ponds. Roads show their age: patches, sealed cracks, old lane lines, and sign posts that lean. Weather, wind and time of day change from drive to drive.
 
 **Real car physics.** Six real cars, from a Corolla to a Mustang GT and an F-150, built from their published specs and checked against their real 0–60 and braking times. Speed into a bend, braking downhill, and a heavy pickup versus a sedan all feel different.
 

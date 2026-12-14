@@ -881,10 +881,12 @@ def build_network_vertices(
     road_color=cfg.ROAD_COL,
     skirt_color=None,
     convention: Convention = US,
+    marks: bool = True,
 ) -> Dict[str, np.ndarray]:
     """All road meshes of a network.
 
-    Returns flat ``float32`` arrays: ``deck``, ``skirt`` and ``lines`` as
+    Returns flat ``float32`` arrays: ``deck``, ``skirt``, ``marks`` (patches,
+    sealed cracks and old lines, unless ``marks`` is off) and ``lines`` as
     ``x y z r g b a``; ``relief`` (potholes and bumps) as ``x y z r g b a nx ny
     nz``; ``structures`` (bridges, tunnels) as ``x y z nx ny nz r g b a``.
     """
@@ -916,6 +918,11 @@ def build_network_vertices(
         for i0, i1 in _runs(grid.span == 2):
             structures += _tunnel(terrain, b, grid, i0, i1)
     lines.append(junction_paint(built, convention))
+    worn = []
+    if marks:
+        from .surface_marks import build_surface_marks
+
+        worn.append(build_surface_marks(built, grids, road_col))
 
     def flat(parts, width):
         parts = [p for p in parts if len(p)]
@@ -926,6 +933,7 @@ def build_network_vertices(
     return {
         "deck": flat(decks, 7),
         "skirt": flat(skirts, 7),
+        "marks": flat(worn, 7),
         "lines": flat(lines, 7),
         "relief": flat(reliefs, 10),
         "structures": flat(structures, 10),
