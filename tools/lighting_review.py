@@ -117,6 +117,89 @@ def views(game: Game):
 
 WORLDS = (("crossroad", 4), ("interchange", 2), ("town", 2))
 
+# Sixteen days' skies over the same spot.
+VARIETY = 16
+VARIETY_TIMES = ((13.0, "midday"), (17.5, "before sunset"), (18.0, "sunset"), (18.35, "dusk"), (23.0, "night"))
+
+
+def render_variety(out_dir: Path) -> None:
+    """Many different days' skies over one country spot, and a few over a town."""
+    os.environ["SDL_VIDEODRIVER"] = "offscreen"
+    os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+    os.environ["VISUALIZE"] = "1"
+    import pygame
+
+    from src.sim.sky import sample_look
+
+    pygame.init()
+    lines = []
+    for (template, seed), days in ((("country", 3), VARIETY), (("town", 2), 4)):
+        game = Game(template, seed)
+        env, scene = game.env, game.env.render_ctx
+        b = max(game.world.built.edges.values(), key=lambda e: e.edge.length)
+        eye = game.on_road(b, 0.45 * b.edge.length, _driving_offset(game.world, b), 3.0)
+        for day in range(days):
+            look = scene.sky_look = sample_look(np.random.default_rng([day, 99]))
+            scene._sky_overcast = look.cover
+            about = (f"{look.palette} sunset, cloud {look.cover:.0%}, cirrus {look.cirrus:.0%}, haze x{look.haze:.1f}, "
+                     f"moon {look.moon:.0%}, stars {look.stars:.0%}")
+            for hour, when in VARIETY_TIMES:
+                scene.set_sun_time_hours(hour)
+                scene.setup_weather("dry", env.terrain_type, env.road_type, "none", 0.0)
+                night = hour > 20.0
+                # By day and at sunset look at the sun; at night turn from the moon to the stars.
+                sun = np.array([scene.light_dir[0], 0.0, scene.light_dir[2]], dtype=float)
+                sun /= max(np.linalg.norm(sun), 1e-6)
+                look_at = np.array([sun[2], 0.0, -sun[0]]) if night else sun
+                stem = f"{game.name}_day{day:02d}_{hour:05.2f}"
+                game.shot(eye, eye + look_at * 50.0 + np.array([0.0, 22.0 if night else 13.0, 0.0]), 75.0).save(
+                    out_dir / f"{stem}.jpg", quality=88)
+                lines.append(f"{stem}\t{game.name}, day {day + 1}: {about}\t{when}\t")
+        print(f"{game.name}: done", flush=True)
+    (out_dir / "index.tsv").write_text("\n".join(lines), encoding="utf-8")
+
+# Sunrise and sunset, close up: the sky and the haze in each kind of weather.
+SKY_TIMES = ((5.5, "before dawn"), (6.0, "sunrise"), (6.5, "just after sunrise"), (7.2, "early morning"),
+             (17.0, "late afternoon"), (17.6, "just before sunset"), (18.0, "sunset"), (18.4, "dusk"), (19.0, "last light"))
+SKY_WEATHER = (("clear", "dry", "none", 0.0), ("damp and misty", "wet", "none", 0.0), ("heavy rain", "wet", "rain", 1.0))
+SKY_WORLDS = (("crossroad", 4), ("town", 2))
+
+
+def render_sky(out_dir: Path) -> None:
+    """Sunrise and sunset in each kind of weather, looking towards the sun, away from it and along the road."""
+    os.environ["SDL_VIDEODRIVER"] = "offscreen"
+    os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+    os.environ["VISUALIZE"] = "1"
+    import pygame
+
+    pygame.init()
+    lines = []
+    for template, seed in SKY_WORLDS:
+        game = Game(template, seed)
+        env, scene = game.env, game.env.render_ctx
+        b = max(game.world.built.edges.values(), key=lambda e: e.edge.length)
+        lane = _driving_offset(game.world, b)
+        s = 0.45 * b.edge.length
+        eye = game.on_road(b, s, lane, 1.5)
+        ahead = game.on_road(b, s + 40.0, lane, 1.0)
+        for sky, weather, precipitation, strength in SKY_WEATHER:
+            for hour, when in SKY_TIMES:
+                scene.set_sun_time_hours(hour)
+                scene.setup_weather(weather, env.terrain_type, env.road_type, precipitation, strength)
+                sun = np.array([scene.light_dir[0], 0.0, scene.light_dir[2]], dtype=float)
+                sun /= max(np.linalg.norm(sun), 1e-6)
+                high = eye + np.array([0.0, 1.5, 0.0])
+                for name, note, take in (
+                    ("to_sun", "looking towards the sun", lambda: game.shot(high, high + sun * 50.0 + np.array([0.0, 6.0, 0.0]), 70.0)),
+                    ("from_sun", "looking away from the sun", lambda: game.shot(high, high - sun * 50.0 + np.array([0.0, 6.0, 0.0]), 70.0)),
+                    ("road", "along the road, headlights as the game sets them", lambda: game.shot(eye, ahead, 62.0)),
+                ):
+                    stem = f"{game.name}_{weather}_{precipitation}_{name}_{hour:04.1f}"
+                    take().save(out_dir / f"{stem}.jpg", quality=88)
+                    lines.append(f"{stem}\t{game.name}, {sky}: {note}\t{when}, {int(hour):02d}:{int(round(hour % 1 * 60)):02d}\t")
+        print(f"{game.name}: done", flush=True)
+    (out_dir / "index.tsv").write_text("\n".join(lines), encoding="utf-8")
+
 
 def render(out_dir: Path) -> None:
     """Draw every view at every time of day into ``out_dir`` (run in its own process)."""
@@ -187,15 +270,18 @@ def main(argv=None) -> None:
     parser.add_argument("--out", default="debug/lighting_review.html")
     parser.add_argument("--save", metavar="DIR", help="keep the pictures in DIR and write no page")
     parser.add_argument("--before", metavar="DIR", help="pictures saved earlier, to show beside the new ones")
+    parser.add_argument("--sky", action="store_true", help="sunrise and sunset in clear, misty and rainy weather instead")
+    parser.add_argument("--variety", action="store_true", help="many different days' skies over the same spot instead")
     parser.add_argument("--render", metavar="DIR", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.render:
-        render(Path(args.render))
+        (render_variety if args.variety else render_sky if args.sky else render)(Path(args.render))
         return
     with tempfile.TemporaryDirectory() as scratch:
         target = Path(args.save) if args.save else Path(scratch)
         target.mkdir(parents=True, exist_ok=True)
-        done = subprocess.run([sys.executable, "-m", "tools.lighting_review", "--render", str(target)])
+        done = subprocess.run([sys.executable, "-m", "tools.lighting_review", "--render", str(target)]
+                              + (["--sky"] if args.sky else []) + (["--variety"] if args.variety else []))
         if done.returncode != 0:
             raise SystemExit("The renderer stopped early: no page written.")
         if args.save:

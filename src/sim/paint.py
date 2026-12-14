@@ -103,7 +103,7 @@ vec3 glossy(vec3 col, vec3 pos, vec3 N, float shine, float is_glass) {
 
 vec3 fogged(vec3 col, vec3 pos) {
     float dist = length(cam_pos - pos);
-    float dens = max(fog_density * (0.5 + 0.5 * ambient_k), 0.0);
+    float dens = max(fog_density, 0.0);
     float heightBias = clamp(0.20 * exp(-0.02 * max(pos.y, 0.0)), 0.0, 0.20);
     float dd = dist * (1.0 + heightBias);
     return mix(fog_color, col, clamp(exp(-dens * dens * dd * dd), 0.0, 1.0));

@@ -68,9 +68,9 @@ float fbm(vec2 p){
     return v;
 }
 
-// exp2 fog with mild height bias, reduced at low ambient (night)
+// exp2 fog with mild height bias
 float fogFactor(float d, float density, float y){
-    float dens = max(density * (0.5 + 0.5 * ambient_k), 0.0); // lighten fog impact at night
+    float dens = max(density, 0.0);
     float heightBias = clamp(0.20 * exp(-0.02 * max(y, 0.0)), 0.0, 0.20);
     float dd = d * (1.0 + heightBias);
     float f = exp(-dens * dens * dd * dd);
@@ -335,9 +335,9 @@ float fbm(vec2 p){
     return v;
 }
 
-// exp2 fog with mild height bias, reduced at low ambient (night)
+// exp2 fog with mild height bias
 float fogFactor(float d, float density, float y){
-    float dens = max(density * (0.5 + 0.5 * ambient_k), 0.0); // lighten fog impact at night
+    float dens = max(density, 0.0);
     float heightBias = clamp(0.20 * exp(-0.02 * max(y, 0.0)), 0.0, 0.20);
     float dd = d * (1.0 + heightBias);
     float f = exp(-dens * dens * dd * dd);
@@ -493,9 +493,9 @@ uniform float grade_max_y;  // default:  50 if unset
 
 out vec4 fragColor;
 
-// exp2 fog with mild height bias, reduced at low ambient (night)
+// exp2 fog with mild height bias
 float fogFactor(float d, float density, float y){
-    float dens = max(density * (0.5 + 0.5 * ambient_k), 0.0); // lighten fog impact at night
+    float dens = max(density, 0.0);
     float heightBias = clamp(0.20 * exp(-0.02 * max(y, 0.0)), 0.0, 0.20);
     float dd = d * (1.0 + heightBias);
     float f = exp(-dens * dens * dd * dd);
@@ -899,102 +899,129 @@ fragment_shader_sky = '''
 #version 330
 in vec3 v_view_dir;
 uniform vec3 light_dir;
-uniform vec3 light_color;
-uniform float ambient_k;
 uniform float time;
 uniform float seed;
+// The day's own sky (see sim/sky.py): its colours as light, its clouds, moon and stars.
+uniform vec3 day_zenith;
+uniform vec3 day_horizon;
+uniform vec3 tw_warm;
+uniform vec3 tw_band;
+uniform vec3 tw_cool;
 uniform float cloud_cover;
+uniform float cloud_scale;
+uniform float cloud_soft;
+uniform float cirrus;
 uniform vec2 cloud_wind;
+uniform float star_amount;
+uniform float milky;
+uniform float sky_glow;
+uniform float moon_phase;
 uniform float fog_density;
-uniform vec3 fog_color;
-const float FOG_LAYER = 80.0;    // m of fog above the eye
+uniform vec3 fog_toward;       // the haze's colour looking towards the sun
+uniform vec3 fog_away;         // ...and away from it
+uniform float fog_layer;         // m of fog above the eye
 const float FOG_REACH = 1500.0;  // m: as far as the land is drawn
 out vec4 fragColor;
 
-float hash(vec3 p) {
-    p = fract(p * 0.3183099 + 0.1);
-    p *= 17.0;
-    return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+vec3 hash3(vec3 p) {
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.xxy + p.yxx) * p.zyx);
 }
 
-float noise(vec3 x) {
-    vec3 i = floor(x);
-    vec3 f = fract(x);
-    f = f * f * (3.0 - 2.0 * f);
-    return mix(mix(mix(hash(i + vec3(0, 0, 0)), hash(i + vec3(1, 0, 0)), f.x),
-                   mix(hash(i + vec3(0, 1, 0)), hash(i + vec3(1, 1, 0)), f.x), f.y),
-               mix(mix(hash(i + vec3(0, 0, 1)), hash(i + vec3(1, 0, 1)), f.x),
-                   mix(hash(i + vec3(0, 1, 1)), hash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+// Stars: the sky cut into cells, a star in some of them.  A few hashes for a
+// pixel of night sky; many dim stars and a few bright ones, each with its own
+// colour and twinkle, and more of them along the Milky Way.
+vec3 stars(vec3 d, float amount, float show) {
+    vec3 a = abs(d);
+    vec2 uv; float face;
+    if (a.x >= a.y && a.x >= a.z) { uv = d.yz / a.x; face = d.x > 0.0 ? 0.0 : 1.0; }
+    else if (a.y >= a.z)          { uv = d.xz / a.y; face = d.y > 0.0 ? 2.0 : 3.0; }
+    else                          { uv = d.xy / a.z; face = d.z > 0.0 ? 4.0 : 5.0; }
+    vec2 g = uv * 70.0;
+    vec2 cell = floor(g);
+    vec3 h = hash3(vec3(cell, face * 57.0 + seed * 91.0));
+    float band = exp(-18.0 * pow(dot(d, normalize(vec3(0.42, 0.34, 0.84))), 2.0)) * milky;
+    float chance = amount * amount * 0.13 + band * 0.30;
+    if (h.z >= chance) return vec3(0.0);
+    float mag = pow(fract(h.z / chance * 7.31 + h.x), 5.0);      // most are faint
+    if (mag < 1.0 - show * 1.2) return vec3(0.0);                // the brightest come out first at dusk
+    float r = length(fract(g) - (0.15 + 0.7 * h.xy));
+    // Never smaller than a pixel, whatever the size of the picture.
+    float size = max(mix(0.030, 0.085, mag), 0.75 * length(fwidth(g)));
+    float twinkle = 0.78 + 0.22 * sin(time * (2.0 + 3.0 * h.y) + h.x * 40.0);
+    vec3 tint = mix(vec3(0.75, 0.85, 1.0), vec3(1.0, 0.86, 0.70), h.y * h.y);
+    return tint * smoothstep(size, size * 0.3, r) * (0.38 + 0.90 * mag) * twinkle * show;
 }
 
-float fbm(vec3 p) {
-    float v = 0.0;
-    float a = 0.5;
-    for (int i = 0; i < 5; ++i) {
-        v += a * noise(p);
-        p *= 2.0;
-        a *= 0.5;
-    }
-    return v;
-}
-
-vec3 getSkyColor(vec3 dir) {
-    vec3 d = normalize(dir);
+vec3 getSkyColor(vec3 d, float deck) {
     float sunDot = dot(d, light_dir);
     float moonDot = dot(d, -light_dir);  // moon opposite sun
     float height = max(d.y, 0.0);
     float sunHeight = light_dir.y;
 
-    // Smooth factors
     float dayFac = smoothstep(-0.1, 0.1, sunHeight);
     float twilightFac = smoothstep(0.0, 0.2, 0.2 - abs(sunHeight + 0.1)) * (1.0 - dayFac);
     float nightFac = 1.0 - dayFac - twilightFac;
 
-    vec3 color = vec3(0.0);
-    // Day colors
-    vec3 dayHorizon = vec3(0.7, 0.8, 1.0);
-    vec3 dayZenith = vec3(0.2, 0.4, 0.8);
-    vec3 dayColor = mix(dayHorizon, dayZenith, pow(height, 0.5));
+    // Towards the sun or away from it, round the horizon: sunrise and sunset
+    // are warm on the sun's side only, dusky pink and blue opposite.
+    float toward = 0.5 + 0.5 * dot(normalize(d.xz + vec2(1e-5)), normalize(light_dir.xz + vec2(1e-5)));
+    float glow = toward * toward;
 
-    // Twilight colors
-    vec3 twHorizon = mix(vec3(1.0, 0.4, 0.2), vec3(0.6, 0.2, 0.4), smoothstep(-0.2, 0.0, sunHeight));
-    vec3 twZenith = vec3(0.1, 0.1, 0.3);
-    vec3 twColor = mix(twHorizon, twZenith, pow(height, 0.8));
-    twColor += light_color * pow(max(-sunHeight, 0.0), 2.0) * 0.5;  // glow near horizon
+    // Day: blue, the horizon warming round a low sun.
+    float lowSun = 1.0 - smoothstep(0.0, 0.35, sunHeight);
+    vec3 lowHorizon = mix(mix(day_horizon, tw_band, 0.4), mix(tw_warm, vec3(1.0, 0.85, 0.6), 0.45), glow);
+    vec3 dayColor = mix(mix(day_horizon, lowHorizon, lowSun * 0.8), day_zenith * mix(1.0, 0.75, lowSun), pow(height, 0.5));
 
-    // Night colors
-    vec3 nightHorizon = vec3(0.01, 0.01, 0.02);
-    vec3 nightZenith = vec3(0.0, 0.0, 0.05);
-    vec3 nightColor = mix(nightHorizon, nightZenith, height);
+    // Twilight: the day's own colour deepening to red where the sun went
+    // down, a band of it above, the cool side opposite, deep blue overhead;
+    // all of it fading as the sun sinks further.
+    vec3 warm = mix(tw_warm * vec3(1.0, 0.62, 0.45), tw_warm, smoothstep(-0.2, 0.05, sunHeight));
+    vec3 twColor = mix(mix(tw_cool, warm, glow), mix(tw_cool * 0.55, tw_band, glow * 0.9), smoothstep(0.03, 0.32, height));
+    twColor = mix(twColor, vec3(0.012, 0.022, 0.095), smoothstep(0.10, 0.65, height));
+    twColor *= mix(0.25, 1.0, smoothstep(-0.28, 0.0, sunHeight));
 
-    // Blend
-    color = dayColor * dayFac + twColor * twilightFac + nightColor * nightFac;
+    // Night: near black, a little paler low down, and the glow of a town if there is one.
+    vec3 nightColor = mix(vec3(0.010, 0.012, 0.022), vec3(0.002, 0.003, 0.010), sqrt(height));
+    nightColor *= 0.6 + 0.9 * moon_phase;
 
-    // Sun disk
-    float sunDisk = smoothstep(0.998, 0.9995, sunDot) * dayFac;
-    color += light_color * sunDisk * 2.0;
+    vec3 color = dayColor * dayFac + twColor * twilightFac + nightColor * nightFac;
+    color += vec3(0.085, 0.055, 0.030) * sky_glow * pow(1.0 - height, 5.0) * (nightFac + 0.4 * twilightFac);
+    // Under a full deck of cloud none of that colour gets through: grey it.
+    color = mix(color, vec3(dot(color, vec3(0.30, 0.55, 0.15))) * vec3(0.94, 0.97, 1.03), deck * 0.85);
 
-    // Moon disk
-    float moonDisk = smoothstep(0.994, 0.9955, moonDot) * nightFac;
-    color += vec3(0.8, 0.8, 0.7) * moonDisk * 0.6;
+    // The sun: white high up, orange going down, with its glare round it.
+    vec3 sunColor = mix(mix(tw_warm, vec3(1.0, 0.5, 0.2), 0.5), vec3(1.0, 0.97, 0.90), smoothstep(0.0, 0.35, sunHeight));
+    float sunUp = smoothstep(-0.06, 0.02, sunHeight) * (1.0 - deck);
+    float sunNear = max(sunDot, 0.0);
+    color += sunColor * sunUp * (2.0 * smoothstep(0.998, 0.9995, sunDot) + 0.30 * pow(sunNear, 48.0) + 0.10 * pow(sunNear, 6.0));
 
-    // Stars
-    float starVis = nightFac + twilightFac * 0.3;
-    if (starVis > 0.01) {
-        vec3 starCoord = d * (200.0 + seed * 10.0);  // vary scale with seed
-        float stars = fbm(starCoord + vec3(time * 0.01 + seed));  // subtle twinkle + seed offset
-        // Slightly lower threshold and boost near-horizon so stars show in driving FOV
-        stars = smoothstep(0.78 - seed * 0.05, 1.0, stars);
-        float horizon_boost = 1.0 + (1.0 - max(d.y, 0.0)) * 0.5;
-        stars *= horizon_boost * (1.0 + ambient_k * 0.2);
-        color += vec3(1.0, 1.0, 0.95) * stars * starVis;
+    float dark = nightFac + twilightFac * smoothstep(0.0, -0.25, sunHeight);
+    if (dark > 0.01) {
+        // The moon, at its phase, and the stars it and the town's glow leave to see.
+        float moonNear = max(moonDot, 0.0);
+        if (moon_phase > 0.01 && moonDot > 0.99) {
+            vec3 m = -light_dir;
+            vec3 across = normalize(cross(vec3(0.0, 1.0, 0.0), m));
+            vec2 q = vec2(dot(d, across), dot(d, cross(m, across))) / 0.0975;
+            float disc = smoothstep(0.994, 0.9955, moonDot);
+            float lit = smoothstep(-0.10, 0.10, q.x - (1.0 - 2.0 * moon_phase) * sqrt(max(1.0 - q.y * q.y, 0.0)));
+            color = mix(color, vec3(0.80, 0.80, 0.70) * 0.6 * (0.04 + 0.96 * lit), disc * dark);
+        }
+        color += vec3(0.5, 0.55, 0.65) * 0.05 * moon_phase * pow(moonNear, 90.0) * dark;
+        float show = dark * (1.0 - 0.75 * sky_glow * pow(1.0 - height, 3.0));
+        if (star_amount > 0.005 && moonDot < 0.994) {
+            color += stars(d, star_amount * (1.0 - 0.35 * moon_phase), show);
+            float band = exp(-18.0 * pow(dot(d, normalize(vec3(0.42, 0.34, 0.84))), 2.0)) * milky;
+            color += vec3(0.010, 0.011, 0.016) * band * show;
+        }
     }
-
     return color;
 }
 
-// Clouds: a flat layer of drifting noise far overhead.  Three octaves of 2D
-// value noise per sky pixel and nothing else, so it costs next to nothing.
+// Clouds: flat layers of drifting noise far overhead, a few octaves of 2D
+// value noise for a pixel of sky and nothing else.
 float cloudHash(vec2 p) {
     p = fract(p * vec2(0.1031, 0.1030));
     p += dot(p, p.yx + 33.33);
@@ -1009,43 +1036,63 @@ float cloudNoise(vec2 x) {
                mix(cloudHash(i + vec2(0, 1)), cloudHash(i + vec2(1, 1)), f.x), f.y);
 }
 
-vec3 addClouds(vec3 color, vec3 dir) {
-    vec3 d = normalize(dir);
-    if (cloud_cover <= 0.001 || d.y <= 0.015) return color;
+vec3 addClouds(vec3 color, vec3 d, float deck) {
+    if (d.y <= 0.015 || (cloud_cover <= 0.001 && cirrus <= 0.001)) return color;
+    float sunHeight = light_dir.y;
+    float toward = 0.5 + 0.5 * dot(normalize(d.xz + vec2(1e-5)), normalize(light_dir.xz + vec2(1e-5)));
+    float glow = pow(toward, 2.0);
+    // The light on them: white by day, the sunset's own colours when the sun
+    // is low (they go on catching it after the ground is in shadow), then a
+    // little moonlight.
+    float lowSun = (1.0 - smoothstep(0.0, 0.30, sunHeight)) * (1.0 - deck);
+    float level = mix(0.022 + 0.03 * moon_phase, 1.0, smoothstep(-0.26, 0.02, sunHeight));
+    float night = 1.0 - smoothstep(-0.30, -0.10, sunHeight);
+    vec3 lit = mix(vec3(1.0), mix(tw_band, tw_warm * 1.25, glow) * 1.15, lowSun);
+    lit = mix(lit, vec3(0.55, 0.62, 0.80), night) * level + vec3(0.050, 0.034, 0.020) * sky_glow * night;
+    vec3 shade = mix(vec3(0.62, 0.66, 0.74), vec3(0.42, 0.44, 0.50), cloud_cover);
+    shade = mix(shade, tw_cool * 0.55, lowSun * 0.7 * (1.0 - night)) * level;
+
+    // High streaks, thin enough to see the sky through.
+    if (cirrus > 0.001) {
+        vec2 cu = d.xz / (d.y + 0.06) * 0.55 + cloud_wind * time * 0.004 + vec2(seed * 3.0, seed * 29.0);
+        cu = vec2(cu.x * 0.8 + cu.y * 0.6, (cu.y * 0.8 - cu.x * 0.6) * 3.6);     // drawn out one way
+        float cn = cloudNoise(cu) * 0.65 + cloudNoise(cu * 2.7 + 5.0) * 0.35;
+        float wisp = smoothstep(0.50, 0.92, cn) * cirrus * 0.6 * smoothstep(0.015, 0.20, d.y);
+        color = mix(color, lit, wisp);
+    }
+    if (cloud_cover <= 0.001) return color;
     // Where this view ray meets the cloud layer.
-    vec2 uv = d.xz / (d.y + 0.10) * 1.4 + cloud_wind * time * 0.012 + vec2(seed * 17.0, seed * 5.0);
+    vec2 uv = d.xz / (d.y + 0.10) * 1.4 * cloud_scale + cloud_wind * time * 0.012 + vec2(seed * 17.0, seed * 5.0);
     float n = cloudNoise(uv) * 0.55
             + cloudNoise(uv * 2.3 + cloud_wind * time * 0.006) * 0.30
             + cloudNoise(uv * 5.1 - cloud_wind * time * 0.004) * 0.15;
     float edge = 1.0 - cloud_cover;
-    float density = smoothstep(edge, edge + 0.22, n);
+    float density = smoothstep(edge, edge + cloud_soft, n);
     // Thin out towards the horizon, where the layer is seen edge-on through haze.
     density *= smoothstep(0.015, 0.16, d.y);
-    float sunHeight = light_dir.y;
-    float day = smoothstep(-0.12, 0.12, sunHeight);
-    float low = 1.0 - smoothstep(0.0, 0.3, sunHeight);
-    vec3 lit = mix(vec3(1.0), vec3(1.0, 0.72, 0.52), low * day);   // warm at sunrise and sunset
-    vec3 shade = mix(vec3(0.62, 0.66, 0.74), vec3(0.42, 0.44, 0.50), cloud_cover);
     float thick = smoothstep(edge + 0.05, edge + 0.5, n);
     vec3 cloud = mix(lit, shade, thick * 0.8);
-    cloud *= mix(0.035, 1.0, day);                                // nearly black at night
-    cloud += light_color * 0.25 * pow(max(dot(d, light_dir), 0.0), 8.0) * (1.0 - thick) * day;
+    // Silver lining: thin cloud near the sun shines.
+    vec3 sunColor = mix(tw_warm, vec3(1.0, 0.97, 0.90), smoothstep(0.0, 0.35, sunHeight));
+    cloud += sunColor * 0.30 * pow(max(dot(d, light_dir), 0.0), 8.0) * (1.0 - thick) * smoothstep(-0.12, 0.05, sunHeight);
     return mix(color, cloud, density * 0.92);
 }
 
 // The same haze that fades the land fades the sky: all of it at the horizon,
 // where the view runs through the fog for good, less looking up out of it.
-vec3 addFog(vec3 color, vec3 dir) {
-    float up = normalize(dir).y;
-    float dist = min(FOG_LAYER / max(up, 0.001), FOG_REACH);
-    float dens = max(fog_density * (0.5 + 0.5 * ambient_k), 0.0);
+vec3 addFog(vec3 color, vec3 d) {
+    float dist = min(fog_layer / max(d.y, 0.001), FOG_REACH);
+    float dens = max(fog_density, 0.0);
     float f = exp(-dens * dens * dist * dist);
-    return mix(fog_color, color, clamp(f, 0.0, 1.0));
+    float toward = 0.5 + 0.5 * dot(normalize(d.xz + vec2(1e-5)), normalize(light_dir.xz + vec2(1e-5)));
+    return mix(mix(fog_away, fog_toward, toward * toward), color, clamp(f, 0.0, 1.0));
 }
 
 void main() {
-    vec3 color = addFog(addClouds(getSkyColor(v_view_dir), v_view_dir), v_view_dir);
-    fragColor = vec4(pow(color, vec3(1.0 / 2.2)), 1.0);  // gamma
+    vec3 d = normalize(v_view_dir);
+    float deck = smoothstep(0.75, 1.0, cloud_cover);
+    vec3 color = addFog(addClouds(getSkyColor(d, deck), d, deck), d);
+    fragColor = vec4(pow(max(color, 0.0), vec3(1.0 / 2.2)), 1.0);  // gamma
 }
 '''
 

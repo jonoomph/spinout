@@ -377,7 +377,7 @@ void main() {
     col += shine * pow(max(dot(V, reflect(-L, N)), 0.0), 24.0) * light_color;
     col += glow;
 
-    float dens = max(fog_density * (0.5 + 0.5 * ambient_k), 0.0);
+    float dens = max(fog_density, 0.0);
     float far = dist * (1.0 + clamp(0.20 * exp(-0.02 * max(v_world.y, 0.0)), 0.0, 0.20));   // as the rest of the scene
     float f = clamp(exp(-pow(dens * far, 2.0)), 0.0, 1.0);
     col = mix(fog_color, col, f);

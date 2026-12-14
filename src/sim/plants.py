@@ -154,7 +154,7 @@ void main() {
         }
         col += albedo * headlight_intensity * hl;
     }
-    float dens = max(fog_density * (0.5 + 0.5 * ambient_k), 0.0);
+    float dens = max(fog_density, 0.0);
     float far = dist * (1.0 + clamp(0.20 * exp(-0.02 * max(v_world.y, 0.0)), 0.0, 0.20));
     col = mix(fog_color, col, clamp(exp(-pow(dens * far, 2.0)), 0.0, 1.0));
     fragColor = vec4(pow(max(col, 0.0), vec3(1.0 / 2.2)), 1.0);

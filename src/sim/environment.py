@@ -81,6 +81,7 @@ SURFACES = list(product(WEATHER_MODIFIERS, TERRAIN_TYPES))
 # The car's headlights come on by themselves once the sun is this weak (about 13 degrees up).
 HEADLIGHTS_ON_BELOW = 0.12
 HEADLIGHT_RANGE_M = 42.0
+SKY_URBAN = {"town": 0.9, "interchange": 0.4, "crossroad": 0.15, "country": 0.03}
 CAMERA_NAMES = ("Follow far", "Follow near", "Windscreen", "Free camera")
 
 # Absolute path to bundled data (e.g. car definitions)
@@ -1526,6 +1527,9 @@ class Environment:
         elif "sun_time_hours" in self.cfg:
             self.render_ctx.set_sun_time_hours(float(self.cfg["sun_time_hours"]))
             self.render_ctx.regenerate_sky_for_sun()
+        # A town's glow hides the stars; far out in the country there are thousands.
+        template = getattr(getattr(getattr(self, "world", None), "network", None), "template", None)
+        self.render_ctx.sky_urban = SKY_URBAN.get(template, 0.2)
         self.render_ctx.setup_weather(
             self.weather,
             self.terrain_type,

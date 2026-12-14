@@ -241,7 +241,7 @@ void main() {
     vec3 H = normalize(normalize(light_dir) + V);
     col += light_color * pow(max(dot(N, H), 0.0), 220.0) * 1.6 * step(0.0, light_dir.y);
 
-    float dens = max(fog_density * (0.5 + 0.5 * ambient_k), 0.0);
+    float dens = max(fog_density, 0.0);
     col = mix(fog_color, col, clamp(exp(-pow(dens * dist, 2.0)), 0.0, 1.0));
     // Thin at the very edge, so the bank shows through the shallows.
     float alpha = mix(0.55, 1.0, smoothstep(0.0, 0.25, v_depth));

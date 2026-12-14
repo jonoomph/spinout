@@ -39,7 +39,7 @@ void main() {
     vec3 lit = color.rgb * (ambient_k + 0.6) * light_color;
     vec3 col = mix(lit, color.rgb * 1.15, on);
     // Light carries through haze further than the thing it comes from.
-    float dens = max(fog_density * (0.5 + 0.5 * ambient_k), 0.0) * mix(1.0, 0.45, on);
+    float dens = max(fog_density, 0.0) * mix(1.0, 0.45, on);
     col = mix(fog_color, col, clamp(exp(-pow(dens * dist, 2.0)), 0.0, 1.0));
     fragColor = vec4(pow(max(col, 0.0), vec3(1.0 / 2.2)), 1.0);
 }
@@ -77,7 +77,7 @@ void main() {
     float core = exp(-r * r * 18.0);
     float haze = exp(-r * 3.2) * (1.0 - smoothstep(0.75, 1.0, r));
     // Haze in the air makes a bigger, softer halo; far lamps fade out.
-    float thick = clamp(fog_density * 25.0, 0.0, 1.0);
+    float thick = clamp(fog_density * 90.0, 0.0, 1.0);
     float a = (core * 0.9 + haze * (0.22 + 0.5 * thick)) * strength * exp(-dist / 260.0);
     fragColor = vec4(tint * a, a);
 }

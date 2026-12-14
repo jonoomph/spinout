@@ -4,11 +4,19 @@ import moderngl
 import pygame
 import numpy as np
 
+from .sky import SkyLook, linear, sample_look, smoothstep
+
 # How the world is lit (see ``regenerate_sky_for_sun``), as shares of full sunlight.
 DAY_SKY_LIGHT = 0.30      # light from the whole sky by day
 NIGHT_SKY_LIGHT = 0.03    # ...and at night: enough to tell a road from a field
 SUN_FLOOR = 0.04          # the sun's strength never falls below this (the moon takes over)
 LIGHT_SCALE = 0.82        # so that level ground at noon comes out as its own colour
+LUMA = np.array([0.2126, 0.7152, 0.0722], dtype="f4")
+# Haze: a thing d metres off is all but gone at 1.7 / density metres (see ``_update_fog``).
+CLEAR_AIR_FOG = 0.0012    # a clear day: hills fade at about 1.4 km
+NIGHT_FOG = 0.0022        # the dark closes in a little
+MIST_FOG = 0.0038         # a damp day: about 450 m
+RAIN_FOG = (0.0060, 0.0115)   # light rain, about 280 m; a downpour, about 150 m
 from .colors import (
     FOG_DEFAULT_COLOR,
     FOG_DUST_COLOR,
@@ -58,6 +66,9 @@ class RenderContext:
         self.terrain_mode = 0
         # The sky and weather's own chance: the same every time when given a seed.
         self._rng = np.random.default_rng(seed)
+        self._sky_seed = None if seed is None else [*np.atleast_1d(seed).astype(np.int64).tolist(), 7741]
+        self.sky_look = SkyLook()
+        self.sky_urban = 0.2      # how built-up the place is: its glow hides the stars
         self.rain_spawn_radius = 24.0
         self.rain_spawn_height = 20.0
         self.max_rain_drops = 2600
@@ -320,48 +331,81 @@ class RenderContext:
         self._sample_sun_basis()
         self._sky_overcast = self._rng.uniform(0.0, 0.8)
         self._sky_turbidity = self._rng.uniform(1.2, 3.5)
+        # The day's own sky, from chance of its own so nothing else's is disturbed.
+        self.sky_look = sample_look(np.random.default_rng(self._sky_seed))
+        self._sky_overcast = self.sky_look.cover
         self._set_sun_phase(self._sample_day_phase())
 
     def regenerate_sky_for_sun(self):
-        def smoothstep(edge0, edge1, x):
-            t = min(max((x - edge0) / (edge1 - edge0), 0.0), 1.0)
-            return t * t * (3.0 - 2.0 * t)
-
-        sun_elev = self.light_dir[1]
+        sun_elev = float(self.light_dir[1])
+        look = self.sky_look
         self.sun_intensity = max(0.0, sun_elev) ** 1.4
-        day_light = np.array([0.95, 0.95, 0.92], dtype="f4")
-        day_fac = smoothstep(-0.1, 0.1, sun_elev)
-        tw_fac = smoothstep(0.0, 0.2, 0.2 - abs(sun_elev + 0.1)) * (1.0 - day_fac)
-        night_fac = 1.0 - day_fac - tw_fac
+        self.base_fog_color, day_fac, tw_fac, night_fac = look.horizon(sun_elev)
         clear = 0.70 + 0.30 * (1.0 - self._sky_overcast)
-        # What the sky itself is drawn with: its sun, its glow at the horizon.
-        self.sky_light_color = (
-            day_light * day_fac + np.array([1.0, 0.5, 0.3], dtype="f4") * tw_fac
-            + np.array([0.1, 0.1, 0.2], dtype="f4") * night_fac
-        ) * clear * (0.01 + 0.99 * self.sun_intensity)
         # What the world is lit with: the sun, and the light of the whole sky.
         #
         # The sun's own strength falls only as its light passes through more
         # air, so it is near full a hand's breadth above the horizon (how
         # little of it level ground catches then is the shader's business).
         # The sky lights everything from all round: about a quarter of the
-        # light at noon, most of it at dawn, all of it after sunset, and a
-        # little is left at night.  Shaders compute
+        # light at noon, most of it at dawn, all of it after sunset, and at
+        # night what the moon and any town give.  Shaders compute
         # ``(ambient_k + n.l) * light_color``, so the sky's share is given
         # as a fraction of the sun's.
-        sun = max(1.0 - math.exp(-7.0 * max(float(sun_elev), 0.0)), SUN_FLOOR)
-        sky = NIGHT_SKY_LIGHT + (DAY_SKY_LIGHT - NIGHT_SKY_LIGHT) * smoothstep(-0.18, 0.20, sun_elev)
-        tint = (day_light * day_fac + np.array([1.0, 0.66, 0.46], dtype="f4") * tw_fac
+        sun = max(1.0 - math.exp(-7.0 * max(sun_elev, 0.0)), SUN_FLOOR)
+        night_sky = NIGHT_SKY_LIGHT * (0.55 + 0.75 * look.moon + 0.4 * self.sky_urban)
+        sky = night_sky + (DAY_SKY_LIGHT - night_sky) * smoothstep(-0.18, 0.20, sun_elev)
+        low_sun = 0.5 * np.array([1.0, 0.82, 0.66], dtype="f4") + 0.5 * linear(look.warm) ** 0.45
+        tint = (np.array([0.95, 0.95, 0.92], dtype="f4") * day_fac + low_sun * tw_fac
                 + np.array([0.42, 0.48, 0.70], dtype="f4") * night_fac)
+        # Rain and mist: less of the sun gets through, and what does has lost its colour.
+        raining = self.precipitation == "rain" and self.rain_intensity > 0.0
+        gloom = (0.45 + 0.35 * self.rain_intensity) if raining else (0.2 if self.wetness > 0.0 else 0.0)
+        grey = float(np.dot(tint, LUMA)) * np.array([0.97, 0.99, 1.03], dtype="f4")
+        tint = (1.0 - 0.8 * gloom) * tint + 0.8 * gloom * grey
+        sun *= 1.0 - 0.55 * gloom
         self.light_color = (tint * clear * sun * LIGHT_SCALE).astype("f4")
         self.ambient_k = float(sky / sun)
-        # Fog color dynamic with smooth blend
-        day_fog = np.array([0.7, 0.8, 1.0], dtype="f4")
-        twilight_fog = np.array([1.0, 0.4, 0.2], dtype="f4")
-        night_fog = np.array([0.01, 0.01, 0.02], dtype="f4")
-        self.base_fog_color = day_fog * day_fac + twilight_fog * tw_fac + night_fog * night_fac
-        self.sky_brightness = np.dot(self.base_fog_color, [0.2126, 0.7152, 0.0722])
-        self.fog_color = self.base_fog_color.copy()  # update fog to match
+
+        self.sky_brightness = float(np.dot(self.base_fog_color, LUMA))
+        self._update_fog()
+
+    def _update_fog(self):
+        """How far one can see, and the colour things fade to.
+
+        ``fog_density`` is what the shaders use as it stands: a thing ``d``
+        metres off keeps ``exp(-(fog_density * d) ** 2)`` of itself, so it is
+        all but gone at ``1.7 / fog_density`` metres.  Haze is the air lit by
+        whatever light there is: thin haze takes the colour of the horizon,
+        thick mist and rain are grey, and only as bright as the hour.
+        """
+        raining = self.precipitation == "rain" and self.rain_intensity > 0.0
+        horizon = self.base_fog_color
+        density = self.sky_look.haze * CLEAR_AIR_FOG + (NIGHT_FOG - CLEAR_AIR_FOG) * (1.0 - min(self.sky_brightness / 0.5, 1.0))
+        if raining:
+            density = RAIN_FOG[0] + (RAIN_FOG[1] - RAIN_FOG[0]) * self.rain_intensity
+        elif self.wetness > 0.0:
+            density = MIST_FOG * (0.6 + 0.4 * self.sky_look.haze)
+        elif getattr(self, "_fog_terrain", None) in ("sand", "gravel", "dirt"):
+            density += 0.0003
+            horizon = 0.5 * horizon + 0.5 * np.array(FOG_DUST_COLOR, dtype="f4") * min(self.sky_brightness / 0.5, 1.0)
+        self.fog_density = float(density)
+        thick = 0.93 if raining else min(density / RAIN_FOG[0], 1.0) * 0.85
+        dim = 1.0 - 0.25 * (self.rain_intensity if raining else 0.0)
+
+        def tone(colour):
+            grey = float(np.dot(colour, LUMA)) * dim * np.array([0.96, 0.98, 1.02], dtype="f4")
+            return ((1.0 - thick) * colour + thick * grey).astype("f4")
+
+        self.fog_color = tone(horizon)
+        # The sky's own haze is warm towards a low sun and cool away from it.
+        shift = horizon - self.base_fog_color
+        sun_elev = float(self.light_dir[1])
+        self.fog_toward = tone(self.sky_look.horizon(sun_elev, 1.0)[0] + shift)
+        self.fog_away = tone(self.sky_look.horizon(sun_elev, 0.0)[0] + shift)
+        # Clear air only hazes the sky near the horizon; mist lies low with
+        # the sky clear above it; rain's murk goes all the way up.
+        self.fog_layer = 1200.0 if raining else self.sky_look.fog_layer if self.wetness > 0.0 else 22.0
 
     def _init_fog_sheets(self):
         if self.prog_fog_sheet is None:
@@ -433,34 +477,9 @@ class RenderContext:
         self._last_camera_pos = self.camera_pos.copy()
         self._build_puddle_mesh()
 
-        # Sky brightness from regenerate_sky_for_sun controls base falloff
+        # The light, and the haze with it, follow the weather.
+        self._fog_terrain = terrain_type
         self.regenerate_sky_for_sun()
-        self.fog_density = (1.0 - self.sky_brightness) * 0.02
-
-        # Start fog from the sky's horizon tone
-        horizon = self.base_fog_color
-
-        # Weather/terrain adjustments
-        if self.wetness > 0.0:
-            self.fog_density += 0.015
-        elif terrain_type in ("sand", "gravel", "dirt"):
-            self.fog_density += 0.001
-            # Dusty terrain nudges the tint sandy
-            horizon = 0.5 * horizon + 0.5 * np.array(FOG_DUST_COLOR, dtype="f4")
-
-        if precipitation == "rain" and self.rain_intensity > 0.0:
-            rain_fog = 0.022 + 0.020 * self.rain_intensity
-            self.fog_density += rain_fog
-            horizon = 0.65 * horizon + 0.35 * np.array(FOG_DEFAULT_COLOR, dtype="f4")
-
-        # Keep it sane
-        self.fog_density = float(min(self.fog_density, 0.075))
-
-        # Final fog tint: as density rises, drift from horizon toward a neutral/white fog
-        neutral = np.array(FOG_DEFAULT_COLOR, dtype="f4")
-        d = self.fog_density / 0.05  # 0..1
-        # Bias: mostly horizon at low fog, more neutral at high fog
-        self.fog_color = ((1.0 - 0.6 * d) * horizon + (0.6 * d) * neutral).astype("f4")
 
         terrain_map = {'grass': 1, 'dirt': 2, 'sand': 2, 'snow': 3}
         self.terrain_mode = terrain_map.get(terrain_type, 0)
@@ -1374,14 +1393,24 @@ class RenderContext:
         pv_rot = self.projection @ self.view_rot
         self.prog_sky['mvp'].write(pv_rot.T.tobytes())
         self.prog_sky['light_dir'].value = tuple(self.light_dir)
-        self.prog_sky['light_color'].value = tuple(getattr(self, "sky_light_color", self.light_color))
-        self.prog_sky['ambient_k'].value = 0.002 + 0.18 * self.sun_intensity
+        look = self.sky_look
+        for name, value in (
+            ("day_zenith", tuple(look.day_zenith)), ("day_horizon", tuple(look.day_horizon)),
+            ("tw_warm", tuple(linear(look.warm))), ("tw_band", tuple(linear(look.band))), ("tw_cool", tuple(linear(look.cool))),
+            ("cloud_scale", look.cloud_scale), ("cloud_soft", look.cloud_soft), ("cirrus", look.cirrus),
+            ("star_amount", look.stars * (1.0 - 0.85 * self.sky_urban)), ("milky", look.milky * max(1.0 - 3.0 * self.sky_urban, 0.0)),
+            ("sky_glow", self.sky_urban), ("moon_phase", look.moon),
+            ("seed", look.seed),
+            ("fog_layer", self.fog_layer), ("fog_toward", tuple(self.fog_toward)), ("fog_away", tuple(self.fog_away)),
+        ):
+            if name in self.prog_sky:
+                self.prog_sky[name].value = value
         self.prog_sky['time'].value = self._rain_time
         # Clouds follow the weather: more of them the more overcast it is.
         if 'cloud_cover' in self.prog_sky:
             self.prog_sky['cloud_cover'].value = float(
                 min(max(getattr(self, 'cloud_cover', None) or max(
-                    0.30 + 0.55 * self._sky_overcast, 0.6 * float(self.rain_intensity > 0.0) + 0.4 * self.rain_intensity
+                    self.sky_look.cover, 0.75 * float(self.rain_intensity > 0.0) + 0.25 * self.rain_intensity
                 ), 0.0), 1.0)
             )
         if 'fog_density' in self.prog_sky:
@@ -1389,8 +1418,6 @@ class RenderContext:
             if self.terrain_mode == 3:  # snow: as the land's own fog rule
                 dens = 0.0 if self.wetness < 0.001 else 0.5 * dens
             self.prog_sky['fog_density'].value = dens
-        if 'fog_color' in self.prog_sky:
-            self.prog_sky['fog_color'].value = tuple(self.fog_color)
         if 'cloud_wind' in self.prog_sky:
             self.prog_sky['cloud_wind'].value = tuple(getattr(self, 'cloud_wind', (1.0, 0.35)))
         self.sky_vao.render(moderngl.TRIANGLES)
