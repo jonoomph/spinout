@@ -94,7 +94,7 @@ class LaneMove:
 class Nudge:
     """The line eased over to go round something: from ``start_offset`` at ``start_s``
     to ``offset`` over ``length``, held, then back to nothing from ``back_s`` over
-    ``back_length``.  Offsets are left-positive [m]; see ``src.controllers.around``.
+    ``back_length``.  Offsets are left-positive [m]; see ``src.controllers.hazards``.
     """
 
     start_s: float

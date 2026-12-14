@@ -1,0 +1,484 @@
+"""Keeping clear of everything else on the road (src/controllers/hazards.py).
+
+One question is asked of everything: will it and the car be in the same place at the
+same time?  These tests hold the answer to that, and the least the car then does.
+"""
+
+import math
+
+import numpy as np
+import pytest
+
+from src.controllers.hazards import CYCLIST, PERSON, THING, VEHICLE, Decider, Path, Turns
+from src.sim.truth import Known
+from src.controllers.pid import stops_ahead
+from src.sim.speed_plan import SpeedPlanner, StopPoint
+
+RIGHT = -1.0          # traffic keeps right: the car's own side is to the right (negative)
+DT = 0.1
+SIZE = {VEHICLE: (2.3, 0.95), PERSON: (0.25, 0.25), CYCLIST: (0.9, 0.3), THING: (0.3, 0.3)}
+
+
+ROAD = Path.straight()
+
+
+def users(*rows) -> Known:
+    """Road users on a straight road, the car on its line: ``(kind, ahead, left, speed along the road,
+    speed to the left[, gaining speed])``.  Each points the way it is going, a vehicle along its road."""
+    cols = [np.array([float(r[k]) if len(r) > k else 0.0 for r in rows]) for k in range(6)]
+    kind = cols[0].astype(int)
+    size = np.array([SIZE[int(k)] for k in kind]).reshape(-1, 2)
+    ahead, left, speed, cross = cols[1:5]
+    along_road = (kind == VEHICLE) & (np.abs(speed) >= np.abs(cross))
+    heading = np.where(along_road, np.where(speed < 0.0, np.pi, 0.0), np.arctan2(-cross, speed))
+    return Known(uid=np.arange(len(rows)) + 1, kind=kind, ahead=ahead, left=left, centre_ahead=ahead, centre_left=left,
+                 speed=speed, cross=cross, half_len=size[:, 0], half_wid=size[:, 1], heading=heading, accel=cols[5])
+
+
+def decide(who, v=13.0, steps=8, decider=None, **kw):
+    """What the car does about ``who`` once they have been there a moment."""
+    decider = decider or Decider()
+    for _ in range(steps):
+        out = decider.step(who, ROAD, 100.0, v, 13.0, RIGHT, DT, **kw)
+    return out, decider
+
+
+def left_alone(out) -> bool:
+    return out.nudge is None and not out.stops and out.cap is None and out.joining is None
+
+
+# ---------------------------------------------------------------------- what is no risk is not acted on
+def test_nothing_about_leaves_the_car_alone():
+    out, _ = decide(None)
+    assert left_alone(out)
+
+
+def test_an_oncoming_car_that_keeps_to_its_lane_is_never_acted_on():
+    # However narrow the road (its side as near as 30 cm from the car's), however fast
+    # either is going, and however it wobbles in its lane.
+    rng = np.random.default_rng(7)
+    for _ in range(400):
+        beside = float(rng.uniform(0.92 + 0.3 + 0.95, 4.5))
+        who = users((VEHICLE, rng.uniform(5.0, 150.0), beside, -rng.uniform(3.0, 30.0), rng.uniform(-0.5, 0.5)))
+        out, d = decide(who, v=float(rng.uniform(0.0, 30.0)), steps=4)
+        assert left_alone(out) and d.reason == "", (who, out)
+
+
+def test_traffic_in_the_next_lane_going_the_same_way_is_never_acted_on():
+    rng = np.random.default_rng(8)
+    for _ in range(200):
+        side = float(rng.choice([-1.0, 1.0]))
+        speed = float(rng.uniform(0.0, 30.0))
+        who = users((VEHICLE, rng.uniform(-3.0, 120.0), side * rng.uniform(2.6, 4.0), speed,
+                     float(np.clip(rng.uniform(-0.1, 0.1) * speed, -0.5, 0.5))))
+        out, _ = decide(who, v=float(rng.uniform(0.0, 30.0)), steps=4)
+        assert left_alone(out), (who, out)
+
+
+def test_people_on_the_sidewalk_are_no_reason_to_slow_or_move():
+    walkers = [(PERSON, 10.0 + 3.0 * k, -3.0 - 0.1 * (k % 5), 1.4 * (-1) ** k, 0.0) for k in range(40)]
+    out, d = decide(users(*walkers))
+    assert left_alone(out)
+
+
+def corner(at: float = 40.0, radius: float = 7.0, side: float = -1.0) -> Path:
+    """A road that runs straight for ``at`` metres, turns a quarter circle (to the right), and runs on."""
+    turn = np.linspace(0.0, math.pi / 2.0, 12)[1:]
+    pts = [(float(a), 0.0) for a in np.arange(-10.0, at + 1e-9, 1.0)]
+    pts += [(at + radius * math.sin(a), side * radius * (1.0 - math.cos(a))) for a in turn]
+    pts += [(at + radius, side * (radius + float(d))) for d in np.arange(1.0, 80.0, 1.0)]
+    pts = np.array(pts)
+    along = np.gradient(pts, axis=0)
+    along /= np.hypot(*along.T)[:, None]
+    return Path(pts, np.column_stack([-along[:, 1], along[:, 0]]))
+
+
+def pace_round(road_speed: float = 11.0, turn_speed: float = 4.0, at: float = 40.0, radius: float = 7.0):
+    """The speed that road allows: its limit, and less round the turn."""
+    ahead = np.arange(0.0, 160.0, 2.0)
+    return ahead, np.where((ahead > at) & (ahead < at + 0.5 * math.pi * radius), turn_speed, road_speed)
+
+
+def test_someone_on_the_sidewalk_by_a_corner_does_not_move_the_line():
+    # Riding the same way beside the road as the car comes up to its right turn: where the
+    # car passes them it is at turning speed, and for that there is room enough.  It never
+    # swings out over the middle of the road for them.
+    for ahead in (15.0, 22.0, 30.0):
+        d = Decider()
+        for _ in range(12):
+            out = d.step(users((CYCLIST, ahead, -5.3, 3.3, 0.0)), corner(), 100.0, 11.0, 11.0, RIGHT, DT,
+                         pace=pace_round())
+            assert out.nudge is None, (ahead, d.reason)
+
+
+def test_room_wanted_goes_by_the_speed_the_car_will_pass_at():
+    # Someone standing 1.9 m off the line round the corner: too near to pass at road speed,
+    # room enough at the speed the turn is taken at.  Nothing is done about them.
+    standing = users((PERSON, 45.1, -11.0, 0.0, 0.0))
+    path = corner()
+    _, off, _ = path.place(np.array([45.1]), np.array([-11.0]))
+    assert 0.6 < abs(off[0]) - 0.25 - 0.92 < 0.9
+    d = Decider()
+    for _ in range(12):
+        out = d.step(standing, path, 100.0, 11.0, 11.0, RIGHT, DT, pace=pace_round())
+    assert left_alone(out) and d.reason == ""
+    # With no slowing for the turn planned, the same person is slowed for.
+    d = Decider()
+    for _ in range(12):
+        out = d.step(standing, path, 100.0, 11.0, 11.0, RIGHT, DT)
+    assert out.cap is not None or out.stops or out.nudge is not None
+
+
+def test_a_vehicle_turning_through_the_junction_is_waited_for_never_gone_round():
+    # Coming round out of the side road ahead, across the car's path and towards it: where
+    # it ends up is its own lane.  The car may wait; it does not dive for the kerb.
+    for ahead, left, speed, cross in ((11.3, 10.0, -0.7, -4.2), (10.5, 7.0, -2.0, -3.8), (9.0, 4.5, -3.0, -3.0)):
+        who = users((VEHICLE, ahead, left, speed, cross))
+        who.turn[:] = 0.3
+        d = Decider()
+        for _ in range(15):
+            out = d.step(who, ROAD, 100.0, 0.9, 11.0, RIGHT, DT)
+            assert out.nudge is None, (ahead, d.reason)
+
+
+def test_an_oncoming_car_in_its_own_lane_round_the_corner_is_left_alone():
+    # In the far lane of the street the car is turning into, facing the way it will come
+    # out of it: 3 m from the car's path all the way, however the path curls round beside it.
+    path = corner(at=8.0)
+    for along in (12.0, 16.0, 22.0, 30.0):
+        j = int(np.argmin(np.abs(path.along - along)))
+        x, y = path.points[j] + 3.0 * path.normal[j]
+        for speed in (1.5, 6.0):
+            vx, vy = -speed * path.tangent[j]
+            who = users((VEHICLE, x, y, vx, vy))
+            who.heading[:] = math.atan2(-vy, vx)
+            d = Decider()
+            for _ in range(10):
+                out = d.step(who, path, 100.0, 3.0, 11.0, RIGHT, DT, pace=pace_round(at=8.0))
+            assert left_alone(out) and d.reason == "", (along, speed, d.reason)
+
+
+def test_what_cannot_matter_is_thrown_out_before_anything_is_worked_out():
+    far = [(PERSON, 20.0 + k, 9.0 + (k % 7), 0.0, 0.0) for k in range(100)]          # well off to the side
+    behind = [(VEHICLE, -30.0 - k, 0.0, 10.0, 0.0) for k in range(20)]
+    out, d = decide(users(*far, *behind))
+    assert left_alone(out) and d.weighed == 0
+
+
+def test_someone_too_far_off_to_reach_the_path_in_time_is_left_alone():
+    out, _ = decide(users((PERSON, 60.0, -12.0, 0.0, 1.4)))
+    assert left_alone(out)
+
+
+def test_the_car_goes_on_when_it_will_be_well_past_before_they_get_there():
+    out, _ = decide(users((PERSON, 8.0, -6.0, 0.0, 1.2)))
+    assert left_alone(out)
+
+
+# ---------------------------------------------------------------------- oncoming traffic
+def test_room_is_made_for_an_oncoming_car_over_the_line_and_the_line_comes_back():
+    out, d = decide(users((VEHICLE, 70.0, 1.6, -12.0, 0.0)))
+    assert out.nudge is not None and out.nudge.offset < -0.2            # over to its own side
+    assert d.reason == "making room for oncoming traffic"
+    assert out.cap is None and not out.stops                            # with no slowing, where there is room
+    assert math.isfinite(out.nudge.back_s) and out.nudge.sample(out.nudge.end_s)[0] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_a_steady_drift_towards_the_car_counts_but_a_wobble_does_not():
+    drifting, _ = decide(users((VEHICLE, 90.0, 2.75, -12.0, -1.6)))
+    assert drifting.nudge is not None and drifting.nudge.offset < 0.0
+    wobbling, _ = decide(users((VEHICLE, 40.0, 2.75, -12.0, -0.5)))
+    assert left_alone(wobbling)
+
+
+def test_with_no_room_to_make_it_stops_short_and_never_mounts_the_kerb():
+    wrong_way = users((VEHICLE, 60.0, 0.5, -8.0, 0.0))
+    out, d = decide(wrong_way, kerb=lambda s0, s1: 1.4)
+    assert out.stops and (out.nudge is None or out.nudge.offset > -(1.4 - 0.92) + 1e-6)
+    open_road, _ = decide(wrong_way)
+    assert open_road.nudge is not None and open_road.nudge.offset < -1.0
+
+
+def test_a_glimpse_is_not_acted_on():
+    d = Decider()
+    over = users((VEHICLE, 90.0, 1.6, -12.0, 0.0))
+    out, _ = decide(over, steps=1, decider=d)
+    assert left_alone(out)                                              # one look is not enough
+    out, _ = decide(None, steps=1, decider=d)
+    out, _ = decide(over, steps=1, decider=d)
+    assert left_alone(out)                                              # nor one look now and then
+
+
+# ---------------------------------------------------------------------- things and people in the road
+def test_eases_round_something_standing_half_in_the_lane_and_back_after_it():
+    out, d = decide(users((THING, 40.0, -0.9, 0.0, 0.0)), v=8.0)
+    assert out.nudge is not None and 0.0 < out.nudge.offset <= 1.0       # the least that clears it
+    assert out.nudge.back_s > 100.0 + 40.0 and math.isfinite(out.nudge.end_s)
+    assert not out.stops and d.reason == "going round something in the road"
+
+
+def test_more_room_for_a_person_than_for_a_thing():
+    thing, _ = decide(users((THING, 40.0, -1.0, 0.0, 0.0)), v=8.0)
+    person, _ = decide(users((PERSON, 40.0, -1.0, 0.0, 0.0)), v=8.0)
+    assert person.nudge.offset > thing.nudge.offset > 0.0
+
+
+def test_with_no_way_round_it_stops_short():
+    wall = users(*[(THING, 60.0, x, 0.0, 0.0) for x in np.arange(-3.0, 3.01, 0.5)])
+    out, d = decide(wall)
+    assert out.nudge is None and out.stops and min(out.stops.values()) < 60.0
+    assert d.reason.startswith("stopping for")
+
+
+def test_keeps_to_the_side_it_chose():
+    d = Decider()
+    out, _ = decide(users((THING, 20.0, -0.3, 0.0, 0.0)), v=3.0, decider=d)
+    first = out.nudge.offset
+    assert first > 0.0                                      # the only way round it
+    # Seen a little differently, so that the other side is now open too, and a little the cheaper.
+    fresh, _ = decide(users((THING, 20.0, -0.25, 0.0, 0.0)), v=3.0)
+    assert fresh.nudge.offset < 0.0
+    out, _ = decide(users((THING, 20.0, -0.25, 0.0, 0.0)), v=3.0, decider=d)
+    assert out.nudge.offset == first
+
+
+def test_a_vehicle_standing_in_the_road_is_followed_not_gone_round_or_stopped_for():
+    out, _ = decide(users((VEHICLE, 40.0, 0.3, 0.0, 0.0)))
+    assert left_alone(out)                    # the cruise control's to stop behind (follow.py)
+
+
+def test_someone_riding_or_walking_on_ahead_is_followed_not_stopped_for():
+    out, _ = decide(users((CYCLIST, 30.0, 0.2, 5.0, 0.0)))
+    assert not out.stops and out.nudge is None
+
+
+def test_does_not_go_round_into_the_way_of_oncoming_traffic():
+    cone = (THING, 40.0, -0.2, 0.0, 0.0)
+    alone, _ = decide(users(cone), v=8.0)
+    assert alone.nudge is not None and alone.nudge.offset > 1.0          # out towards the middle
+    out, _ = decide(users(cone, (VEHICLE, 80.0, 2.9, -12.0, 0.0)), v=8.0)
+    assert out.nudge is None or out.nudge.offset < 0.0                   # not with a car coming
+    assert out.stops or (out.nudge is not None and out.nudge.offset < 0.0)
+
+
+def test_someone_close_beside_the_path_is_passed_slowly_not_stopped_for():
+    out, d = decide(users((PERSON, 40.0, -1.75, 0.0, 0.0), (VEHICLE, 60.0, 2.4, -10.0, 0.0)))
+    assert not out.stops and out.cap is not None and -2.5 <= out.cap < 0.0
+    assert d.reason == "slowing to pass someone"
+    crawling, _ = decide(users((PERSON, 40.0, -1.75, 0.0, 0.0), (VEHICLE, 60.0, 2.4, -10.0, 0.0)), v=2.0)
+    assert crawling.cap is None and not crawling.stops
+
+
+# ---------------------------------------------------------------------- whatever crosses the path
+def test_someone_crossing_well_ahead_is_stopped_for_gently():
+    out, d = decide(users((PERSON, 55.0, -4.0, 0.0, 1.4)))
+    assert out.stops and out.cap is None and out.nudge is None
+    assert 40.0 < min(out.stops.values()) < 55.0 and d.reason == "giving way to someone in the road"
+
+
+def test_someone_stepping_out_close_gets_the_brakes_at_once():
+    out, d = decide(users((PERSON, 14.0, -2.0, 0.0, 2.5)), steps=1)
+    assert out.cap is not None and out.cap < -3.5 and d.reason.startswith("braking hard for")
+
+
+def test_a_vehicle_crossing_is_given_way_to():
+    out, d = decide(users((VEHICLE, 40.0, -25.0, 0.0, 9.0)))
+    assert out.stops and d.reason == "giving way to a vehicle"
+
+
+def test_hard_braking_is_for_what_it_would_hit_not_for_good_manners():
+    # A car crossing that will get there two seconds after the car has gone by: nearer
+    # than manners like, but much too near to give way to gently.  The car goes on.
+    out, d = decide(users((VEHICLE, 15.0, -30.0, 0.0, 8.0)))
+    assert left_alone(out) and "braking" not in d.reason
+    # One that will be there when the car is, it brakes hard for.
+    out, d = decide(users((VEHICLE, 15.0, -9.0, 0.0, 8.0)), steps=1)
+    assert out.cap is not None and out.cap < -3.5 and d.reason == "braking hard for a vehicle"
+
+
+def test_a_vehicle_braking_to_a_stop_short_of_the_path_is_not_given_way_to():
+    # Coming to its own stop line: at 8 m/s, 27 m off, slowing at 1.5 m/s^2, it stops in 21 m.
+    out, _ = decide(users((VEHICLE, 16.0, -27.0, 0.0, 8.0, -1.5)), v=0.0)
+    assert left_alone(out)
+    careering, _ = decide(users((VEHICLE, 16.0, -27.0, 0.0, 8.0, 0.0)), v=0.0)
+    assert careering.stops
+
+
+def test_whatever_crosses_beyond_where_the_car_stops_anyway_is_not_its_to_meet_yet():
+    crossing = users((VEHICLE, 30.0, -20.0, 0.0, 9.0))
+    out, _ = decide(crossing, stop_ahead=12.0, line_ahead=12.0)
+    assert left_alone(out)
+
+
+def test_it_waits_at_the_stop_line_not_out_in_the_junction():
+    crossing = users((VEHICLE, 30.0, -20.0, 0.0, 9.0))
+    out, _ = decide(crossing, line_ahead=12.0)                     # a green light, say
+    assert out.stops and max(out.stops.values()) <= 12.0
+    crossing = users((VEHICLE, 9.0, -30.0, 0.0, 9.0))
+    standing, _ = decide(crossing, v=0.0, line_ahead=0.0)          # let go from a stop sign, still at it
+    assert standing.stops and max(standing.stops.values()) == 0.0
+
+
+def test_a_stop_is_held_a_moment_after_the_way_last_seemed_blocked():
+    d = Decider()
+    walker = users((PERSON, 55.0, -4.0, 0.0, 1.4))
+    out, _ = decide(walker, decider=d)
+    where = min(out.stops.values())
+    out, _ = decide(None, steps=3, decider=d)
+    assert out.stops and min(out.stops.values()) == pytest.approx(where)
+    out, _ = decide(None, steps=15, decider=d)
+    assert not out.stops
+
+
+# ---------------------------------------------------------------------- emergencies
+def test_swerves_only_when_braking_cannot_stop_it():
+    out, d = decide(users((PERSON, 9.0, -0.3, 0.0, 0.0)), steps=1)
+    assert d.cannot_stop and out.cap is not None and out.cap <= -7.9
+    assert out.nudge is not None and abs(out.nudge.offset) > 0.4 and d.reason == "swerving round someone"
+    out, d = decide(users((PERSON, 30.0, -0.3, 0.0, 0.0)), steps=1)
+    assert not d.cannot_stop and "swerving" not in d.reason
+
+
+def test_with_no_way_through_it_takes_the_one_that_misses_the_person():
+    # Too close to stop for, a person one side and a barrel the other, and not room between
+    # them: staying put would brush both.  It goes for the barrel.
+    out, d = decide(users((PERSON, 9.0, 1.25, 0.0, 0.0), (THING, 9.0, -1.25, 0.0, 0.0)), steps=1)
+    assert d.cannot_stop and out.cap is not None and out.cap <= -7.9
+    assert out.nudge is not None and out.nudge.offset < -0.1
+    # The other way about, it goes the other way.
+    out, _ = decide(users((PERSON, 9.0, -1.25, 0.0, 0.0), (THING, 9.0, 1.25, 0.0, 0.0)), steps=1)
+    assert out.nudge is not None and out.nudge.offset > 0.1
+
+
+def test_it_hits_junk_before_property_and_property_before_a_person():
+    # Too fast to stop: something dead ahead, a parked car to the left of it, the kerb to the right.
+    kerb = dict(kerb=lambda s0, s1: 1.2)
+    parked = (VEHICLE, 40.0, 2.2, 0.0, 0.0)
+    out, d = decide(users((THING, 40.0, 0.0, 0.0, 0.0), parked), v=25.0, steps=1, **kerb)
+    assert d.cannot_stop
+    assert out.nudge is None or -1e-6 <= out.nudge.offset < 0.3       # a barrel: it stays on the road and off the car
+    out, d = decide(users((PERSON, 40.0, 0.0, 0.0, 0.0), parked), v=25.0, steps=1, **kerb)
+    assert d.cannot_stop and out.nudge is not None and abs(out.nudge.offset) >= 1.4    # a person: anything but
+    # With open road beside it, that is where it goes, whatever is in the way.
+    out, _ = decide(users((THING, 40.0, 0.0, 0.0, 0.0)), v=25.0, steps=1)
+    assert out.nudge is not None and abs(out.nudge.offset) >= 1.4
+
+
+def test_a_vehicle_cutting_in_is_followed_as_soon_as_it_is_seen_to_be_coming():
+    out, _ = decide(users((VEHICLE, 18.0, 3.2, 10.0, -1.6)))
+    assert out.joining is not None and out.joining[0] == pytest.approx(18.0 - 2.3) and out.joining[1] == 10.0
+    assert not out.stops and out.nudge is None
+    staying, _ = decide(users((VEHICLE, 18.0, 3.2, 10.0, -0.3)))
+    assert staying.joining is None
+
+
+# ---------------------------------------------------------------------- stops, as the plan has them
+def _stop(s, kind, cleared=False):
+    p = StopPoint(s=s, kind=kind)
+    p.cleared = cleared
+    return p
+
+
+def test_the_car_is_carried_on_no_further_than_where_the_plan_stops_it():
+    stops = [_stop(80.0, "stop_sign", cleared=True), _stop(150.0, "signal"), _stop(260.0, "stop_sign")]
+    assert stops_ahead(stops, 100.0, lambda p: False) == (160.0, 50.0)      # a green light: the line, but no stop
+    assert stops_ahead(stops, 100.0, lambda p: True) == (50.0, 50.0)
+    assert stops_ahead([], 100.0) == (math.inf, math.inf)
+    # Let go from a stop sign and still standing at it: that is where it waits for a gap.
+    assert stops_ahead([_stop(100.5, "stop_sign", cleared=True)], 100.0)[1] == 0.0
+
+
+def _planner() -> SpeedPlanner:
+    sp = SpeedPlanner()
+    s = np.linspace(0.0, 400.0, 401)
+    sp.set_route(s, np.full_like(s, 13.0))
+    return sp
+
+
+def test_the_plan_stops_short_of_them_and_goes_when_they_have_gone():
+    sp = _planner()
+    sp.update(0.0, 13.0, 0.0, 0.0, following=True)
+    assert sp.profile.speed_at(80.0) > 12.0
+    sp.set_hazards({1: 80.0})
+    sp.update(0.0, 13.0, 0.0, 0.1, following=True)
+    assert sp.profile.speed_at(80.0) == pytest.approx(0.0, abs=0.05)
+    assert sp.status.stop_kind == "yield" and sp.status.stop_distance == pytest.approx(80.0)
+    for k in range(20):
+        sp.set_hazards({1: 80.0})
+        sp.update(80.0, 0.0, 0.0, 1.0 + 0.1 * k, following=True)
+    assert sp.target(80.0)[0] == 0.0
+    sp.set_hazards({})
+    sp.update(80.0, 0.0, 0.0, 4.0, following=True)
+    assert sp.profile.speed_at(120.0) > 5.0
+
+
+def test_a_stop_that_moves_with_them_redraws_the_plan():
+    sp = _planner()
+    sp.set_hazards({1: 80.0})
+    sp.update(0.0, 13.0, 0.0, 0.0, following=True)
+    before = sp.replans
+    sp.set_hazards({1: 80.2})
+    sp.update(0.5, 13.0, 0.0, 0.1, following=True)
+    assert sp.replans == before
+    sp.set_hazards({1: 70.0})
+    sp.update(1.0, 13.0, 0.0, 0.2, following=True)
+    assert sp.replans == before + 1
+
+
+# ---------------------------------------------------------------------- taking turns
+# A crossroads at the origin where every road stops: the car comes north up the z axis.
+LINES = np.array([[1.5, -6.0, 0.0, 1.0, 7, 1], [-1.5, 6.0, 0.0, -1.0, 7, 1],
+                  [-6.0, -1.5, 1.0, 0.0, 7, 1], [6.0, 1.5, -1.0, 0.0, 7, 1]])
+
+
+def _turn(turns, v, cars, dt=DT):
+    """``cars``: (uid, x, z, yaw, speed) of the vehicles the driver knows of."""
+    c = np.array(cars, dtype=float).reshape(-1, 5)
+    turns.step(LINES, (1.5, -6.5), (0.0, 1.0), v, c[:, 0].astype(int), c[:, 1], c[:, 2], c[:, 3],
+               np.full(len(c), 2.3), c[:, 4], dt)
+
+
+def test_whoever_was_standing_at_their_line_first_goes_first():
+    turns = Turns()
+    waiting = (5, -9.0, -1.5, math.pi / 2.0, 0.0)             # at the line on the left, facing in
+    _turn(turns, 0.3, [waiting])
+    assert not turns.clear and turns.waiting == {5}
+    _turn(turns, 0.0, [(5, -7.0, -1.5, math.pi / 2.0, 2.0)])   # it sets off
+    assert not turns.clear                                     # ...and is let through first
+    _turn(turns, 0.0, [(5, 0.0, -1.5, math.pi / 2.0, 5.0)])
+    assert not turns.clear
+    _turn(turns, 0.0, [(5, 9.0, -1.5, math.pi / 2.0, 6.0)])    # out the far side
+    assert turns.clear
+
+
+def test_one_that_sets_off_and_stalls_is_not_waited_for_for_ever():
+    turns = Turns()
+    _turn(turns, 0.3, [(5, -9.0, -1.5, math.pi / 2.0, 0.0)])
+    for _ in range(int(Turns.through / DT) + 2):
+        _turn(turns, 0.0, [(5, -2.0, -1.5, math.pi / 2.0, 0.8)])
+    assert turns.clear
+
+
+def test_one_who_arrives_after_the_car_waits_for_the_car():
+    turns = Turns()
+    _turn(turns, 0.3, [(5, -30.0, -1.5, math.pi / 2.0, 8.0)])  # still on its way
+    _turn(turns, 0.0, [(5, -9.0, -1.5, math.pi / 2.0, 0.0)])   # stops after the car has
+    assert turns.clear
+
+
+def test_a_parked_car_or_one_at_another_junction_is_not_waited_for():
+    turns = Turns()
+    _turn(turns, 0.3, [(5, -20.0, -4.0, math.pi / 2.0, 0.0), (6, 4.5, -30.0, 0.0, 0.0)])
+    assert turns.clear
+
+
+def test_it_does_not_wait_for_ever():
+    turns = Turns()
+    stuck = (5, -9.0, -1.5, math.pi / 2.0, 0.0)
+    _turn(turns, 0.3, [stuck])
+    for _ in range(int(Turns.patience / DT) - 1):
+        assert not turns.clear
+        _turn(turns, 0.0, [stuck])
+    for _ in range(4):
+        _turn(turns, 0.0, [stuck])
+    assert turns.clear

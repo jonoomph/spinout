@@ -104,3 +104,37 @@ def test_the_line_heading_where_each_is_is_measured_for_its_width_across_the_lin
                             np.full((2, 2), np.nan), angles)
     assert angles[0] == pytest.approx(0.0, abs=0.02)
     assert abs(angles[1]) == pytest.approx(bend, abs=0.03)
+
+
+def test_one_that_has_gone_round_the_corner_is_a_street_away_not_off_the_nose(monkeypatch):
+    """How far on the lead is, and how fast, are along the path: round a corner that is not the way the car points."""
+    import math
+    from types import SimpleNamespace
+
+    from src.controllers import follow
+    from src.sim.planner import PlannerPreviewer
+    from src.sim.truth import Known
+
+    # Up z for 12 m, then round to the right and away along x.
+    pts = [(0.0, float(z)) for z in range(0, 7, 2)]
+    pts += [(6.0 - 6.0 * math.cos(a), 6.0 + 6.0 * math.sin(a)) for a in np.linspace(0.0, math.pi / 2.0, 12)[1:]]
+    pts += [(6.0 + float(d), 12.0) for d in range(2, 121, 2)]
+    planner = PlannerPreviewer()
+    planner.set_plan(pts, [{"start_s": 0.0, "end_s": 1e9, "speed_mph": 25.0}])
+    planner._last_projection = (0.0, 0.0, 0.0)
+    env = SimpleNamespace(_planner=planner, car=object())
+    pose = (np.zeros(3), np.array([0.0, 0.0, 1.0]), np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]))
+    monkeypatch.setattr(follow, "mount_pose", lambda car, mount: pose)
+    # A car 30 m down the street the path turns into, driving away at 7 m/s: 12 m ahead of
+    # the nose as the car points, and going nowhere that way.
+    one = np.ones(1)
+    away = Known(uid=one.astype(int), kind=4 * one.astype(int), ahead=12.0 * one, left=-30.0 * one,
+                 centre_ahead=12.0 * one, centre_left=-30.0 * one, speed=0.0 * one, cross=-7.0 * one,
+                 half_len=2.3 * one, half_wid=0.95 * one, heading=math.pi / 2.0 * one, accel=0.0 * one)
+    finder = follow.LeadFinder()
+    monkeypatch.setattr(finder.truth, "look", lambda env: away)
+    lead = finder.find(env, _telemetry(1.0, 5.0), 0.1)
+    assert lead is not None and lead.distance > 35.0
+    assert lead.speed == pytest.approx(7.0, abs=0.3)
+    # ...so pulling away from the stop line is not held back for it.
+    assert follow_accel(lead, 1.0, finder.gains) > 1.5

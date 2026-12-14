@@ -305,6 +305,34 @@ def test_gantries_come_in_more_than_one_shape_and_their_posts_are_solid_and_off_
     assert {1, 2} <= posts_per_gantry
 
 
+def test_nothing_lies_flat_just_behind_the_face_of_an_overhead_sign():
+    """Two flat things a few centimetres apart flicker through each other from a few hundred metres off."""
+    checked = 0
+    for key in INTERCHANGES:
+        world = world_for(*key)
+        steel = np.asarray(world.furniture.signal_static, dtype=float)[:, :3].reshape(-1, 3, 3)
+        for sign in _overhead(world):
+            corners = np.asarray(sign.verts, dtype=float).reshape(-1, 5)[:, :3]
+            right, up = corners[1] - corners[0], corners[2] - corners[0]
+            width, height = np.linalg.norm(right), np.linalg.norm(up)
+            right, up = right / width, up / height
+            normal = np.cross(right, up)
+            rel = steel - np.asarray(sign.position, dtype=float)
+            flat = np.abs(rel @ normal).max(axis=1) < 0.06
+            near = flat & (np.abs(rel @ right).min(axis=1) < 0.5 * width) & (np.abs(rel @ up).min(axis=1) < 0.5 * height)
+            # Points all over the face: none has such a triangle right behind (or in front of) it.
+            u, v = np.meshgrid(np.linspace(-0.46, 0.46, 13) * width, np.linspace(-0.46, 0.46, 9) * height)
+            points = np.column_stack([u.ravel(), v.ravel()])
+            for tri in rel[near]:
+                a, b, c = (np.array([p @ right, p @ up]) for p in tri)
+                cross = lambda o, e: (e[0] - o[0]) * (points[:, 1] - o[1]) - (e[1] - o[1]) * (points[:, 0] - o[0])
+                d0, d1, d2 = cross(a, b), cross(b, c), cross(c, a)
+                inside = ((d0 >= 0) & (d1 >= 0) & (d2 >= 0)) | ((d0 <= 0) & (d1 <= 0) & (d2 <= 0))
+                assert not inside.any(), f"{sign.kind} at {sign.position}: something lies flat against its face"
+            checked += 1
+    assert checked
+
+
 def test_overhead_signs_are_not_posts_to_run_into():
     world = world_for("interchange", 2)
     obstacles = Obstacles.of(world)

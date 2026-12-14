@@ -40,6 +40,14 @@ CROSSING_COS = math.cos(math.radians(35.0))
 NEAR_EGO = 150.0                      # metres within which a collision between others is acted out
 WALK, WAIT, CROSS, STAND, IDLE = 0, 1, 2, 3, 4     # IDLE: stopping a while in the yard
 GRAVITY = 9.81
+EGO = -1                              # the player's car, in a junction's queue
+PULL_OUT_REACH = 26.0                 # metres of its way ahead a driver at a stop sign checks before pulling out
+PULL_OUT_MARGIN = 3.0                 # seconds clear of anything coming that it wants
+TURN_CLEAR = 10.0                     # metres past the line at which the next in the queue may go
+TURN_PATIENCE = 10.0                  # seconds the others wait for whoever's turn it is
+PUSHY = {"calm": 0.15, "normal": 0.30, "chaotic": 0.50}   # the share of drivers who go out of turn
+PUSHY_MARGIN = 0.4                    # seconds clear of anything coming that such a driver settles for
+SIDEWAYS_PER_FORWARD = 0.12   # a vehicle moves sideways at most this share of its forward speed (about 7 degrees off its heading)
 
 
 @dataclass
@@ -190,6 +198,29 @@ class Traffic:
         self._init_walkers(int(walkers) if self.sidewalks is not None else 0)
         self._ego = Ego(np.array([-1e6, 0.0, -1e6]), np.zeros(3), 0.0)
         self._placed_all = False
+        # Stop signs: every line there is (for knowing when the player waits at one),
+        # and at junctions where every road stops, who is waiting in the order they came.
+        lines = [(float(x), float(z), math.sin(float(yaw)), math.cos(float(yaw)), stop.junction, stop.all_way)
+                 for r in range(self.paths.count) for stop in self.paths.stops[r] if stop.kind == "stop_sign"
+                 for x, z, _, yaw in [self.paths.sample(np.array(r), np.array(stop.s))]]
+        self.lines = np.unique(np.round(np.array(lines, dtype=float).reshape(-1, 6), 1), axis=0)
+        # Every stop line of the map, signs and signals: where it is, the way it faces, and what
+        # its light shows (nothing, for a sign).  The map's, not the traffic's: anyone may read it.
+        seen, self.control_lines, self.control_states = set(), [], []
+        for r in range(self.paths.count):
+            for stop in self.paths.stops[r]:
+                x, z, _, yaw = self.paths.sample(np.array(r), np.array(stop.s))
+                row = (round(float(x), 1), round(float(z), 1), round(math.sin(float(yaw)), 2), round(math.cos(float(yaw)), 2))
+                if row not in seen:
+                    seen.add(row)
+                    self.control_lines.append(row)
+                    self.control_states.append(stop.state if stop.kind == "signal" else None)
+        self.control_lines = np.array(self.control_lines, dtype=float).reshape(-1, 4)
+        self.queue: Dict[int, List[int]] = {}
+        self.queue_since: Dict[int, float] = {}
+        self.ego_at_line = (-1, False)                       # the junction whose line the player waits at, if all stop
+        self.ego_still = 0.0                                 # seconds the player's car has stood still
+        self.ego_turn: Optional[Tuple[int, float, float]] = None   # the queue it is in, and the line it joined at
         self.scripted = False                                # people moved by a scenario, not by _walk
 
     # -- what there is --------------------------------------------------------
@@ -238,6 +269,11 @@ class Traffic:
         self.lead_gap, self.lead_v, self.wall, self.v0 = f(1e3), f(), f(1e3), f(10.0)
         self.lead_side, self.oncoming, self.stuck, self.push = f(), np.zeros(n, dtype=bool), f(), f()
         self.stop_wall = f(1e3)
+        self.turn = f()                                       # how fast its road is turning it [rad/s]
+        self.turn_at = np.full(n, -1, dtype=np.int64)         # the all-way stop it is queued at, and
+        self.turn_line = f()                                  # ...where on its route that stop's line is
+        self.at_line = np.zeros(n, dtype=bool)
+        self.pushy = np.zeros(n, dtype=bool)                  # goes when it likes at a stop sign, turn or no turn
         self.next_stop = np.zeros(n, dtype=np.int64)
         self.dwell, self.runs_red = f(-1.0), np.zeros(n, dtype=bool)
         self.glance, self.phantom, self.swerve = f(), f(), f()
@@ -294,6 +330,9 @@ class Traffic:
             self.lat_bias[i] = 0.25 * self.side if m.kind == "motorcycle" and rng.random() < 0.5 else 0.0
         for name, value in values.items():
             t[name][i] = value
+        # Most drivers take their turn at a stop sign; some just go.  (Chance of the driver's own, so
+        # that nothing else about the traffic changes with it.)
+        self.pushy[i] = np.random.default_rng([seed, 7717]).random() < PUSHY.get(self.config.mix, 0.3)
         spec = m.spec
         table = FLEET_PAINTS if m.kind in ("van", "step_van", "box_truck") else CAR_PAINTS
         if m.people:
@@ -342,6 +381,9 @@ class Traffic:
             self.oncoming[i] = False
             self.lead_gap[i] = self.wall[i] = self.stop_wall[i] = 1e3
             self.dwell[i] = -1.0
+            if self.turn_at[i] >= 0:
+                self._leave(int(self.turn_at[i]), i)
+                self.turn_at[i] = -1
             stops = paths.stops[r]
             self.next_stop[i] = next((k for k, stop in enumerate(stops) if stop.s > s + self.half_len[i]), len(stops))
             self.runs_red[i] = rng.random() < self.trait["red_run"][i]
@@ -371,6 +413,7 @@ class Traffic:
             self._perceive(np.arange(self.tick % PERCEIVE_EVERY, self.n, PERCEIVE_EVERY))
             if self.tick % PERCEIVE_EVERY == 0:
                 self._collisions()
+            self._turns(dt)
             self._stops(dt)
             self._drive(dt)
             self._poses()
@@ -512,6 +555,7 @@ class Traffic:
     def _stops(self, dt: float) -> None:
         """Stop signs and signals: the line each vehicle has to stop at, if any."""
         paths, t, rng = self.paths, self.trait, self.rng
+        self.at_line = self.stop_wall < 900.0                 # as of the last step: has a line of its own to stop at
         self.stop_wall[:] = 1e3
         for i in np.where(self.active)[0]:
             stops = paths.stops[self.route[i]]
@@ -537,8 +581,9 @@ class Traffic:
                 if passed:
                     self.events.append({"time": self.time, "kind": "ran_stop_sign", "uid": int(self.uid[i])})
             elif self.dwell[i] >= 0.0:
-                self.dwell[i] -= dt
-                if self.dwell[i] > 0.0:
+                self.dwell[i] = max(self.dwell[i] - dt, 0.0)
+                # Waited long enough: go when it is its turn and nothing is coming.
+                if self.dwell[i] > 0.0 or not self._may_pull_out(i, stop):
                     self.stop_wall[i] = max(gap, 0.0)
                 else:
                     passed = True
@@ -547,10 +592,108 @@ class Traffic:
                 rolling = self.stop_mode[i] == 1
                 if (self.v[i] < 0.4 and gap < 3.0) or (rolling and self.v[i] < t["rolling"][i] and gap < 5.0):
                     self.dwell[i] = 0.0 if rolling else float(rng.uniform(0.6, 2.2))
+                    if stop.all_way and self.turn_at[i] != stop.junction:
+                        self._join(stop.junction, i)
+                        self.turn_at[i], self.turn_line[i] = stop.junction, stop.s
             if passed:
                 self.next_stop[i] = k + 1
                 self.dwell[i] = -1.0
                 self.runs_red[i] = rng.random() < t["red_run"][i]
+
+    # -- whose turn it is ------------------------------------------------------
+
+    def _join(self, junction: int, who: int) -> None:
+        line = self.queue.setdefault(junction, [])
+        if who not in line:
+            line.append(who)
+            if len(line) == 1:
+                self.queue_since[junction] = self.time
+
+    def _leave(self, junction: int, who: int) -> None:
+        line = self.queue.get(junction)
+        if line and who in line:
+            front = line[0] == who
+            line.remove(who)
+            if front:
+                self.queue_since[junction] = self.time
+
+    def _turns(self, dt: float) -> None:
+        """Keep each all-way stop's queue: who has left, whether the player waits at one, and nobody hogging a turn."""
+        ego = self._ego
+        speed = math.hypot(ego.velocity[0], ego.velocity[2])
+        self.ego_still = self.ego_still + dt if speed < 0.3 else 0.0
+        # The player's car is at a stop line when its nose is just short of one it is facing.
+        at, all_way = -1, False
+        if len(self.lines):
+            fx, fz = math.sin(ego.yaw), math.cos(ego.yaw)
+            dx = self.lines[:, 0] - (ego.position[0] + fx * 0.5 * ego.length)
+            dz = self.lines[:, 1] - (ego.position[2] + fz * 0.5 * ego.length)
+            along = dx * self.lines[:, 2] + dz * self.lines[:, 3]
+            across = np.abs(dz * self.lines[:, 2] - dx * self.lines[:, 3])
+            facing = fx * self.lines[:, 2] + fz * self.lines[:, 3] > 0.7
+            near = np.where(facing & (along > -1.5) & (along < 6.0) & (across < 2.5))[0]
+            if len(near) and speed < 1.5:
+                k = int(near[np.argmin(along[near])])
+                at, all_way = int(self.lines[k, 4]), bool(self.lines[k, 5])
+        self.ego_at_line = (at, all_way)
+        if all_way and speed < 0.7 and self.ego_turn is None:
+            self._join(at, EGO)
+            self.ego_turn = (at, float(self.lines[k, 0]), float(self.lines[k, 1]))
+        if self.ego_turn is not None:
+            # Its turn lasts until it is through the junction (or has gone some other way).
+            junction, lx, lz = self.ego_turn
+            if math.hypot(ego.position[0] - lx, ego.position[2] - lz) > TURN_CLEAR + 0.5 * ego.length:
+                self._leave(junction, EGO)
+                self.ego_turn = None
+        for i in np.where(self.turn_at >= 0)[0]:
+            if not self.active[i] or self.s[i] + self.half_len[i] - self.turn_line[i] > TURN_CLEAR or self.s[i] < self.turn_line[i] - 60.0:
+                self._leave(int(self.turn_at[i]), int(i))
+                self.turn_at[i] = -1
+        for junction, line in self.queue.items():
+            if len(line) > 1 and self.time - self.queue_since.get(junction, self.time) > TURN_PATIENCE:
+                line.append(line.pop(0))                     # whoever would not go loses the turn
+                self.queue_since[junction] = self.time
+
+    def _may_pull_out(self, i: int, stop) -> bool:
+        """A driver who has stopped at a stop sign: is it its turn, and is the way clear of anything coming?"""
+        if stop.all_way and not self.pushy[i]:
+            line = self.queue.get(stop.junction)
+            if line and line[0] != i and i in line:
+                return False
+        margin = PUSHY_MARGIN if self.pushy[i] else PULL_OUT_MARGIN
+        t, ego = self.trait, self._ego
+        # Its way through the junction, and when it would be at each point of it.
+        reach = np.arange(2.0, PULL_OUT_REACH, 3.0)
+        px, pz, _, _ = self.paths.sample(np.full(len(reach), self.route[i]), self.s[i] + self.half_len[i] + reach)
+        mine = np.sqrt(2.0 * reach / max(t["accel"][i], 0.5)) + 0.5
+        # Everything else that is moving, as it is going now.  What has a line of its own to stop
+        # at does not count (they take turns, or it goes after); nor does what is on this route.
+        others = np.where(self.active & ~self.at_line & (self.v > 0.3) & (np.arange(self.n) != i)
+                          & ((self.route != self.route[i]) | (np.abs(self.s - self.s[i]) > 60.0)))[0]
+        # Nor does whoever is queued behind it in its own lane.
+        mx, mz = math.sin(self.yaw[i]), math.cos(self.yaw[i])
+        back_x, back_z = self.x[others] - self.x[i], self.z[others] - self.z[i]
+        behind = (back_x * mx + back_z * mz < 0.0) & (np.abs(back_z * mx - back_x * mz) < 2.5)
+        others = others[~behind]
+        ox, oz = self.x[others], self.z[others]
+        odx, odz = np.sin(self.yaw[others]), np.cos(self.yaw[others])
+        ov, ohw = np.maximum(self.v[others], 3.0), self.half_wid[others]
+        e_speed = math.hypot(ego.velocity[0], ego.velocity[2])
+        ego_waits = self.ego_at_line[0] >= 0
+        # The player's car, unless it is waiting at a stop line itself; one stopped in the road is
+        # waited for a while (it has the right of way), then driven round.
+        if not ego_waits and (e_speed > 0.3 or self.ego_still < 5.0):
+            ox, oz = np.append(ox, ego.position[0]), np.append(oz, ego.position[2])
+            odx, odz = np.append(odx, math.sin(ego.yaw)), np.append(odz, math.cos(ego.yaw))
+            ov, ohw = np.append(ov, max(e_speed, 4.0)), np.append(ohw, 0.5 * ego.width)
+        if not len(ox):
+            return True
+        rel_x, rel_z = px[None, :] - ox[:, None], pz[None, :] - oz[:, None]
+        along = rel_x * odx[:, None] + rel_z * odz[:, None]
+        across = np.abs(rel_z * odx[:, None] - rel_x * odz[:, None])
+        theirs = along / ov[:, None]
+        coming = (along > -2.0) & (across < ohw[:, None] + self.half_wid[i] + 0.8) & (theirs < mine[None, :] + margin)
+        return not bool(coming.any())
 
     def _drive(self, dt: float) -> None:
         t, paths = self.trait, self.paths
@@ -597,8 +740,10 @@ class Traffic:
         target = self.lat_bias + drift * np.clip(v / 4.0, 0.0, 1.0) + self.swerve
         # After a crash it eases towards the kerb while it is still rolling.
         target = np.where(self.crashed > 0.0, self.pull, target)
-        rate = np.where(self.crashed > 0.0, np.minimum(1.2, 0.3 * v), 1.6) * dt
-        self.lat = self.lat + np.clip(target - self.lat, -rate, rate)
+        # Sideways only as fast as it is rolling forward allows: a car that is standing cannot slide.
+        rate = np.minimum(np.where(self.crashed > 0.0, 1.2, 1.6), SIDEWAYS_PER_FORWARD * self.v) * dt
+        moved = np.clip(target - self.lat, -rate, rate)
+        self.lat = self.lat + moved
 
         # Stuck with nothing to wait for (each waiting on the other): out of the player's
         # sight start again somewhere else, in sight edge through.
@@ -631,6 +776,9 @@ class Traffic:
         run = np.maximum(np.hypot(paths.x[ahead] - paths.x[behind], paths.z[ahead] - paths.z[behind]), 0.5)
         self.pitch = -np.arctan2(paths.y[ahead] - paths.y[behind], run)
         self.roll = paths.roll[i]
+        # The bend it is on, from the way its path points a little ahead and a little behind.
+        bend = (paths.sample(self.route, self.s + 3.0)[3] - paths.sample(self.route, self.s - 3.0)[3] + math.pi) % (2.0 * math.pi) - math.pi
+        self.turn = np.where(self.active, self.v * bend / 6.0, 0.0)
         # A long vehicle on a bend is a chord of it.  Stood square on the lane at
         # its middle, a truck's corners swing a wheel's width over the line; laid
         # from its front to its back, its middle cuts as far the other way.  So
@@ -1026,6 +1174,7 @@ class Traffic:
             "vx": [self.vx[on], self.vx[index], self.wvx], "vz": [self.vz[on], self.vz[index], self.wvz],
             "klass": [self.klass[on], np.full(len(index), VEHICLE), self.wklass],
             "uid": [self.uid[on], self.uid[index], self.wuid],
+            "turn": [self.turn[on], self.turn[index], np.zeros(self.wn)],
         }
         return {name: np.concatenate(parts) for name, parts in cols.items()}
 

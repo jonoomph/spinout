@@ -28,7 +28,10 @@ def compute_mvp(width, height, camera_pos, camera_right, camera_forward, camera_
 
     fov_rad = math.radians(fov_deg)
     aspect = width / height
-    near, far = 0.1, 200.0
+    # As far as anything can be seen through the clearest air (the haze takes the rest): a
+    # nearer far plane cut the bottoms off distant towers, whose tops, seen from a camera
+    # looking a little down, are nearer along the view than their feet.
+    near, far = 0.1, 4000.0
     proj = np.zeros((4,4), dtype='f4')
     proj[0,0] = 1 / (aspect * math.tan(fov_rad / 2))
     proj[1,1] = 1 / math.tan(fov_rad / 2)

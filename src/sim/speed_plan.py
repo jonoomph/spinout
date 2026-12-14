@@ -384,6 +384,10 @@ class PlanStatus:
 
 
 class SpeedPlanner:
+    #: ``may_go(stop)``: whether it is the car's turn at a stop sign it has waited at (left out: always).
+    #: The driver decides, from what it sees (``src.controllers.hazards.Turns``).
+    may_go: Optional[Callable[["StopPoint"], bool]] = None
+
     """Keeps a :class:`SpeedProfile` current as the car drives the route."""
 
     # A stop counts as made when the car is this close to it and this slow.
@@ -510,7 +514,8 @@ class SpeedPlanner:
             if p.kind == "signal":
                 # ``_active_stops`` drops a green signal; this one is not green.
                 continue
-            if waited >= p.dwell:
+            # At a stop where every road stops, whoever got there first goes first.
+            if waited >= p.dwell and (self.may_go is None or self.may_go(p)):
                 p.cleared = True
                 released = True
         return released

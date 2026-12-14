@@ -188,6 +188,12 @@ def test_red_lights_and_stop_signs_are_obeyed_by_those_who_obey_them(town):
     passed = []
 
     def note(k):
+        # (Whoever has since joined the road obeys too.)
+        traffic.stop_mode[:] = 0
+        traffic.trait["red_run"][:] = 0.0
+        joined = traffic.uid != note.uid
+        traffic.runs_red[joined] = False
+        note.uid = traffic.uid.copy()
         if k * DT < 8.0:                # those too close to stop when it changed have gone through
             return
         for i in np.where(traffic.active)[0]:
@@ -196,6 +202,7 @@ def test_red_lights_and_stop_signs_are_obeyed_by_those_who_obey_them(town):
             if n < len(stops) and stops[n].kind == "signal":
                 passed.append(traffic.s[i] + traffic.half_len[i] - stops[n].s)
 
+    note.uid = traffic.uid.copy()
     run(traffic, 45.0, far_away(), note)
     assert passed and max(passed) < 1.0
     assert not [e for e in traffic.events if e["kind"] in ("ran_red_light", "ran_stop_sign")]
@@ -280,3 +287,143 @@ def test_instances_are_only_what_is_near(town):
     assert all(r.shape[1] == INSTANCE_FLOATS for r in everything.values())
     assert len(view.velocity) == count(everything) + 1          # slot 0 is the still world
     assert set(np.unique(view.kinds[1:])) <= {VEHICLE, PERSON, CYCLIST}
+
+
+# -- stop signs: no sliding, looking before pulling out, taking turns ------------
+
+
+def test_a_standing_vehicle_does_not_slide_sideways(town):
+    """A vehicle moves across its lane only as it rolls forward (they used to slide while stopped)."""
+    traffic = Traffic(town, TrafficConfig(density=0.9, walkers=0, mix="chaotic"), seed=3)
+    run(traffic, 1.0, far_away())
+    worst = []
+
+    def note(k):
+        before = note.lat
+        note.lat = traffic.lat.copy()
+        ok = traffic.active & (traffic.crashed <= 0.0) & (note.route == traffic.route)
+        note.route = traffic.route.copy()
+        allowed = 0.30 * traffic.v * DT + 1e-9
+        worst.append(float(np.max(np.where(ok, np.abs(traffic.lat - before) - allowed, 0.0))))
+
+    note.lat, note.route = traffic.lat.copy(), traffic.route.copy()
+    run(traffic, 60.0, far_away(), note)
+    assert max(worst) < 1e-6
+
+
+def _waiting_at_a_stop_sign(traffic: Traffic, all_way: bool) -> int:
+    """Run until some driver has stopped at a stop sign and waited its wait out; all else is cleared away."""
+    traffic.stop_mode[:] = 0
+    for k in range(int(200.0 / DT)):
+        traffic.step(DT, k * DT, far_away())
+        for i in np.where(traffic.active & (traffic.dwell >= 0.0) & (traffic.v < 0.2))[0]:
+            stops = traffic.paths.stops[traffic.route[i]]
+            stop = stops[int(traffic.next_stop[i])]
+            if stop.kind == "stop_sign" and stop.all_way == all_way and traffic.paths.length[traffic.route[i]] - traffic.s[i] > 40.0:
+                traffic.active[np.arange(traffic.n) != i] = False
+                traffic.dwell[i] = 0.0
+                return int(i)
+    raise AssertionError("nobody stopped at such a stop sign")
+
+
+def _crossing(traffic: Traffic, i: int, metres: float, speed: float, coming: bool = True) -> Ego:
+    """The player's car ``metres`` to one side of where ``i`` will be 8 m on, driving across its way."""
+    x, z, y, yaw = (float(v[0]) for v in traffic.paths.sample(traffic.route[[i]], traffic.s[[i]] + traffic.half_len[[i]] + 8.0))
+    side = np.array([math.cos(yaw), 0.0, -math.sin(yaw)])
+    heading = -side if coming else side
+    return Ego(np.array([x, y, z]) + side * metres, heading * speed, math.atan2(heading[0], heading[2]))
+
+
+def test_a_driver_at_a_stop_sign_waits_for_what_is_coming(crossroad):
+    traffic = Traffic(crossroad, TrafficConfig(vehicles=24, walkers=0, mix="calm"), seed=5)
+    i = _waiting_at_a_stop_sign(traffic, all_way=False)
+    stop = traffic.paths.stops[traffic.route[i]][int(traffic.next_stop[i])]
+    traffic.pushy[i] = False
+    traffic._ego = far_away()
+    assert traffic._may_pull_out(i, stop)
+    traffic._ego = _crossing(traffic, i, 45.0, 11.0)                    # four seconds off, coming at speed
+    assert not traffic._may_pull_out(i, stop)
+    traffic._ego = _crossing(traffic, i, 12.0, 1.0)                     # close and creeping forward: still its road
+    assert not traffic._may_pull_out(i, stop)
+    traffic._ego = _crossing(traffic, i, 45.0, 11.0, coming=False)      # going away
+    assert traffic._may_pull_out(i, stop)
+    traffic._ego = _crossing(traffic, i, 300.0, 11.0)                   # a long way off
+    assert traffic._may_pull_out(i, stop)
+    # One stopped in the road is waited for, but not for ever.
+    traffic._ego, traffic.ego_still = _crossing(traffic, i, 12.0, 0.0), 1.0
+    assert not traffic._may_pull_out(i, stop)
+    traffic.ego_still = 8.0
+    assert traffic._may_pull_out(i, stop)
+    # The pushy sort go for a gap the others would not.
+    traffic._ego = _crossing(traffic, i, 60.0, 11.0)
+    assert not traffic._may_pull_out(i, stop)
+    traffic.pushy[i] = True
+    assert traffic._may_pull_out(i, stop)
+
+
+@pytest.fixture(scope="module")
+def all_way_world():
+    """A world with a junction where every road stops."""
+    for seed in range(12):
+        world = build_world(np.random.default_rng(seed), template="crossroad")
+        if any(j.control == "all_way" for j in world.network.junctions.values()):
+            return world
+    raise AssertionError("no world with an all-way stop")
+
+
+def test_drivers_take_turns_where_every_road_stops(all_way_world):
+    world = all_way_world
+    traffic = Traffic(world, TrafficConfig(density=1.0, walkers=0, mix="calm"), seed=2)
+    run(traffic, 0.1, far_away())
+    traffic.stop_mode[:] = 0
+    traffic.pushy[:] = False
+    went, out_of_turn = [0], [0]
+    before = traffic.next_stop.copy()
+
+    def note(k):
+        for i in np.where(traffic.active & (traffic.next_stop == before + 1) & (traffic.turn_at >= 0))[0]:
+            went[0] += 1
+            line = traffic.queue.get(int(traffic.turn_at[i]), [])
+            out_of_turn[0] += bool(line) and line[0] != i
+        before[:] = traffic.next_stop
+        traffic.stop_mode[:] = 0                        # (whoever has since joined the road takes turns too)
+        traffic.pushy[:] = False
+
+    run(traffic, 240.0, far_away(), note)
+    assert went[0] >= 5 and out_of_turn[0] == 0
+    # ...and the junction keeps flowing: nobody is left waiting for a turn that never comes.
+    assert all(len(line) <= 4 for line in traffic.queue.values())
+
+
+def test_the_player_gets_a_turn_and_waits_for_one(all_way_world):
+    world = all_way_world
+    traffic = Traffic(world, TrafficConfig(density=1.0, walkers=0, mix="calm"), seed=2)
+    i = _waiting_at_a_stop_sign(traffic, all_way=True)
+    traffic.pushy[i] = False
+    junction = int(traffic.turn_at[i])
+    stop = traffic.paths.stops[traffic.route[i]][int(traffic.next_stop[i])]
+    assert traffic.queue[junction] == [i]
+    # The player stops at another line of the same junction: second in the queue.
+    line = next(row for row in traffic.lines if int(row[4]) == junction
+                and math.hypot(row[0] - traffic.x[i], row[1] - traffic.z[i]) > 6.0)
+    back = 0.5 * 4.6 + 1.0
+    ego = Ego(np.array([line[0] - line[2] * back, 0.0, line[1] - line[3] * back]), np.zeros(3), math.atan2(line[2], line[3]))
+    traffic._ego = ego
+    traffic._turns(DT)
+    assert traffic.queue[junction] == [i, -1]
+    assert traffic._may_pull_out(i, stop)
+    # Had the player been there first, the driver would wait for it.
+    traffic.queue[junction] = [-1, i]
+    assert not traffic._may_pull_out(i, stop)
+    traffic.pushy[i] = True
+    assert traffic._may_pull_out(i, stop)               # ...unless it is the sort that just goes
+
+
+def test_most_drivers_take_turns_and_some_do_not(town):
+    shares = {}
+    for mix in ("calm", "normal", "chaotic"):
+        traffic = Traffic(town, TrafficConfig(vehicles=60, walkers=0, mix=mix), seed=1)
+        run(traffic, 0.1, far_away())                   # drivers are chosen as their vehicles are put on the road
+        shares[mix] = float(traffic.pushy.mean())
+    assert shares["calm"] < shares["normal"] < shares["chaotic"]
+    assert 0.15 < shares["normal"] < 0.45

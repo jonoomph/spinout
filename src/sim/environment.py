@@ -82,6 +82,8 @@ SURFACES = list(product(WEATHER_MODIFIERS, TERRAIN_TYPES))
 # The car's headlights come on by themselves once the sun is this weak (about 13 degrees up).
 HEADLIGHTS_ON_BELOW = 0.12
 HEADLIGHT_RANGE_M = 42.0
+# How far towards the eye each layer on the road is drawn, so that they never fight (deck: 2).
+MARKS_RANK, LINES_RANK = 2.5, 3
 SKY_URBAN = {"town": 0.9, "interchange": 0.4, "crossroad": 0.15, "country": 0.03}
 CAMERA_NAMES = ("Follow far", "Follow near", "Windscreen", "Free camera")
 
@@ -1293,9 +1295,9 @@ class Environment:
         if lead is not None and getattr(self._controller, "following", False):
             what = {5: "person", 6: "cyclist"}.get(lead.kind, "vehicle")
             parts.append(f"following {what} {lead.distance:.0f} m ahead at {max(lead.speed, 0.0) * 2.23694:.0f} mph")
-        evader = getattr(self._controller, "evader", None) if self._controller_following_last_step else None
-        if evader is not None and evader.reason:
-            parts.append(evader.reason)
+        decider = getattr(self._controller, "decider", None) if self._controller_following_last_step else None
+        if decider is not None and decider.reason:
+            parts.append(decider.reason)
         route = self.world.route if getattr(self, "world", None) is not None else None
         projection = planner._last_projection
         if route is not None and projection is not None:
@@ -1795,7 +1797,16 @@ class Environment:
             if layer:
                 vao, _vbo, noise = layer
                 ctx.polygon_offset = (-1.0 * depth_rank, -2.0 * depth_rank)
+                # Marks lie on one another at one height (a sealed crack across a relaid lane):
+                # they are painted in the order they were built, each over the last, and leave no
+                # depth of their own to fight over.  The road under them has; so has what stands on it.
+                painted = name == "marks" and scene.mode != 0
+                target = ctx.fbo
+                if painted:
+                    target.depth_mask = False
                 scene.render_terrain(vao, mvp, noise)
+                if painted:
+                    target.depth_mask = True
 
         # Road layers lie only millimetres above the terrain (and each other),
         # closer than the depth buffer can resolve at distance.  Each layer is
@@ -1811,11 +1822,11 @@ class Environment:
                 draw_layer(name, depth_rank)
             ctx.polygon_offset = (0.0, 0.0)
             scene.render_terrain(self.t_vao, mvp, scene.road_noise)
-            draw_layer("marks", 2.5)
-            draw_layer("lines", 3)
+            draw_layer("marks", MARKS_RANK)
+            draw_layer("lines", LINES_RANK)
         else:
             scene.render_terrain(self.t_vao, mvp, scene.road_noise)
-            for name, depth_rank in (("skirt", 1), ("deck", 2), ("relief", 2), ("marks", 2.5), ("lines", 3)):
+            for name, depth_rank in (("skirt", 1), ("deck", 2), ("relief", 2), ("marks", MARKS_RANK), ("lines", LINES_RANK)):
                 draw_layer(name, depth_rank)
         # The green guide is the live driving line: it starts under the car and
         # blends back onto the road line.

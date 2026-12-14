@@ -35,6 +35,11 @@ GANTRY_STEEL = (0.50, 0.52, 0.54, 1.0)
 GANTRY_DARK = (0.30, 0.31, 0.33, 1.0)
 GANTRY_CLEAR = 5.5        # m from the road to the bottom of an overhead sign
 GANTRY_POST_OUT = 1.9     # m from the edge of the shoulder to a gantry's post
+# A sign hangs clear of its beam.  Two flat things a couple of centimetres apart cannot be told
+# apart from a few hundred metres off, and flicker through each other: nothing lies flat within
+# PANEL_BOX of the back of a sign's face.
+PANEL_OUT = 0.26          # m from the face of the beam to the face of the sign
+PANEL_BOX = 0.09          # m, how deep the box behind the face is
 GANTRY_SPACING = (380.0, 640.0)   # m between gantries along a freeway
 GANTRY_EXIT_AHEAD = 265.0  # m before an exit that its overhead sign hangs
 GANTRY_MIN_LANES = 4
@@ -136,21 +141,26 @@ def _rotation(axis, degrees: float) -> np.ndarray:
     return np.eye(3) + s * k + (1.0 - c) * (k @ k)
 
 
-def _beam(p, q, thick: float, colour, deep: Optional[float] = None) -> np.ndarray:
-    """A square bar from ``p`` to ``q``: lit triangles, ``thick`` up and ``deep`` (the same if left out) across."""
+def _beam(p, q, thick: float, colour, deep: Optional[float] = None, side=None, open_face: bool = False) -> np.ndarray:
+    """A square bar from ``p`` to ``q``: lit triangles, ``thick`` up and ``deep`` (the same if left out) across.
+
+    ``side`` is the way "across" points (level and square to the bar if left out); with ``open_face``
+    the long face on the far side from it is left off, for something else to close.
+    """
     from .streetscape import _quad
 
     p, q = np.asarray(p, dtype=float), np.asarray(q, dtype=float)
     along = q - p
     along /= max(np.linalg.norm(along), 1e-9)
-    side = np.cross(along, [0.0, 1.0, 0.0])
+    side = np.cross(along, [0.0, 1.0, 0.0]) if side is None else np.asarray(side, dtype=float)
     if np.linalg.norm(side) < 1e-6:
         side = np.array([1.0, 0.0, 0.0])
     side /= np.linalg.norm(side)
     rise = np.cross(side, along)
     hu, hs = 0.5 * thick * rise, 0.5 * (thick if deep is None else deep) * side
     ring = [-hu - hs, -hu + hs, hu + hs, hu - hs]
-    parts = [_quad(p + ring[i], q + ring[i], q + ring[(i + 1) % 4], p + ring[(i + 1) % 4], colour) for i in range(4)]
+    parts = [_quad(p + ring[i], q + ring[i], q + ring[(i + 1) % 4], p + ring[(i + 1) % 4], colour)
+             for i in range(3 if open_face else 4)]
     parts += [_quad(*(e + r for r in ring), colour) for e in (p, q)]
     return np.vstack(parts)
 
@@ -219,8 +229,8 @@ class _Gantry:
         width, height = signs.sign_size_m(kind, seed, name)
         travel = self.along * direction
         middle = GANTRY_CLEAR + 0.5 * height
-        # On the face of the beam that traffic comes towards.
-        out = -direction * (0.5 * depth + 0.10)
+        # In front of the face of the beam that traffic comes towards.
+        out = -direction * (0.5 * depth + PANEL_OUT)
         centre = self.at(offset, middle, out)
         right = np.array([travel[1], 0.0, -travel[0]])
         up = np.array([0.0, 1.0, 0.0])
@@ -232,13 +242,19 @@ class _Gantry:
             dtype="f4",
         )
         placer.signs.append(Sign(kind, int(seed), text, tuple(centre), verts, (width, height), overhead=True))
-        # Its back, and the uprights that hold it to the beam.
-        back = centre + np.array([travel[0], 0.0, travel[1]]) * 0.045
-        self.parts.append(_beam(back - right * hw, back + right * hw, height, GANTRY_DARK, deep=0.05))
+        # Its back is a shallow box that the face closes, and uprights hold that to the beam: they
+        # run from inside the beam to just inside the back of the box.
+        onward = np.array([travel[0], 0.0, travel[1]])
+        back = centre + onward * (0.5 * PANEL_BOX)
+        self.parts.append(_beam(back - right * hw, back + right * hw, height, GANTRY_DARK, deep=PANEL_BOX,
+                                side=onward, open_face=True))
+        reach = PANEL_OUT - PANEL_BOX + 0.03
+        held = -direction * (0.5 * depth + 0.5 * reach - 0.02)
         for side in (-0.7, 0.7):
             x = offset - direction * side * hw
-            self.parts.append(_beam(self.at(x, min(GANTRY_CLEAR + 0.15, beam_low), out * 0.5),
-                                    self.at(x, max(GANTRY_CLEAR + height - 0.15, beam_high), out * 0.5), 0.09, GANTRY_STEEL))
+            self.parts.append(_beam(self.at(x, min(GANTRY_CLEAR + 0.15, beam_low), held),
+                                    self.at(x, max(GANTRY_CLEAR + height - 0.15, beam_high), held), 0.09, GANTRY_STEEL,
+                                    deep=reach, side=onward))
 
 
 def _gantry_panels(gantry: _Gantry, spec, convention: Convention, direction: int, rng, exit_side: Optional[float],

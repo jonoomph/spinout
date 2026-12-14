@@ -216,6 +216,9 @@ def headless(drive_dir: Path, end_frame: int, rewind: float, after: float, out: 
     _offscreen()
     pygame.init()
     if shots:
+        # As the game asks for: left to itself a window has 16 bits of depth, and its pictures
+        # show flat things flickering through each other that the game does not.
+        pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, 24)
         pygame.display.set_mode((960, 540), pygame.OPENGL | pygame.DOUBLEBUF)
     rp = Replayer(drive_dir, render=shots)
     rp.start()

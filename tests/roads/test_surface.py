@@ -182,3 +182,26 @@ def test_bump_lifts_the_tyre_before_the_axle_reaches_it():
     x, y, z = surface.point_at(100.0 - 0.53, 0.0)
     assert terrain.get_height(x, z) == pytest.approx(y, abs=1e-9)
     assert terrain.get_contact_height(x, z, 0.0, 10.0, 0.33) > y + 0.02
+
+
+def test_a_sunken_stretch_of_road_is_not_coloured_like_the_inside_of_a_pothole():
+    """Only a hole broken through the surface shows the dark base; a dip from kerb to kerb is still asphalt."""
+    from src.sim.roads.build import _relief_cell_vertices
+
+    hole = {"kind": "pothole", "s": 80.0, "offset": 1.0, "length": 0.9, "width": 0.8, "height": -0.06,
+            "edge": 0.3, "rough": 0.3, "phase": 1.0}
+    dip = {"kind": "ridge", "s": 120.0, "offset": 0.0, "length": 1.2, "width": 60.0, "height": -0.04, "edge": 1.0}
+    terrain, _ = _straight_road([hole, dip])
+    surface = terrain.road_surface
+    road = (0.5, 0.5, 0.5, 1.0)
+
+    def colours(s: float, offset: float) -> np.ndarray:
+        corners = [(0.0, 0.0, 0.0), (0.0, 0.0, 2.0), (2.0, 0.0, 0.0), (2.0, 0.0, 2.0)]
+        along = np.array([1.0, 0.0])
+        verts = _relief_cell_vertices(surface, corners, (s - 1.0, s + 1.0), (offset - 1.0, offset + 1.0), along, along, 0.1, road)
+        return verts[:, 3:6]
+
+    assert colours(80.0, 1.0).min() < 0.25           # the floor of the hole
+    assert colours(120.0, 0.0).min() == pytest.approx(0.5, abs=1e-6)
+    _, _, broken = surface.feature_heights(np.array([80.0, 120.0]), np.array([1.0, 0.0]), holes=True)
+    assert broken[0] == pytest.approx(0.06, abs=1e-6) and broken[1] == 0.0

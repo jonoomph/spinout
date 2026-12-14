@@ -481,3 +481,23 @@ def test_the_clipboard_takes_text():
     except pygame.error:
         pytest.skip("no display")
     assert copy_text("535528") in (True, False)          # never raises, wherever it runs
+
+
+def test_a_long_note_on_the_pause_card_is_wrapped_not_run_off_the_screen():
+    import pygame
+
+    from src.sim.pause import draw_pause
+
+    pygame.font.init()
+    long = "Distant buildings are very distracting when half drawn, should we draw all buildings for a world? " * 2
+    short = pygame.Surface((1280, 800), pygame.SRCALPHA)
+    one = draw_pause(short, [("Note", "a wide turn"), ("Seed", "123456")], title="Mark 3")
+    surf = pygame.Surface((1280, 800), pygame.SRCALPHA)
+    rows = draw_pause(surf, [("Note", long.strip()), ("Seed", "123456")], title="Mark 3")
+    # The row is on the screen, with room either side, and taller for its extra lines.
+    assert 0 < rows["Note"].left and rows["Note"].right < 1280
+    assert rows["Note"].height > 2 * one["Note"].height
+    assert rows["Seed"].top >= rows["Note"].bottom
+    # One unbroken word longer than a line is cut too.
+    rows = draw_pause(surf, [("Note", "x" * 200)], title="Mark 3")
+    assert rows["Note"].right < 1280 and rows["Note"].height > one["Note"].height

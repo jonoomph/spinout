@@ -61,12 +61,12 @@ class PlannerPreviewer:
         # Nothing sets it now: room made for oncoming traffic and people is a
         # bend from the car (``room``), as everything else is.
         self.line_shift: float = 0.0
-        #: The line eased over to make room (``src.controllers.avoid``).
+        #: Not set by the built-in driver now (it eases the line with ``nudge``); kept for others.
         self.room: Nudge | None = None
         # A move into the next lane and back (to pass a slow car), laid along
         # the road: set by a controller (see controllers/overtake.py).
         self.lane_move: LaneMove | None = None
-        #: The line eased round something in the way (``src.controllers.around``).
+        #: The line eased over to keep clear of something (``src.controllers.hazards``).
         self.nudge: Nudge | None = None
         self.comfort = ComfortLimits()
         self.speed = SpeedPlanner(self.comfort)

@@ -495,6 +495,9 @@ class RoadSurface:
         )
         outer_extent = self._max_offset + cfg.SKIRT_SAMPLE_SPACING
         self.search_radius = max(self.search_radius, outer_extent + 0.5)
+        if self._flares:
+            # A junction's paved corner reaches further from the road than its verge does.
+            self.search_radius = max(self.search_radius, self.half_road + max(f[2] for f in self._flares) + 0.5)
         self._query_radius = self.search_radius + 0.5
         self._outer_extent = outer_extent
         self._outer_limit = outer_extent + 0.5
@@ -783,19 +786,22 @@ class RoadSurface:
             total += height if q >= 1.0 else height * q * q * (3.0 - 2.0 * q)
         return total
 
-    def feature_heights(self, s: np.ndarray, offset: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def feature_heights(self, s: np.ndarray, offset: np.ndarray, holes: bool = False):
         """Array form of the feature height, for building the mesh.
 
         Returns ``(height, depth)`` where ``depth`` is 0 on untouched road and
-        1 at the full depth (or height) of a feature.
+        1 at the full depth (or height) of a feature.  With ``holes``, a third
+        array: how far down the surface is broken through (a pothole, with its
+        ragged rim; not a place where the whole road has merely sunk a little).
         """
 
         s = np.asarray(s, dtype=float)
         offset = np.asarray(offset, dtype=float)
         total = np.zeros(s.shape, dtype=float)
         depth = np.zeros(s.shape, dtype=float)
+        broken = np.zeros(s.shape, dtype=float)
         if not self._bins or s.size == 0:
-            return total, depth
+            return (total, depth, broken) if holes else (total, depth)
         lo = int(math.floor(float(s.min()) / cfg.FEATURE_BIN))
         hi = int(math.floor(float(s.max()) / cfg.FEATURE_BIN))
         entries = {e for key in range(lo, hi + 1) for e in self._bins.get(key, ())}
@@ -820,8 +826,10 @@ class RoadSurface:
             w = q * q * (3.0 - 2.0 * q)
             total += height * w
             depth = np.maximum(depth, w)
+            if rough > 0.0 and height < 0.0:
+                broken += -height * w
         fade = np.clip(1.0 - (np.abs(offset) - self.half_road) / 0.5, 0.0, 1.0)
-        return total * fade, depth * fade
+        return (total * fade, depth * fade, broken * fade) if holes else (total * fade, depth * fade)
 
     def _feature_fade(self, offset: float) -> float:
         """Features cover the lanes and fade out across the first of the shoulder."""
@@ -934,13 +942,15 @@ class RoadSurface:
         span = self._span[j]
         if span == 1 and reach > self._deck_limit:
             return None  # off the side of a bridge
-        if self._outer_extent > 0.0 and reach > self._outer_limit:
-            if span != 2:
-                return None
-            # In a tunnel the floor carries on to the wall.
-            offset = self._outer_limit if offset > 0.0 else -self._outer_limit
-        height = self._surface(j, t, offset)
         s = self._s[j] + (self._s[j + 1] - self._s[j]) * t
+        if self._outer_extent > 0.0 and reach > self._outer_limit:
+            if span == 2:
+                # In a tunnel the floor carries on to the wall.
+                offset = self._outer_limit if offset > 0.0 else -self._outer_limit
+            elif not (self._flares and reach <= self.half_road + self.flare_extra(s)):
+                # (A junction's paved corner reaches further out than the road's own verge.)
+                return None
+        height = self._surface(j, t, offset)
         if self._conform:
             height = self._conformed(s, x, z, height)
         on_deck = reach <= self.half_road or (
@@ -1049,7 +1059,7 @@ def _relief_cell_vertices(
     pos = (1 - u) * (1 - v) * a + (1 - u) * v * b + u * (1 - v) * c + u * v * d
     s_grid = np.broadcast_to(s0 + (s1 - s0) * u[..., 0], (nu + 1, nv + 1))
     o_grid = np.broadcast_to(o0 + (o1 - o0) * v[..., 0], (nu + 1, nv + 1))
-    height, depth = surface.feature_heights(s_grid, o_grid)
+    height, depth, broken = surface.feature_heights(s_grid, o_grid, holes=True)
     pos = pos.copy()
     pos[..., 1] += height
 
@@ -1075,7 +1085,9 @@ def _relief_cell_vertices(
     base = np.asarray(base_col[:3], dtype=float)
     # The broken edge is already dark a centimetre down, so the walls read as
     # exposed base rather than as bright asphalt.
-    hole = np.clip(-height / cfg.POTHOLE_TINT_DEPTH, 0.0, 1.0)
+    # (Where the whole road has sunk a few centimetres nothing is broken, and nothing shows:
+    # tinted, that is a dark stripe from kerb to kerb.)
+    hole = np.clip(broken / cfg.POTHOLE_TINT_DEPTH, 0.0, 1.0)
     swell = np.where(height > 0.0, depth, 0.0)
     tint = np.array(cfg.POTHOLE_FLOOR_TINT, dtype=float)
     rgb = base[None, None, :] * (1.0 - hole[..., None] * (1.0 - tint[None, None, :]))

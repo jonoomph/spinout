@@ -954,6 +954,22 @@ vec3 stars(vec3 d, float amount, float show) {
     return tint * smoothstep(size, size * 0.3, r) * (0.38 + 0.90 * mag) * twinkle * show;
 }
 
+// Clouds: flat layers of drifting noise far overhead, a few octaves of 2D
+// value noise for a pixel of sky and nothing else.
+float cloudHash(vec2 p) {
+    p = fract(p * vec2(0.1031, 0.1030));
+    p += dot(p, p.yx + 33.33);
+    return fract((p.x + p.y) * p.x);
+}
+
+float cloudNoise(vec2 x) {
+    vec2 i = floor(x);
+    vec2 f = fract(x);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(cloudHash(i), cloudHash(i + vec2(1, 0)), f.x),
+               mix(cloudHash(i + vec2(0, 1)), cloudHash(i + vec2(1, 1)), f.x), f.y);
+}
+
 vec3 getSkyColor(vec3 d, float deck) {
     float sunDot = dot(d, light_dir);
     float moonDot = dot(d, -light_dir);  // moon opposite sun
@@ -1000,40 +1016,35 @@ vec3 getSkyColor(vec3 d, float deck) {
     float dark = nightFac + twilightFac * smoothstep(0.0, -0.25, sunHeight);
     if (dark > 0.01) {
         // The moon, at its phase, and the stars it and the town's glow leave to see.
+        // The moon: a small sharp disc, lit on one side as its phase has it
+        // (its dark side is only sky), with its seas faintly marked, and a
+        // little glow round it.
         float moonNear = max(moonDot, 0.0);
-        if (moon_phase > 0.01 && moonDot > 0.99) {
+        float onMoon = 0.0;
+        if (moon_phase > 0.01 && moonDot > 0.999) {
             vec3 m = -light_dir;
-            vec3 across = normalize(cross(vec3(0.0, 1.0, 0.0), m));
-            vec2 q = vec2(dot(d, across), dot(d, cross(m, across))) / 0.0975;
-            float disc = smoothstep(0.994, 0.9955, moonDot);
-            float lit = smoothstep(-0.10, 0.10, q.x - (1.0 - 2.0 * moon_phase) * sqrt(max(1.0 - q.y * q.y, 0.0)));
-            color = mix(color, vec3(0.80, 0.80, 0.70) * 0.6 * (0.04 + 0.96 * lit), disc * dark);
+            float lean = 0.6 + seed;                              // which way the crescent tips
+            vec3 flat_x = normalize(cross(vec3(0.0, 1.0, 0.0), m));
+            vec3 flat_y = cross(m, flat_x);
+            vec3 across = flat_x * cos(lean) + flat_y * sin(lean);
+            vec2 q = vec2(dot(d, across), dot(d, cross(m, across))) / 0.0215;   // 1 at the rim: 1.2 degrees
+            float r = length(q);
+            float edge = 1.5 * fwidth(r) + 0.01;
+            onMoon = 1.0 - smoothstep(1.0 - edge, 1.0, r);
+            float lit = smoothstep(-edge, edge, q.x - (1.0 - 2.0 * moon_phase) * sqrt(max(1.0 - q.y * q.y, 0.0)));
+            float seas = 0.80 + 0.20 * smoothstep(0.35, 0.65, cloudNoise(q * 1.7 + seed * 7.0));
+            vec3 face = vec3(0.92, 0.90, 0.82) * seas * (1.0 - 0.25 * r * r);
+            color = mix(color, face, onMoon * lit * dark);
         }
-        color += vec3(0.5, 0.55, 0.65) * 0.05 * moon_phase * pow(moonNear, 90.0) * dark;
-        float show = dark * (1.0 - 0.75 * sky_glow * pow(1.0 - height, 3.0));
-        if (star_amount > 0.005 && moonDot < 0.994) {
+        color += vec3(0.5, 0.55, 0.65) * 0.035 * moon_phase * pow(moonNear, 400.0) * dark;
+        float show = dark * (1.0 - 0.75 * sky_glow * pow(1.0 - height, 3.0)) * (1.0 - onMoon);
+        if (star_amount > 0.005) {
             color += stars(d, star_amount * (1.0 - 0.35 * moon_phase), show);
             float band = exp(-18.0 * pow(dot(d, normalize(vec3(0.42, 0.34, 0.84))), 2.0)) * milky;
             color += vec3(0.010, 0.011, 0.016) * band * show;
         }
     }
     return color;
-}
-
-// Clouds: flat layers of drifting noise far overhead, a few octaves of 2D
-// value noise for a pixel of sky and nothing else.
-float cloudHash(vec2 p) {
-    p = fract(p * vec2(0.1031, 0.1030));
-    p += dot(p, p.yx + 33.33);
-    return fract((p.x + p.y) * p.x);
-}
-
-float cloudNoise(vec2 x) {
-    vec2 i = floor(x);
-    vec2 f = fract(x);
-    f = f * f * (3.0 - 2.0 * f);
-    return mix(mix(cloudHash(i), cloudHash(i + vec2(1, 0)), f.x),
-               mix(cloudHash(i + vec2(0, 1)), cloudHash(i + vec2(1, 1)), f.x), f.y);
 }
 
 vec3 addClouds(vec3 color, vec3 d, float deck) {

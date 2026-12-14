@@ -355,3 +355,82 @@ def test_passing_lane_is_known_along_the_route():
                     inside = (route.s > maneuver["s"] + 1.0) & (route.s < maneuver["end_s"] - 1.0)
                     assert not on[inside].any(), (template, seed, maneuver)
     assert seen_one
+
+
+def test_a_paved_corner_is_road_all_the_way_round():
+    # The rounded corner of a junction is paved, and a wheel finds it so, right out to
+    # where it meets the through road (further from the side road than its own verge).
+    world = world_for("town")
+    net, surface = world.network, world.built.surface
+    checked = 0
+    for junction in net.junctions.values():
+        if junction.kind != "cross":
+            continue
+        major, r = net.edges[junction.major], junction.corner_radius
+        for leg in junction.legs:
+            edge = net.edges[leg.edge]
+            tip = np.asarray(edge.point_at(0.0 if leg.end == "start" else edge.length))
+            s_major, _ = major.locate(tip)
+            centre = np.asarray(major.point_at(s_major))
+            along = np.asarray(major.point_at(s_major + 1.0)) - centre
+            along /= np.linalg.norm(along)
+            out = (tip - centre) / np.linalg.norm(tip - centre)
+            for sign in (1.0, -1.0):
+                for x in np.arange(0.5, r - 0.5, 0.5):               # metres short of the side road's edge
+                    wide = r - np.sqrt(r * r - (r - x) ** 2)             # the corner's width there
+                    for beyond in np.arange(0.1, wide - 0.1, 0.2):
+                        p = centre + sign * along * (edge.spec.half_road + x) + out * (major.spec.half_road + beyond)
+                        hit = surface.query(float(p[0]), float(p[1]), False, None, None)
+                        assert hit is not None and hit[1], (junction.id, x, beyond)
+                        checked += 1
+    assert checked > 200
+
+
+def test_a_turn_is_one_steady_arc_inside_the_corner_of_its_lanes():
+    from src.sim.roads.route import _eased_turn
+
+    p0, d0 = np.array([0.0, 0.0]), np.array([0.0, 1.0])
+    for p1, d1 in ((np.array([9.0, 9.0]), np.array([1.0, 0.0])), (np.array([-13.0, 12.0]), np.array([-1.0, 0.0])),
+                   (np.array([8.0, 12.0]), np.array([0.8, 0.6]))):
+        line = _eased_turn(p0, d0, p1, d1)
+        assert np.allclose(line[0], p0) and np.allclose(line[-1], p1, atol=1e-6)
+        step = np.diff(line, axis=0)
+        heading = np.unwrap(np.arctan2(step[:, 0], step[:, 1]))
+        bend = np.diff(heading)
+        assert (bend * np.sign(bend.sum()) > -1e-6).all()                          # always the one way: no swing out first
+        assert abs(heading[0]) < 0.02 and abs(heading[-1] - np.arctan2(d1[0], d1[1])) < 0.02
+        # Never outside either lane's line: not wide on the way in, nor on the way out.
+        side = np.sign(d0[0] * d1[1] - d0[1] * d1[0])
+        assert (side * (line[:, 0] * d0[1] - line[:, 1] * d0[0]) < 0.01).all()
+        rel = line - p1
+        assert (side * (rel[:, 0] * d1[1] - rel[:, 1] * d1[0]) < 0.01).all()
+        radius = np.linalg.norm(step, axis=1)[1:] / np.maximum(np.abs(bend), 1e-9)
+        assert radius.min() > 6.0
+
+
+def test_a_town_turn_keeps_to_its_lane_and_off_the_corner():
+    # Round a town corner the line stays between its lanes' lines (it does not swing out
+    # into the oncoming lane), and no nearer the corner's edge than a car needs.
+    for seed in (2, 5):
+        world = world_for("town", seed)
+        route, net, surface = world.route, world.network, world.built.surface
+        turns = [m for m in route.maneuvers if m["kind"] == "right"]
+        assert turns
+        for turn in turns:
+            near = (route.s > turn["s"] - 12.0) & (route.s < turn.get("end_s", turn["s"] + 20.0) + 12.0)
+            pts = route.points[near]
+            step = np.gradient(pts, axis=0)
+            step /= np.linalg.norm(step, axis=1, keepdims=True)
+            for (x, z), (tx, tz) in zip(pts, step):
+                # From the centre line of the road it is on, where it is on one.
+                for edge in net.edges.values():
+                    s, off = edge.locate((x, z))
+                    if not 1.0 < s < edge.length - 1.0 or abs(off) > edge.spec.half_road:
+                        continue
+                    a, b = np.asarray(edge.point_at(s - 0.5)), np.asarray(edge.point_at(s + 0.5))
+                    if abs((b - a) @ np.array([tx, tz])) > 0.97:
+                        assert abs(off) > 0.92 + 0.3, (seed, turn["s"])             # the car's side clear of the centre line
+                # Towards the corner: road for as far as the inside wheels reach.
+                for reach in (0.7, 1.35):
+                    hit = surface.query(float(x - tz * -reach), float(z + tx * -reach), False, None, None)
+                    assert hit is not None and hit[1], (seed, turn["s"], reach)

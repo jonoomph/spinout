@@ -68,3 +68,37 @@ def test_a_town_is_built_up_cheaply_and_the_country_has_farms():
     country = build_world(np.random.default_rng(5), "country").buildings
     kinds = {b.kind for b in country["instances"]}
     assert "skyscraper" not in kinds and kinds & {"farmhouse", "barn", "shack"}
+
+
+def test_a_wide_building_is_not_stood_across_a_street():
+    """A street narrower than a building must not slip between the points the building is checked at."""
+    from types import SimpleNamespace
+
+    from src.sim.buildings.place import _road_clearance
+
+    spec = SimpleNamespace(half_width=3.8, sidewalk=0.0)
+    street = SimpleNamespace(centers=np.column_stack([np.arange(0.0, 200.0, 1.0), np.full(200, 50.0)]),
+                             edge=SimpleNamespace(spec=spec))
+    clear = _road_clearance(SimpleNamespace(edges={1: street}, along_step=1.0))
+    block = SimpleNamespace(width=29.0, depth=16.8)
+    for rotation in (0.0, 0.4, 1.55, 3.0):
+        # Wherever the street crosses it: through the middle, a quarter of the way in, by the wall.
+        for off in (0.0, 4.0, 7.0, -7.2, 11.0):
+            assert not clear(block, (100.0, 50.0 + off), rotation), (rotation, off)
+    # And it may stand beside the street.
+    assert clear(block, (100.0, 50.0 + 0.5 * 16.8 + 3.8 + 3.5), 0.0)
+    assert clear(block, (100.0, 50.0 - 0.5 * 29.0 - 3.8 - 3.5), 1.5708)
+
+
+@pytest.mark.parametrize("seed", [911800, 3])
+def test_no_building_stands_on_a_town_street(seed):
+    import math
+
+    world = build_world(np.random.default_rng(seed), "town")
+    for b in world.buildings["instances"]:
+        cos, sin = math.cos(b.rotation), math.sin(b.rotation)
+        for e in world.built.edges.values():
+            dx, dz = e.centers[:, 0] - b.center[0], e.centers[:, 1] - b.center[1]
+            across = np.maximum(np.abs(dx * cos - dz * sin) - 0.5 * b.width, 0.0)
+            along = np.maximum(np.abs(dx * sin + dz * cos) - 0.5 * b.depth, 0.0)
+            assert np.hypot(across, along).min() > e.edge.spec.half_width, (b.kind, b.center, e.edge.id)

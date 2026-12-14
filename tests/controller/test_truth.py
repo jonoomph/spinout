@@ -111,3 +111,59 @@ def test_a_car_spanning_the_axis_is_at_zero_sideways(world):
     world.traffic.put(1, x=0.5, z=20.0, kind=VEHICLE, half_len=2.2, half_wid=0.9)
     known = _look_until(view, world, 0.2)
     assert known.left[0] == 0.0 and known.ahead[0] == pytest.approx(17.8)
+
+
+def test_a_car_on_a_bend_is_taken_to_follow_the_bend_and_not_to_leave_it(world):
+    """Seen late, a car coming round a bend is where the bend has taken it: in its lane, square to it."""
+    radius, speed = 60.0, 11.0
+    centre = np.array([-radius + 3.0, 80.0])               # the bend's centre, off to the right of the car
+
+    def place(time, turning=True):
+        angle = speed * time / radius
+        x, z = centre + radius * np.array([np.cos(angle), np.sin(angle)])
+        heading = np.arctan2(-np.sin(angle), np.cos(angle))  # the way it moves round, as atan2(x, z)
+        world.traffic.put(1, x, z, VEHICLE, vx=speed * np.sin(heading), vz=speed * np.cos(heading), yaw=heading,
+                          half_len=2.3, half_wid=0.9)
+        world.traffic.boxes = lambda: {**_Traffic.boxes(world.traffic),
+                                       "turn": np.array([-speed / radius if turning else 0.0])}
+        return np.array([x, z]), heading
+
+    def known_at(turning):
+        world.time, world.traffic.rows = 0.0, {}
+        view = TruthView(FairPlay(reaction_s=0.5, occlude=False))
+        for step in range(1, 16):
+            world.time = round(0.1 * step, 6)
+            where, heading = place(world.time, turning)
+            known = view.look(world)
+        return known, where, heading
+
+    known, where, heading = known_at(turning=True)
+    assert known.centre_left[0] == pytest.approx(where[0], abs=0.05)
+    assert known.centre_ahead[0] == pytest.approx(where[1], abs=0.05)
+    assert known.heading[0] == pytest.approx(heading, abs=0.01)
+    # Carried straight on instead, it would be put the best part of a foot off, towards the inside.
+    straight, where, _ = known_at(turning=False)
+    assert abs(straight.centre_left[0] - where[0]) + abs(straight.centre_ahead[0] - where[1]) > 0.2
+
+
+def test_something_slowing_is_known_to_be_slowing_and_carried_on_slowing(world):
+    view = TruthView(FairPlay(reaction_s=0.5))
+    speed, z = 10.0, 40.0
+    for _ in range(12):
+        world.time = round(world.time + 0.1, 6)
+        speed -= 0.3                                        # braking at 3 m/s^2
+        z -= speed * 0.1
+        world.traffic.put(1, x=0.0, z=z, vz=-speed)
+        known = view.look(world)
+    assert known.accel[0] == pytest.approx(-3.0, abs=0.05)
+    # As it was half a second ago (7.9 m/s), less what it has lost since: not the speed it was last seen doing.
+    assert -known.speed[0] == pytest.approx(speed, abs=0.1)
+
+
+def test_something_setting_off_is_not_taken_to_be_going_any_faster_than_it_was_seen_to(world):
+    view = TruthView(FairPlay(reaction_s=0.5))
+    world.traffic.put(1, x=-3.0, z=20.0)
+    _look_until(view, world, 1.0)
+    world.traffic.put(1, x=-3.0, z=20.0, vx=1.5)             # sets off, all at once
+    known = _look_until(view, world, 1.7)
+    assert known.cross[0] == pytest.approx(1.5)

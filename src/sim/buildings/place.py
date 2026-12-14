@@ -191,13 +191,23 @@ def _road_clearance(built, margin: float = 1.5):
         points.append(pts)
         reach.append(np.full(len(pts), b.edge.spec.half_width + margin + b.edge.spec.sidewalk))
     points = np.vstack(points)
-    reach = np.concatenate(reach)
+    reach = np.concatenate(reach) + 1.0
     tree = cKDTree(points)
+    widest = float(reach.max())
 
     def clear(b: Building, center, rotation: float) -> bool:
-        probes = _corners(b, center, rotation, shares=(-0.5, 0.0, 0.5))
-        dist, idx = tree.query(np.asarray(probes), k=min(4, len(points)))
-        return bool(np.all(dist > reach[idx] + 1.0))
+        # Every point of every road near by, against the footprint itself.  (A few points of the
+        # footprint against the road is not enough: a street can run between them, through a
+        # building wider than the street.)
+        near = tree.query_ball_point(np.asarray(center, dtype=float)[:2], 0.5 * math.hypot(b.width, b.depth) + widest)
+        if not near:
+            return True
+        cos, sin = math.cos(rotation), math.sin(rotation)
+        dx, dz = points[near, 0] - center[0], points[near, 1] - center[1]
+        # As ``_corners`` lays the footprint out: its width along (cos, -sin), its depth along (sin, cos).
+        across = np.maximum(np.abs(dx * cos - dz * sin) - 0.5 * b.width, 0.0)
+        along = np.maximum(np.abs(dx * sin + dz * cos) - 0.5 * b.depth, 0.0)
+        return bool(np.all(np.hypot(across, along) > reach[near]))
 
     return clear
 

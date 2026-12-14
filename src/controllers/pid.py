@@ -9,14 +9,12 @@ from typing import Optional
 import numpy as np
 
 from .controller import BaseController
-from .avoid import AvoidGains, Evader
 from .follow import FollowGains, Lead, LeadFinder, follow_accel
-from .around import Around, AroundGains
-from .yielding import YieldGains, Yielder
+from .hazards import VEHICLE, Decider, Decision, Gains, Path, Turns
 from .longitudinal import SpeedController, SpeedGains
 from .overtake import PassGains, Passer, RouteAhead
 from src.sim.blindspot import blind_spot
-from src.sim.lane_move import Nudge, nudge_length
+from src.sim.carmodel import mount_pose
 from src.sim.control_api import DriverCommand, TelemetrySnapshot
 
 # Feedforward lead time.  The car's yaw response lags the steering input by a
@@ -42,39 +40,33 @@ _LEAD_WINDOW_FRAC: float = 0.5
 # steers (about 0.1 s at 10 mph, 0.45 s at 40 mph, 0.7 s at 60 mph).
 _YAW_LAG_PER_SPEED: float = 1.0 / 40.0
 
-# How far past the line of the next stop sign or signal road users still
-# count for moving the line sideways [m]: those in the junction or beyond it
-# are the car's to wait for there, not to edge away from or go round now.
-_JUNCTION_REACH_M: float = 1.0
+# The car is still at a stop line it has been let go from until it has moved this far on [m].
+_AT_LINE_M: float = 2.5
 
 
-def junction_ahead(stops, s_now: float, setback: float) -> float:
-    """Metres from ``s_now`` to the line of the next stop sign, signal or route end not yet passed.
+def stops_ahead(stops, s_now: float, will_stop=None):
+    """How far on the plan stops the car anyway, and how far on the next stop line is [m].
 
-    ``stops`` are the planner's ``StopPoint``s (each where the car's centre
-    stops, ``setback`` short of the line itself); inf when there is none.
+    ``stops`` are the planner's ``StopPoint``s.  The first is the nearest stop sign, end of
+    the route, or signal the car is stopping for (``will_stop(stop)``; left out, any signal);
+    the second the nearest stop sign or signal whatever it shows, nothing while the car is
+    still standing at one it may leave.  inf for none.
     """
-    best = math.inf
-    for stop in stops:
-        if stop.cleared or stop.kind not in ("stop_sign", "signal", "end"):
+    stop, line = math.inf, math.inf
+    for p in stops:
+        if p.kind not in ("stop_sign", "signal", "end"):
             continue
-        line = float(stop.s) + setback - s_now
-        if line > -setback and line < best:
-            best = line
-    return best
-
-
-def short_of(seen, users, reach: float):
-    """``seen`` and ``users`` (see ``LeadFinder``) less whatever is more than ``reach`` ahead."""
-    if math.isinf(reach):
-        return seen, users
-    if seen is not None:
-        keep = np.asarray(seen[0]) <= reach
-        seen = tuple(np.asarray(a)[keep] for a in seen)
-    if users is not None:
-        keep = np.asarray(users.ahead) <= reach
-        users = type(users)(**{k: np.asarray(v)[keep] for k, v in vars(users).items()})
-    return seen, users
+        if p.cleared:
+            # Free to go, but still standing at the line: that is where it waits for a gap.
+            if p.kind != "end" and abs(float(p.s) - s_now) < _AT_LINE_M:
+                line = 0.0
+            continue
+        ahead = max(float(p.s) - s_now, 0.0)
+        if p.kind != "end":
+            line = min(line, ahead)
+        if p.kind != "signal" or will_stop is None or will_stop(p):
+            stop = min(stop, ahead)
+    return stop, line
 
 
 _GRAVITY: float = 9.81
@@ -523,6 +515,11 @@ class PIDDriveController(PIDSteeringController):
     matches its speed and keeps a time gap behind it, down to a standstill.
     ``lead`` is what it is following, if anything.
 
+    Everything else on the road is one decision a control period
+    (:mod:`~src.controllers.hazards`): whether anything will be where the car
+    will be, and the least that keeps clear of it.  All of it comes from what
+    a driver could see (:mod:`src.sim.truth`), never from inside the simulator.
+
     Held up by a slower car where there is an open lane beside it and nothing
     on the route coming up, it signals, moves over, passes and comes back
     (:mod:`~src.controllers.overtake`).
@@ -541,21 +538,18 @@ class PIDDriveController(PIDSteeringController):
         control_rate_hz: float = 10.0,
         pedal_deadband: float = 0.02,
         follow_gains: Optional[FollowGains] = None,
-        avoid_gains: Optional[AvoidGains] = None,
         pass_gains: Optional[PassGains] = None,
-        yield_gains: Optional[YieldGains] = None,
-        around_gains: Optional[AroundGains] = None,
+        hazard_gains: Optional[Gains] = None,
     ) -> None:
         super().__init__(gains, steer_limit=steer_limit, control_rate_hz=control_rate_hz)
         self.name = "pid-drive"
         self.speed = SpeedController(speed_gains)
         self.pedal_deadband = pedal_deadband
         self.leads = LeadFinder(follow_gains)
-        self.evader = Evader(avoid_gains)
         self.passer = Passer(pass_gains)
-        self.yielder = Yielder(yield_gains)
-        self.around = Around(around_gains)
-        # The road users that may move the line this step (those short of the next junction).
+        self.decider = Decider(hazard_gains)
+        self.turns = Turns()
+        # The road users weighed this step.
         self._avoid_users = None
         self._road: Optional[RouteAhead] = None
         self._signalled = ""
@@ -567,21 +561,14 @@ class PIDDriveController(PIDSteeringController):
         super().reset()
         self.speed.reset()
         self.leads.reset()
-        self.evader.reset()
-        self.yielder.reset()
-        self._go_round_off()
-        self._shift_line(0.0)
+        self._keep_clear_off()
         self._end_pass()
-        self._give_way({})
         self.lead, self.following = None, False
 
     def disable(self) -> None:  # type: ignore[override]
         super().disable()
-        self.evader.reset()
-        self._go_round_off()
-        self._shift_line(0.0)
+        self._keep_clear_off()
         self._end_pass()
-        self._give_way({})
 
     def _end_pass(self) -> None:
         self.passer.reset()
@@ -612,7 +599,7 @@ class PIDDriveController(PIDSteeringController):
         want = planner._speed_limit_at(s) * float(planner.comfort.limit_factor)
         seen = blind_spot(env)
         move = self.passer.step(s=s, v=telemetry.state.v_ego, want=want, lead=self.lead,
-                                seen=self.leads.seen, road=self._road, line_shift=planner.room_at(s), dt=dt,
+                                seen=self.leads.seen, road=self._road, line_shift=planner.nudge_at(s), dt=dt,
                                 blindspot=(seen.left, seen.right))
         planner.lane_move = move
         side = ""
@@ -622,11 +609,14 @@ class PIDDriveController(PIDSteeringController):
                 side = change[0]
         self._signal(side)
 
-    def _go_round_off(self) -> None:
-        self.around.reset()
+    def _keep_clear_off(self) -> None:
+        self.decider.reset()
+        self.turns.reset()
         planner = getattr(getattr(self, "_env", None), "_planner", None)
         if planner is not None:
             planner.nudge = None
+            if planner._last_projection is not None:
+                planner.speed.set_hazards({})
 
     def _kerb_room(self, s0: float, s1: float) -> float:
         """Least room from the route's line to a kerb on the car's own side between two stations."""
@@ -634,61 +624,84 @@ class PIDDriveController(PIDSteeringController):
         over = getattr(route, "kerb_room_over", None)
         return math.inf if over is None else over(s0, s1)
 
-    def _go_round(self, telemetry: TelemetrySnapshot, side: float, emergency: bool) -> None:
-        """Bend the line round whatever stands in the way."""
-        planner = getattr(self._env, "_planner", None)
+    def _keep_clear(self, telemetry: TelemetrySnapshot, dt: float) -> Decision:
+        """The one decision about everything else on the road, put into the plan."""
+        env = self._env
+        planner = getattr(env, "_planner", None)
         if planner is None or planner._last_projection is None:
-            return
-        s = float(planner._last_projection[0])
-        planner.nudge = self.around.step(self._avoid_users, s,
-                                         telemetry.state.v_ego, side,
-                                         planner.nudge_at, emergency=emergency, kerb=self._kerb_room)
-
-    def _give_way(self, stops) -> None:
-        """Put the stops short of road users in the way into the speed plan."""
-        planner = getattr(getattr(self, "_env", None), "_planner", None)
-        if planner is None or planner._last_projection is None:
-            return
-        s = float(planner._last_projection[0])
-        planner.speed.set_hazards({who: s + ahead for who, ahead in stops.items()})
-
-    def _yield(self, telemetry: TelemetrySnapshot) -> Optional[float]:
-        """Stop short of whoever will be in the car's path; brake at once if it must."""
-        planner = getattr(self._env, "_planner", None)
-        if planner is None or planner._last_projection is None:
-            return None
-        s = float(planner._last_projection[0])
+            return Decision()
+        s, v = float(planner._last_projection[0]), telemetry.state.v_ego
         want = planner._speed_limit_at(s) * float(planner.comfort.limit_factor)
-        stops, cap = self.yielder.step(self.leads.users, telemetry.state.v_ego, want, s=s,
-                                       dt=max(self.dt or 0.1, 1e-6))
-        self._give_way(stops)
-        return cap
+        side = float(getattr(getattr(getattr(env, "world", None), "convention", None), "side_sign", -1.0))
+        speed = planner.speed
+        now = float(getattr(planner, "_time", 0.0))
+        stop, line = stops_ahead(planner.stops, s, lambda p: speed._signal_wants_stop(p, s, v, now))
+        known = self.leads.truth.known
+        path = self._path(planner, s, max(v, want)) if len(known.uid) else None
+        pace = None
+        if path is not None and speed.ready:
+            ahead = np.arange(0.0, self.decider.gains.reach + 1e-9, 2.0)
+            pace = (ahead, np.interp(s + ahead, speed.s, speed.cap))
+        decision = self.decider.step(known, path, s, v, want, side, dt, kerb=self._kerb_room,
+                                     stop_ahead=stop, line_ahead=line, lines=self._lines(now) if path is not None else None,
+                                     pace=pace)
+        planner.nudge = decision.nudge
+        speed.set_hazards({who: s + ahead for who, ahead in (decision.stops or {}).items()})
+        self._take_turns(v, dt)
+        speed.may_go = lambda stop_point: self.turns.clear
+        return decision
 
-    def _shift_line(self, target: float, v: float = 0.0) -> None:
-        """Make room: the line bends over from the car towards ``target`` (left of the road's line).
+    def _path(self, planner, s: float, speed: float) -> Optional[Path]:
+        """The road's own line ahead, about the front of the car (without what the decider has eased it over)."""
+        g = self.decider.gains
+        lo = max(float(planner.s[0]), s - 10.0)
+        line = np.asarray(planner.driving_line_points(lo, s + min(g.reach, 2.0 * speed * g.horizon + 40.0), step=1.0))
+        if line.ndim != 2 or len(line) < 2:
+            return None
+        nose, forward, right, _ = mount_pose(self._env.car, "radar")
+        fw = np.array([forward[0], forward[2]])
+        fw /= max(float(np.linalg.norm(fw)), 1e-9)
+        rt = np.array([right[0], right[2]])
+        rt /= max(float(np.linalg.norm(rt)), 1e-9)
+        points, normal = line[:, :2], line[:, 2:4]
+        if planner.nudge is not None:
+            points = points - normal * np.array([planner.nudge_at(lo + k) for k in range(len(line))])[:, None]
+        rel = points - np.array([nose[0], nose[2]])
+        return Path(np.column_stack([rel @ fw, -(rel @ rt)]), np.column_stack([normal @ fw, -(normal @ rt)]))
 
-        As a driver eases over: the line stays on the car and curves to the
-        new place ahead of it, rather than sliding over bodily.
-        """
-        planner = getattr(getattr(self, "_env", None), "_planner", None)
-        if planner is None:
-            return
-        planner.line_shift = 0.0
-        if planner._last_projection is None:
-            planner.room = None
-            return
-        s = float(planner._last_projection[0])
-        here = planner.room_at(s)
-        room = planner.room
-        aim = room.offset if room is not None else 0.0
-        if abs(target) < 1e-3 and abs(here) < 0.02 and (room is None or s >= room.start_s + room.length):
-            planner.room = None
-            return
-        if abs(target - aim) < 0.15:
-            return
-        length = nudge_length(target - here, v, self.evader.gains.lat_accel)
-        planner.room = Nudge(start_s=s, start_offset=here, offset=float(target), length=length,
-                             back_s=math.inf, back_length=1.0)
+    def _lines(self, now: float) -> Optional[np.ndarray]:
+        """The map's stop lines that must be stopped at now (signs, lights not green), about the car."""
+        traffic = getattr(self._env, "traffic", None)
+        where = getattr(traffic, "control_lines", None)
+        if where is None or not len(where):
+            return None
+        nose, forward, right, _ = mount_pose(self._env.car, "radar")
+        near = np.flatnonzero(np.hypot(where[:, 0] - nose[0], where[:, 1] - nose[2]) < self.decider.gains.reach)
+        near = np.array([j for j in near if traffic.control_states[j] is None or traffic.control_states[j](now) != "green"], dtype=int)
+        if not near.size:
+            return None
+        fw = np.array([forward[0], forward[2]])
+        fw /= max(float(np.linalg.norm(fw)), 1e-9)
+        rt = np.array([right[0], right[2]])
+        rt /= max(float(np.linalg.norm(rt)), 1e-9)
+        rel, way = where[near, :2] - np.array([nose[0], nose[2]]), where[near, 2:4]
+        return np.column_stack([rel @ fw, -(rel @ rt), way @ fw, -(way @ rt)])
+
+    def _take_turns(self, v: float, dt: float) -> None:
+        """Whose turn it is where every road has a stop sign, from the vehicles the driver knows of."""
+        env = self._env
+        lines = getattr(getattr(env, "traffic", None), "lines", None)       # where the map's stop lines are
+        known = self.leads.truth.known
+        nose, forward, right, _ = mount_pose(env.car, "radar")
+        fw = np.array([forward[0], forward[2]])
+        fw /= max(float(np.linalg.norm(fw)), 1e-9)
+        rt = np.array([right[0], right[2]])
+        rt /= max(float(np.linalg.norm(rt)), 1e-9)
+        cars = known.take(known.kind == VEHICLE)
+        where = np.array([nose[0], nose[2]])[None, :] + cars.centre_ahead[:, None] * fw - cars.centre_left[:, None] * rt
+        self.turns.step(lines, (float(nose[0]), float(nose[2])), (float(fw[0]), float(fw[1])), v, cars.uid,
+                        where[:, 0], where[:, 1], cars.heading + math.atan2(fw[0], fw[1]), cars.half_len,
+                        np.hypot(cars.speed, cars.cross), dt)
 
     def step(self, telemetry: TelemetrySnapshot, manual: DriverCommand) -> DriverCommand:
         command = super().step(telemetry, manual)
@@ -696,28 +709,13 @@ class PIDDriveController(PIDSteeringController):
             return command
         dt = max(self.dt or 0.1, 1e-6)
         self.lead = self.leads.find(self._env, telemetry, dt)
-        # Make room for what is coming, or standing at the lane's edge: the
-        # line moves over and the steering above follows it from the next step.
-        world = getattr(self._env, "world", None)
-        side = float(getattr(getattr(world, "convention", None), "side_sign", -1.0))
-        planner = getattr(self._env, "_planner", None)
-        kerb = math.inf
-        # Only what is short of the next junction moves the line: traffic
-        # across or beyond a stop sign or signal is waited for there.
-        seen, users = self.leads.seen, self.leads.users
-        if planner is not None and planner._last_projection is not None:
-            s = float(planner._last_projection[0])
-            kerb = self._kerb_room(s, s + max(30.0, self.evader.gains.horizon * telemetry.state.v_ego))
-            reach = junction_ahead(planner.stops, s, float(planner.config.stop_setback_m)) + _JUNCTION_REACH_M
-            seen, users = short_of(seen, users, reach)
-        self._avoid_users = users
-        _, room = self.evader.step(seen, telemetry.state.v_ego, side, dt, kerb_room=kerb)
-        self._shift_line(self.evader.target, telemetry.state.v_ego)
+        self._avoid_users = self.leads.users
+        decision = self._keep_clear(telemetry, dt)
+        if decision.joining is not None and (self.lead is None or decision.joining[0] < self.lead.distance):
+            # Someone moving over into the car's path: followed from now, not from when they are in it.
+            distance, speed, kind = decision.joining
+            self.lead = Lead(distance, speed, telemetry.state.v_ego - speed, kind)
         self._pass(telemetry, dt)
-        brake_now = self._yield(telemetry)
-        # A swerve only when braking cannot stop the car short of them: a driver
-        # who can stop, stops, rather than swing into the oncoming lane.
-        self._go_round(telemetry, side, emergency=brake_now is not None and self.yielder.cannot_stop)
         if manual.throttle > self.pedal_deadband or manual.brake > self.pedal_deadband:
             # The driver has the pedals; start afresh when they let go.
             self.speed.reset()
@@ -725,10 +723,8 @@ class PIDDriveController(PIDSteeringController):
         follow = None
         if self.lead is not None:
             follow = follow_accel(self.lead, telemetry.state.v_ego, self.leads.gains)
-        if room is not None:
-            follow = room if follow is None else min(follow, room)
-        if brake_now is not None:
-            follow = brake_now if follow is None else min(follow, brake_now)
+        if decision.cap is not None:
+            follow = decision.cap if follow is None else min(follow, decision.cap)
         throttle, brake = self.speed.step(telemetry, getattr(self._env, "car", None), dt, follow)
         self.following = follow is not None and follow <= self.speed.last_request + 1e-6
         return DriverCommand(steer=command.steer, throttle=throttle, brake=brake)

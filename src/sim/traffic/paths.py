@@ -33,6 +33,8 @@ class Stop:
     s: float
     kind: str                                   # "stop_sign" or "signal"
     state: Optional[Callable[[float], str]] = None
+    junction: int = -1                          # which junction it is at
+    all_way: bool = False                       # a stop sign where every road stops: take turns
 
 
 @dataclass
@@ -73,6 +75,15 @@ class PathTable:
                 g * self.y[i] + f * self.y[i + 1], g * self.yaw[i] + f * self.yaw[i + 1])
 
 
+def _junction_of(net, item) -> Tuple[int, bool]:
+    """Which junction a route's stop is at, and whether every road stops there."""
+    ref = item.get("ref")
+    if not (isinstance(ref, tuple) and len(ref) >= 2 and ref[0] == "junction"):
+        return -1, False
+    junction = net.junctions.get(ref[1])
+    return int(ref[1]), bool(junction is not None and junction.control == "all_way")
+
+
 def build_paths(world, seed: int, per_start: int = 2) -> PathTable:
     """Routes from every end of every road of ``world``, ``per_start`` of each."""
     built, net = world.built, world.network
@@ -86,7 +97,7 @@ def build_paths(world, seed: int, per_start: int = 2) -> PathTable:
             for _ in range(per_start):
                 try:
                     route = build_route(built, rng, world.terrain, convention=world.convention,
-                                        start=(edge.id, direction), min_length=150.0, widen_turns=False)
+                                        start=(edge.id, direction), min_length=150.0)
                 except Exception:                      # a road too short to start a drive on
                     continue
                 if route.length < 60.0:
@@ -106,7 +117,7 @@ def build_paths(world, seed: int, per_start: int = 2) -> PathTable:
                 base.append(at)
                 length.append(float(s[-1]))
                 at += len(s) + 1
-                stops.append([Stop(float(item["s"]), item["kind"], item.get("state_fn"))
+                stops.append([Stop(float(item["s"]), item["kind"], item.get("state_fn"), *_junction_of(net, item))
                               for item in route.stops if item.get("kind") in ("stop_sign", "signal")])
                 margin = 25.0
                 border.append(not (margin < x[0] < width - margin and margin < z[0] < height - margin))

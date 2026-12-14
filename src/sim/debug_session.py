@@ -163,14 +163,13 @@ class DriveTrace:
     def controller_state(env) -> dict:
         c = env._controller
         out: Dict[str, Any] = {"name": getattr(c, "name", None), "enabled": bool(getattr(c, "enabled", False))}
-        for part in ("evader", "around", "yielder"):
-            obj = getattr(c, part, None)
-            if obj is not None:
-                out[part] = getattr(obj, "reason", "")
-        evader = getattr(c, "evader", None)
-        if evader is not None:
-            out["evader_target"] = _num(evader.target, 2)
-            out["evader_shift"] = _num(evader.shift, 2)
+        decider = getattr(c, "decider", None)
+        if decider is not None:
+            out["decider"] = decider.reason
+            out["weighed"] = int(decider.weighed)
+            out["line_moved"] = None if decider.nudge is None else _num(decider.nudge.offset, 2)
+            turns = getattr(c, "turns", None)
+            out["waiting_turn_for"] = sorted(turns.waiting) if turns is not None else []
         lead = getattr(c, "lead", None)
         out["lead"] = None if lead is None else {
             "kind": KIND_NAMES.get(int(lead.kind), str(lead.kind)), "distance": _num(lead.distance, 1),
@@ -254,7 +253,7 @@ class DriveTrace:
         last["merge"] = merge
         last["enabled"] = enabled
         if c is not None:
-            for part in ("evader", "around", "yielder"):
+            for part in ("decider",):
                 reason = getattr(getattr(c, part, None), "reason", "")
                 if reason != last.get(part, ""):
                     events.append(self._emit(env, "reason", who=part, reason=reason, weighed=self._avoid_users(env)))
@@ -291,8 +290,7 @@ class DriveTrace:
             self.ring.append({**self.where(env), "frame": self.frame, "car": self.car_state(env),
                               "line_offset_ahead": plan["line_offset_ahead"], "lateral_error": plan["lateral_error"],
                               "stop_distance": plan["stop_distance"], "signal": plan["signal"],
-                              "lead": ctrl.get("lead"), "evader": ctrl.get("evader"), "around": ctrl.get("around"),
-                              "yielder": ctrl.get("yielder")})
+                              "lead": ctrl.get("lead"), "decider": ctrl.get("decider")})
         return events
 
     def snapshot(self, env) -> dict:

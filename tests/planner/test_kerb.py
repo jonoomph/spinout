@@ -12,10 +12,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from src.controllers.around import Around
-from src.controllers.avoid import Evader
+from src.controllers.hazards import Decider, Path
+from src.sim.truth import Known
 from src.controllers.pid import PIDDriveController
-from src.controllers.yielding import Users
 from src.sim.environment import Environment
 
 RIGHT = -1.0      # traffic keeps right: the car's own side is to the right (negative)
@@ -88,36 +87,34 @@ def test_town_routes_know_their_kerbs_and_turn_clear_of_them():
     assert len(street) and np.median(street) < 3.0
 
 
-def _users(*rows) -> Users:
-    cols = list(zip(*rows))
-    return Users(uid=np.array(cols[0]), kind=np.array(cols[1]), ahead=np.array(cols[2], dtype=float),
-                 beside=np.array(cols[3], dtype=float), speed=np.array(cols[4], dtype=float),
-                 cross=np.array(cols[5], dtype=float), along=np.array(cols[6], dtype=float),
-                 across=np.array(cols[7], dtype=float))
+def _known(uid, kind, ahead, left, speed, half_len, half_wid) -> Known:
+    f = lambda x: np.array([float(x)])
+    return Known(uid=np.array([uid]), kind=np.array([kind]), ahead=f(ahead), left=f(left), centre_ahead=f(ahead),
+                 centre_left=f(left), speed=f(speed), cross=f(0.0), half_len=f(half_len), half_wid=f(half_wid),
+                 heading=f(np.pi if speed < 0.0 else 0.0))
 
 
-def _none(_s):
-    return 0.0
+def _settled(who, kerb=None):
+    decider, road = Decider(), Path.straight()
+    for _ in range(8):
+        out = decider.step(who, road, 0.0, 8.0, 13.0, RIGHT, 0.1, kerb=kerb)
+    return out.nudge
 
 
 def test_going_round_someone_stops_at_the_kerb():
     # Someone standing just left of the line: the cheapest way round is to the
-    # right, 1.8 m over, which on a street with the kerb 2 m away is the sidewalk.
-    person = _users((1, 5, 40.0, 0.6, 0.0, 0.0, 0.3, 0.3))
-    open_road = Around().step(person, 0.0, 8.0, RIGHT, _none)
+    # right, well over a metre, which on a street with the kerb 2 m away is the sidewalk.
+    person = _known(1, 5, 30.0, 0.6, 0.0, 0.3, 0.3)
+    open_road = _settled(person)
     assert open_road is not None and open_road.offset < -1.0
-    kerbed = Around().step(person, 0.0, 8.0, RIGHT, _none, kerb=lambda s0, s1: 2.0)
+    kerbed = _settled(person, kerb=lambda s0, s1: 2.0)
     assert kerbed is None or kerbed.offset > -(2.0 - CAR_HALF) + 1e-6
 
 
 def test_making_room_for_oncoming_traffic_stops_at_the_kerb():
     # A car coming with its near side on the line: more than a metre over is wanted.
-    seen = (np.array([40.0]), np.array([0.0]), np.array([-12.0]), np.array([4]))
-    shifts = {}
-    for room in (float("inf"), 2.0):
-        evader = Evader()
-        for _ in range(40):
-            evader.step(seen, 6.0, RIGHT, 0.1, kerb_room=room)
-        shifts[room] = evader.shift
-    assert shifts[float("inf")] < -1.0
-    assert -(2.0 - CAR_HALF) < shifts[2.0] <= 0.0
+    car = _known(1, 4, 60.0, 0.95, -12.0, 2.3, 0.95)
+    open_road = _settled(car)
+    assert open_road is not None and open_road.offset < -1.0
+    kerbed = _settled(car, kerb=lambda s0, s1: 2.0)
+    assert kerbed is None or -(2.0 - CAR_HALF) < kerbed.offset <= 0.0
