@@ -103,28 +103,13 @@ void main() {
         if (noise_scale < 0.0) base *= 0.9;
     }
 
+    // Rain darkens the ground, more in some patches than others (where water lies); the wet
+    // shine below does the rest.  Nothing moves on it: a moving pattern under the headlights
+    // reads as swirling paint, not water.
     float rain = clamp(rain_strength, 0.0, 1.0);
     if (rain > 0.001) {
-        vec2 rain_uv = v_pos.xz * (0.28 + rain * 0.60);
-        float t = rain_time * (1.1 + rain * 1.1);
-        vec2 flow_a = vec2(0.9, -1.3);
-        vec2 flow_b = vec2(-0.6, 0.8);
-        vec2 warp = vec2(
-            fbm(rain_uv * 2.6 + flow_a * t * 0.20),
-            fbm(rain_uv * 2.6 + flow_b * t * 0.18)
-        ) - 0.5;
-        rain_uv += warp * (1.5 + rain * 1.2);
-
-        float streaks = sin(dot(rain_uv, vec2(0.8, 1.4)) * 22.0 + t * 6.0);
-        float cross = sin(dot(rain_uv, vec2(-1.2, 0.6)) * 20.0 - t * 7.5);
-        float sheets = sin((rain_uv.x - rain_uv.y) * 18.0 + t * 9.0);
-        float jitter = valueNoise(rain_uv * 10.0 + vec2(t * 1.6, -t * 1.1)) - 0.5;
-        float sparkle = fbm(rain_uv * 6.5 + vec2(-t * 0.5, t * 0.35)) - 0.5;
-
-        float wet_dark = mix(1.0, 0.82, rain);
-        base *= wet_dark;
-        float glint = clamp((streaks + cross + sheets) * 0.16 + jitter * 0.55 + sparkle * 0.45, -1.0, 1.0);
-        base += vec3(0.11, 0.14, 0.17) * glint * (0.12 + 0.30 * rain);
+        float patch = valueNoise(v_pos.xz * 0.35) * 0.6 + valueNoise(v_pos.xz * 1.3 + vec2(5.1, -2.7)) * 0.4;
+        base *= mix(1.0, mix(0.88, 0.70, patch), rain);
     }
 
     // wet-road shine: random roughness per patch, zero when dry
@@ -168,7 +153,8 @@ void main() {
     }
 
     // simple lighting: assume up-facing normal
-    vec3 lit = base * (ambient_k + ndotl) * light_color + specular + env_reflect;
+    float sun_seen = sun_visible(v_pos, geo_n);
+    vec3 lit = base * (ambient_k + ndotl * sun_seen) * light_color + specular * sun_seen + env_reflect;
 
     // add twin headlights
     vec3 Hdir = normalize(headlight_dir);
@@ -346,6 +332,15 @@ float fogFactor(float d, float density, float y){
 
 void main() {
     vec3 col = color.rgb;
+    // Where the sun is hidden, its share of the light (worked in the vertex shader) is taken away:
+    // the face's own slope, from how the surface runs across the screen.
+    {
+        vec3 n = normalize(cross(dFdx(v_pos), dFdy(v_pos)));
+        if (dot(n, cam_pos - v_pos) < 0.0) n = -n;
+        float direct = 0.75 * max(dot(n, normalize(light_dir)), 0.0);
+        if (direct > 0.001 && shadow_on > 0.0)
+            col *= (ambient_k + direct * sun_visible(v_pos, n)) / (ambient_k + direct);
+    }
 
     // terrain texturing
     vec2 texP = v_pos.xz * 0.1;
@@ -375,28 +370,11 @@ void main() {
         if (noise_scale < 0.0) col *= 0.92;
     }
 
+    // Rain darkens the ground, more where water lies (see the terrain shader): no moving pattern.
     float rain = clamp(rain_strength, 0.0, 1.0);
     if (rain > 0.001) {
-        vec2 rain_uv = v_pos.xz * (0.28 + rain * 0.60);
-        float tt = rain_time * (1.1 + rain * 1.1);
-        vec2 flow_a = vec2(0.9, -1.3);
-        vec2 flow_b = vec2(-0.6, 0.8);
-        vec2 warp = vec2(
-            fbm(rain_uv * 2.6 + flow_a * tt * 0.20),
-            fbm(rain_uv * 2.6 + flow_b * tt * 0.18)
-        ) - 0.5;
-        rain_uv += warp * (1.5 + rain * 1.2);
-
-        float streaks = sin(dot(rain_uv, vec2(0.8, 1.4)) * 22.0 + tt * 6.0);
-        float cross = sin(dot(rain_uv, vec2(-1.2, 0.6)) * 20.0 - tt * 7.5);
-        float sheets = sin((rain_uv.x - rain_uv.y) * 18.0 + tt * 9.0);
-        float jitter = valueNoise(rain_uv * 10.0 + vec2(tt * 1.6, -tt * 1.1)) - 0.5;
-        float sparkle = fbm(rain_uv * 6.5 + vec2(-tt * 0.5, tt * 0.35)) - 0.5;
-
-        float wet_dark = mix(1.0, 0.83, rain);
-        col *= wet_dark;
-        float glint = clamp((streaks + cross + sheets) * 0.16 + jitter * 0.55 + sparkle * 0.45, -1.0, 1.0);
-        col += vec3(0.12, 0.15, 0.18) * glint * (0.12 + 0.30 * rain);
+        float patch = valueNoise(v_pos.xz * 0.35) * 0.6 + valueNoise(v_pos.xz * 1.3 + vec2(5.1, -2.7)) * 0.4;
+        col *= mix(1.0, mix(0.88, 0.70, patch), rain);
     }
 
     // height grade (subtle)
@@ -1127,3 +1105,11 @@ def create_shaders(ctx):
         return prog, prog2d, prog_lit, prog_tex, prog_rain, prog_puddle, prog_fog, prog_sky
     except Exception as e:
         print(f"Shader compilation error: {e}")
+
+
+# Both the ground's shader and the lit one receive the sun's shadows (``shadows.py``).
+from .shadows import GLSL as _SHADOW_GLSL  # noqa: E402
+
+fragment_shader = fragment_shader.replace("out vec4 fragColor;\n", "out vec4 fragColor;\n" + _SHADOW_GLSL, 1)
+fragment_shader_lit = fragment_shader_lit.replace(
+    "out vec4 fragColor;\n", "out vec4 fragColor;\nuniform vec3 light_dir;\nuniform vec3 cam_pos;\n" + _SHADOW_GLSL, 1)

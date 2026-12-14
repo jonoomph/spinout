@@ -477,3 +477,26 @@ def test_brake_lights_do_not_flicker(town):
     run(traffic, 60.0, ego, look)
     assert switches[0] > 30
     assert quick[0] <= 0.03 * switches[0]
+
+
+def test_people_walking_together_go_round_corners_at_a_walk(town):
+    # Company keeps its place beside its leader; when the leader turns a corner they come
+    # round after, at a walking pace, not swung sideways (which looks like running into the road).
+    traffic = Traffic(town, TrafficConfig(vehicles=0, walkers=60), seed=8)
+    walks = traffic.sidewalks
+    ego = Ego(np.array([walks.cx.mean(), 0.0, walks.cz.mean()]), np.zeros(3), 0.0)
+    follower = np.where(traffic.wleader >= 0)[0]
+    assert len(follower) >= 3
+    worst = [0.0]
+
+    def look(k):
+        if k < 10:
+            return
+        of = traffic.wleader[follower]
+        mine = np.hypot(traffic.wvx[follower], traffic.wvz[follower])
+        theirs = np.hypot(traffic.wvx[of], traffic.wvz[of])
+        near = np.hypot(traffic.wx[follower] - traffic.wx[of], traffic.wz[follower] - traffic.wz[of]) < 6.0
+        worst[0] = max(worst[0], float(np.max(np.where(near, mine - theirs, 0.0))))
+
+    run(traffic, 120.0, ego, look)
+    assert worst[0] < 0.9

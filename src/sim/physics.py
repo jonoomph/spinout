@@ -349,10 +349,25 @@ class Terrain:
                 return float(road_h)
         return self._height_from_grid(x, z)
 
+    NORMAL_REUSE = 0.04     # m: a slope measured over 0.2 m is reused this close by
+
     def get_normal(self, x, z, y=None):
         dx = 0.1
         if x < dx or x > self.width - dx or z < dx or z > self.height - dx:
             return np.array([0.0, 1.0, 0.0])
+        # A wheel moves a few centimetres between steps, and the slope is measured over 20: the
+        # one just measured near here (at the same level) serves again.  Four lookups saved of five.
+        recent = self.__dict__.setdefault("_normals", [])
+        for px, pz, py, n in recent:
+            if abs(px - x) < self.NORMAL_REUSE and abs(pz - z) < self.NORMAL_REUSE and \
+                    (y is None) == (py is None) and (y is None or abs(py - y) < 0.3):
+                return n.copy()
+        n = self._measure_normal(x, z, y, dx)
+        recent.insert(0, (x, z, y, n))
+        del recent[8:]
+        return n.copy()
+
+    def _measure_normal(self, x, z, y, dx):
         # The slope of the road itself: a pothole changes how far a wheel
         # drops, not which way the road pushes back.
         dyx = self.get_height(x + dx, z, True, False, y) - self.get_height(x - dx, z, True, False, y)
@@ -377,6 +392,9 @@ class Terrain:
 class Car:
     def __init__(self, terrain, car_data=None):
         self.terrain = terrain
+        # Slopes kept from before (while the world was being built) are not this ground's.
+        if isinstance(getattr(terrain, "__dict__", None), dict):
+            terrain.__dict__.pop("_normals", None)
         # Load parameters from car_data
         mass = car_data["mass_kg"]
         inertia = np.array(car_data["inertia_diagonal"], dtype=float)

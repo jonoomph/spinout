@@ -474,6 +474,9 @@ class RoadSurface:
         # Stretches where this road takes the shape of the road it joins:
         # ``(from station, to station, fade length, heights(points))``.
         self._conform = list(conform)
+        # Each zone's height at one point, the quick way where the road it joins offers one.
+        self._conform_at = [getattr(getattr(heights, "__self__", None), "plane_height", None)
+                            for _, _, _, heights in self._conform]
         self._flares = [(float(s), float(d), float(r)) for s, d, r in flares if r > 0.0]
         self.sample_info = profile.get("sample_info", [])
         self.half_road = float(profile.get("half_road", 0.0))
@@ -889,13 +892,14 @@ class RoadSurface:
         return weights
 
     def _conformed(self, s: float, x: float, z: float, height: float) -> float:
-        for lo, hi, fade, heights in self._conform:
+        for (lo, hi, fade, heights), at in zip(self._conform, self._conform_at):
             d = max(lo - s, s - hi, 0.0)
             if d >= fade:
                 continue
             u = d / fade if fade > 1e-6 else 0.0
             w = 1.0 - u * u * (3.0 - 2.0 * u)
-            height += w * (float(heights(np.array([[x, z]]))[0]) - height)
+            there = at(x, z) if at is not None else float(heights(np.array([[x, z]]))[0])
+            height += w * (there - height)
         return height
 
     def flare_extra(self, s: float) -> float:

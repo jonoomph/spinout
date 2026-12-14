@@ -692,6 +692,43 @@ class Environment:
         if getattr(self.car, "paint", None) is None and not (isinstance(car_data, dict) and car_data.get("paint")):
             self.car.paint = random_paint(self.cfg.get("seed"))
 
+    def _cast_shadows(self, cam_pos, forward, dt: float) -> None:
+        """Draw what casts a shadow into the sun's depth map for this view (``shadows.py``)."""
+        from .carmodel import body_vertices, car_model, wheel_vertices
+        from .shadows import SunShadows, enabled
+
+        scene = self.render_ctx
+        scene.shadow_on = 0.0
+        if scene.mode == 0 or not getattr(self, "sun_shadows", True) or not enabled():
+            return
+        shadows = scene.__dict__.get("sun_shadows")
+        if shadows is None or shadows.ctx is not scene.ctx:
+            shadows = scene.sun_shadows = SunShadows(scene.ctx)
+
+        def casters(matrix) -> None:
+            structures = self.road_layers.get("structures")
+            if structures:
+                scene.render_lit_mesh(structures[0], matrix)
+            buildings = getattr(self, "building_renderer", None)
+            if buildings is not None:
+                buildings.draw(matrix, {"lamps_on": 0.0})
+            plants = getattr(self, "plant_renderer", None)
+            if plants is not None:
+                plants.draw(matrix)
+            actors = self._sync_traffic()
+            if actors is not None:
+                scene._apply_common_uniforms(actors.programs["lit"])
+                actors.draw("lit", matrix, {"noise_scale": 0.0, "terrain_mode": 0})
+            if self.car is not None:
+                model = car_model(self.car, self.fitted_sensors)
+                scene.render_car_solid(np.concatenate([body_vertices(self.car, model),
+                                                       wheel_vertices(self.car, model, self.wheel_spin)]), matrix)
+
+        shadows.draw(scene.light_dir, cam_pos, forward, casters)
+        if shadows.on > 0.0:
+            shadows.bind()
+            scene.shadow_vp, scene.shadow_on = shadows.matrix, shadows.on
+
     def _ego_box(self):
         """The car as traffic and collisions see it: position, velocity, heading, size."""
         body = self.car.body
@@ -1786,6 +1823,7 @@ class Environment:
         ctx = scene.ctx
         # (Not in wireframe, where nothing hides anything and the order shows.)
         solid_first = scene.mode != 0
+        self._cast_shadows(cam_pos, forward, dt)
 
         def draw_solids() -> None:
             structures = self.road_layers.get("structures")

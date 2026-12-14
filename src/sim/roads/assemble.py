@@ -108,6 +108,42 @@ class BuiltEdge:
             return centre + tan * offset + cfg.ROAD_EPS
         return centre - tan * np.abs(offset) + cfg.ROAD_EPS
 
+    def plane_height(self, x: float, z: float) -> float:
+        """:meth:`plane_heights` at one point, quickly: what a wheel near a junction asks 300 times a second.
+
+        The nearest sample is found by walking from the last one asked about (the tree only when
+        the point is far from it), and the rest is worked in plain floats.
+        """
+        cx, cz = self.__dict__.get("_cx"), self.__dict__.get("_cz")
+        if cx is None:
+            cx = self._cx = [float(v) for v in self.centers[:, 0]]
+            cz = self._cz = [float(v) for v in self.centers[:, 1]]
+            self._last = -1
+        i, last = self._last, len(cx) - 1
+        d = (x - cx[i]) ** 2 + (z - cz[i]) ** 2 if i >= 0 else math.inf
+        if d > 16.0:
+            if self._tree is None:
+                self._tree = cKDTree(self.centers)
+            i = int(self._tree.query((x, z))[1])
+            d = (x - cx[i]) ** 2 + (z - cz[i]) ** 2
+        while i < last and (x - cx[i + 1]) ** 2 + (z - cz[i + 1]) ** 2 < d:
+            i += 1
+            d = (x - cx[i]) ** 2 + (z - cz[i]) ** 2
+        while i > 0 and (x - cx[i - 1]) ** 2 + (z - cz[i - 1]) ** 2 < d:
+            i -= 1
+            d = (x - cx[i]) ** 2 + (z - cz[i]) ** 2
+        self._last = i
+        dx, dz = float(self.dirs[i, 0]), float(self.dirs[i, 1])
+        rx, rz = x - cx[i], z - cz[i]
+        along = rx * dx + rz * dz
+        offset = -rx * dz + rz * dx
+        s = min(max(float(self.s[i]) + along, 0.0), float(self.s[-1]))
+        centre = float(np.interp(s, self.s, self.surface_y))
+        tan = math.tan(float(np.interp(s, self.s, self.pitch)))
+        if self.edge.spec.cross_pitch_mode == "bank":
+            return centre + tan * offset + cfg.ROAD_EPS
+        return centre - tan * abs(offset) + cfg.ROAD_EPS
+
     def surface_height(self, s: float, offset: float) -> float:
         """Paved surface height at a station and offset (the deck plane carried outwards)."""
         if self.surface is not None:

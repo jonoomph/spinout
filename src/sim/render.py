@@ -1120,7 +1120,7 @@ class RenderContext:
     _COMMON_UNIFORMS = (
         'cam_pos', 'fog_density', 'fog_color', 'wetness', 'light_dir', 'light_color', 'ambient_k', 'sky_brightness',
         'rain_strength', 'rain_time', 'headlight_dir', 'headlight_pos0', 'headlight_pos1', 'headlight_intensity',
-        'headlight_range',
+        'headlight_range', 'shadow_map', 'shadow_vp', 'shadow_on',
     )
 
     def _apply_common_uniforms(self, prog):
@@ -1162,6 +1162,14 @@ class RenderContext:
             has['headlight_intensity'].value = float(self.headlight_intensity)
         if 'headlight_range' in has:
             has['headlight_range'].value = float(self.headlight_range)
+        # The sun's shadows (``shadows.py``): off unless a map has been drawn for this view.
+        if 'shadow_on' in has:
+            on = float(self.__dict__.get("shadow_on", 0.0))
+            has['shadow_on'].value = on
+            if 'shadow_map' in has:
+                has['shadow_map'].value = 7
+            if on > 0.0 and 'shadow_vp' in has:
+                has['shadow_vp'].write(np.asarray(self.shadow_vp, dtype="f4").T.tobytes())
 
     def set_headlights(self, pos_left, pos_right, direction, intensity=1.8, range_m=30.0):
         self.headlight_pos[0] = np.array(pos_left, dtype="f4")

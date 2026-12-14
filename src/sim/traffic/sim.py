@@ -1191,8 +1191,19 @@ class Traffic:
         if follower.any():
             of = self.wleader[follower]
             fx, fz = np.sin(yaw[of]), np.cos(yaw[of])
-            x[follower] = x[of] + fz * self.woff[follower, 0] + fx * self.woff[follower, 1]
-            z[follower] = z[of] - fx * self.woff[follower, 0] + fz * self.woff[follower, 1]
+            want_x = x[of] + fz * self.woff[follower, 0] + fx * self.woff[follower, 1]
+            want_z = z[of] - fx * self.woff[follower, 0] + fz * self.woff[follower, 1]
+            # They walk to their place, a little faster than their leader at most: when the
+            # leader turns a corner they come round after, not swung round as if on a pole.
+            # Each goes where the leader goes, and closes on its own place by half a metre a
+            # second at most.
+            gx, gz = self.wx[follower] + (x[of] - self.wx[of]), self.wz[follower] + (z[of] - self.wz[of])
+            hx_, hz_ = want_x - gx, want_z - gz
+            far = np.hypot(hx_, hz_)
+            snap = (np.hypot(want_x - self.wx[follower], want_z - self.wz[follower]) > 6.0) | (dt <= 0.0)
+            part = np.where(snap, 1.0, np.minimum(1.0, 0.5 * dt / np.maximum(far, 1e-9)))
+            x[follower] = np.where(snap, want_x, gx + hx_ * part)
+            z[follower] = np.where(snap, want_z, gz + hz_ * part)
             y[follower], yaw[follower] = y[of], yaw[of]
             self.wstate[follower], self.wspeed[follower], self.wrun[follower] = self.wstate[of], self.wspeed[of], self.wrun[of]
         turn = (yaw - self.wyaw + math.pi) % (2.0 * math.pi) - math.pi
