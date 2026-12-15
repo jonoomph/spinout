@@ -1,6 +1,7 @@
 """What the player's car can run into, and whether it has.
 
-Nothing here pushes anything: a touch ends the drive.  The car is a box on
+Nothing here pushes anything: a touch ends the drive.  (What lies in the road is not
+here: striking it costs, but the drive goes on; see ``src.sim.debris``.)  The car is a box on
 the ground; buildings, walls and other vehicles are boxes, and posts, trees and
 people are upright cylinders.  Each has a height range, so a car passing under
 a bridge does not hit the one crossing over it.

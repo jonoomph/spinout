@@ -135,6 +135,9 @@ class Route:
     # where that side has none (a shoulder, verge or ditch), 0 across a town
     # junction, whose corners are kerbed.
     kerb_room: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    #: Distance from the line to the paved edge on the far side, across the rest of the road
+    #: (0 through junctions and on links: nowhere to go round anything there).
+    far_room: np.ndarray = field(default_factory=lambda: np.zeros(0))
 
     def kerb_room_over(self, s0: float, s1: float) -> float:
         """The least :attr:`kerb_room` from station ``s0`` to ``s1``."""
@@ -144,6 +147,15 @@ class Route:
         i0, i1 = np.searchsorted(self.s, [s0, s1])
         span = room[max(i0 - 1, 0):min(i1 + 1, len(room))]
         return float(np.min(span)) if span.size else math.inf
+
+    def far_room_over(self, s0: float, s1: float) -> float:
+        """The least :attr:`far_room` from station ``s0`` to ``s1``."""
+        room = self.far_room
+        if len(room) != len(self.s) or not len(room):
+            return 0.0
+        i0, i1 = np.searchsorted(self.s, [s0, s1])
+        span = room[max(i0 - 1, 0):min(i1 + 1, len(room))]
+        return float(np.min(span)) if span.size else 0.0
 
     def intent_at(self, s: float, reach: float = INTENT_REACH) -> Tuple[str, float]:
         """What the route does next from station ``s``: ``(intent, metres to it)``.
@@ -305,6 +317,7 @@ class _Builder:
         self.markings: List[np.ndarray] = []
         self.passing: List[np.ndarray] = []
         self.kerb: List[np.ndarray] = []
+        self.far: List[np.ndarray] = []
         self.road_chunk: List[bool] = []                # a stretch of road, not a turn or taper
         self.marks: List[Tuple[int, int, dict]] = []   # (chunk, index in chunk, stop)
         self.maneuvers: List[Tuple[int, dict]] = []     # (chunk, maneuver)
@@ -414,7 +427,8 @@ class _Builder:
         starts, limits = edge_speed_limits(self.built, b, self.terrain)
         mph = limits[np.clip(np.searchsorted(starts, s_edge, side="right") - 1, 0, len(limits) - 1)]
         chunk = self._add(pts, height, roll, mph, self._markings(b, d, s_edge, off, pitch, centre),
-                          self._passing(dist, off, lanes, spec.lane_width, closed), self._kerb_room(b, d, off))
+                          self._passing(dist, off, lanes, spec.lane_width, closed), self._kerb_room(b, d, off),
+                          self._far_room(b, off))
         for a, e, o0, o1, why in moves:
             if abs(o1 - o0) < 0.5 * spec.lane_width:
                 continue
@@ -454,6 +468,11 @@ class _Builder:
             return np.full(len(off), math.inf)
         return np.maximum(spec.half_width - keep * np.asarray(off, dtype=float), 0.0)
 
+    def _far_room(self, b: BuiltEdge, off) -> np.ndarray:
+        """Distance from the driving line to the paved edge across the road from the car's side."""
+        keep = -1.0 if self.convention.drive_side == "right" else 1.0
+        return np.maximum(b.edge.spec.half_width + keep * np.asarray(off, dtype=float), 0.0)
+
     def _markings(self, b: BuiltEdge, d: int, s_edge, off, pitch, centre) -> np.ndarray:
         """Lane lines and pavement edges beside a stretch of road, ``(n, 6, 3)``.
 
@@ -479,12 +498,13 @@ class _Builder:
             out[ok, k, 0], out[ok, k, 1], out[ok, k, 2] = pts[ok, 0], y[ok], pts[ok, 1]
         return out
 
-    def _add(self, pts, height, roll, mph, markings=None, passing=None, kerb=None) -> int:
+    def _add(self, pts, height, roll, mph, markings=None, passing=None, kerb=None, far=None) -> int:
         self.road_chunk.append(markings is not None)
         self.passing.append(np.zeros(len(pts)) if passing is None else np.asarray(passing, dtype=float))
         if kerb is None:
             kerb = np.full(len(pts), math.inf)
         self.kerb.append(np.asarray(kerb, dtype=float))
+        self.far.append(np.zeros(len(pts)) if far is None else np.asarray(far, dtype=float))
         self.markings.append(
             np.full((len(pts), 6, 3), np.nan) if markings is None else np.asarray(markings, dtype=float)
         )
@@ -609,6 +629,7 @@ class _Builder:
         markings = np.concatenate(self.markings)[keep]
         passing = np.concatenate(self.passing)[keep]
         kerb_room = np.concatenate(self.kerb)[keep]
+        far_room = np.concatenate(self.far)[keep]
         on_road = np.concatenate([np.full(len(c), r) for c, r in zip(self.pts, self.road_chunk)])[keep]
         # Roads are polylines, so a lane sampled from one turns a little at
         # some points and not at all at others.  Averaging each point with its
@@ -653,7 +674,7 @@ class _Builder:
         stops.sort(key=lambda item: item["s"])
         return Route(points=pts, s=s, height=height, roll=roll, mph=mph, stops=stops,
                      maneuvers=maneuvers, lane_changes=lane_changes, pass_shift=passing, legs=self.legs,
-                     lines=markings[:, :4], edges=markings[:, 4:], kerb_room=kerb_room)
+                     lines=markings[:, :4], edges=markings[:, 4:], kerb_room=kerb_room, far_room=far_room)
 
 
 def _stop_for(approach, junction: Junction) -> Optional[dict]:

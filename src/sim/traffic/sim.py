@@ -27,11 +27,15 @@ import numpy as np
 from ..actors.people import PersonSpec, random_cyclist, random_group, random_motorcyclist, random_person_spec, stride_length
 from ..actors.traits import MIXES, random_cyclist_traits, random_driver, random_walker
 from ..actors.vehicles import CAR_PAINTS, FLEET_PAINTS, VEHICLE_MIX, VehicleSpec, _paint, random_vehicle_spec
+from ..indicators import lit
+from .parked import Parked, park
 from .paths import PathTable, Sidewalks, build_paths, build_sidewalks
 
 # What a thing is, as radar and lidar report it (continuing ``ranging.py``'s kinds).
 VEHICLE, PERSON, CYCLIST = 4, 5, 6
 
+PARKED_AIR = 0.4                      # metres a driver leaves beside a parked vehicle
+PARKED_MOST = 1.1                     # ...and the furthest over in the lane it goes to
 PERCEIVE_EVERY = 3                    # steps between one driver's looks at the road
 LOOK_STEP = 4.0                       # metres between the points looked at
 LOOK_COUNT = 18
@@ -160,7 +164,7 @@ def _vehicle_model(seed: int, kind: str) -> Model:
 class Traffic:
     """All the vehicles and people of a world.  See the module docstring."""
 
-    def __init__(self, world, config: Optional[TrafficConfig] = None, seed: int = 0) -> None:
+    def __init__(self, world, config: Optional[TrafficConfig] = None, seed: int = 0, parked=None) -> None:
         self.config = config = config or TrafficConfig()
         if config.mix not in MIXES:
             raise ValueError(f"unknown mix {config.mix!r}; choose from {tuple(MIXES)}")
@@ -198,6 +202,8 @@ class Traffic:
         self._models(int(count), int(walkers), town)
         self._init_vehicles(int(count))
         self._init_walkers(int(walkers) if self.sidewalks is not None else 0)
+        # Vehicles left at the side of the road (``parked``: a level of ``parked.LEVELS``, "random", or none).
+        self.parked: Parked = park(world, self.seed, parked, self.models, _vehicle_model)
         self._ego = Ego(np.array([-1e6, 0.0, -1e6]), np.zeros(3), 0.0)
         self._placed_all = False
         # Stop signs: every line there is (for knowing when the player waits at one),
@@ -281,6 +287,9 @@ class Traffic:
         self.glance, self.phantom, self.swerve = f(), f(), f()
         self.crashed, self.retry, self.pull = f(), f(), f()
         self.brake_light = np.zeros(n, dtype=bool)
+        self.signal = np.zeros(n, dtype=np.int8)             # turn signal on: +1 left, -1 right
+        self.signal_on = f()                                  # ...for how long [s]
+        self.signals = np.ones(n, dtype=bool)                 # whether the driver uses them at all
         self._brake_off = np.zeros(n)            # how long each has been off the brake [s]
         self.wander_phase = self.rng.uniform(0.0, 2.0 * math.pi, (n, 2))
         self.trait: Dict[str, np.ndarray] = {name: f() for name in (
@@ -336,6 +345,8 @@ class Traffic:
         # Most drivers take their turn at a stop sign; some just go.  (Chance of the driver's own, so
         # that nothing else about the traffic changes with it.)
         self.pushy[i] = np.random.default_rng([seed, 7717]).random() < PUSHY.get(self.config.mix, 0.3)
+        # A few never signal (and nobody on a bicycle does here).
+        self.signals[i] = m.kind != "bicycle" and np.random.default_rng([seed, 7718]).random() < 0.93
         spec = m.spec
         table = FLEET_PAINTS if m.kind in ("van", "step_van", "box_truck") else CAR_PAINTS
         if m.people:
@@ -367,6 +378,10 @@ class Traffic:
             x, z, _, _ = paths.sample(np.array([r]), np.array([s]))
             x, z = float(x[0]), float(z[0])
             if math.hypot(x - ego.position[0], z - ego.position[2]) < (45.0 if first else 90.0) + self.rear[i]:
+                continue
+            # Not beside something parked: it would start with a wing in it.
+            parked = getattr(self, "parked", None)
+            if parked is not None and len(parked) and (np.hypot(parked.x - x, parked.z - z) < 12.0 + self.rear[i]).any():
                 continue
             others = self.active.copy()
             others[i] = False
@@ -420,10 +435,48 @@ class Traffic:
             self._stops(dt)
             self._drive(dt)
             self._poses()
+            self._signals(dt)
         if self.wn and not self.scripted:
             self._gather()
             self._walk(dt)
         self.tick += 1
+
+    def _signals(self, dt: float) -> None:
+        """Turn signals on where each route turns or changes lane, off once it has."""
+        table = self.paths.signal
+        if len(table) == 0:
+            return
+        at, _ = self.paths.index(self.route, self.s)
+        want = np.where(self.active & self.signals, table[at], 0).astype(np.int8)
+        self.signal_on = np.where((want != 0) & (want == self.signal), self.signal_on + dt, 0.0)
+        self.signal = want
+
+    def _round_parked(self) -> Tuple[np.ndarray, np.ndarray]:
+        """How far to one side, at least and at most, each vehicle must keep to pass what is parked beside its lane."""
+        p = self.parked
+        least, most = np.full(self.n, -np.inf), np.full(self.n, np.inf)
+        if not len(p) or not self.n:
+            return least, most
+        fx, fz = np.sin(self.yaw)[:, None], np.cos(self.yaw)[:, None]
+        dx, dz = p.x[None, :] - self.x[:, None], p.z[None, :] - self.z[:, None]
+        ahead = dx * fx + dz * fz
+        across = -dx * fz + dz * fx + self.lat[:, None]                 # from its lane's own line
+        reach = self.half_len[:, None] + p.half_len[None, :]
+        near = self.active[:, None] & (ahead > -reach - 3.0) & (ahead < reach + 6.0 + 2.0 * self.v[:, None])
+        room = self.half_wid[:, None] + p.half_wid[None, :] + PARKED_AIR
+        low = np.where(near & (across <= 0.0), across + room, -np.inf).max(axis=1)
+        high = np.where(near & (across > 0.0), across - room, np.inf).min(axis=1)
+        # (No further than a lane allows: what is right in its way is braked for by whoever is behind it.)
+        return np.where(low > 0.0, np.minimum(low, PARKED_MOST), least), np.where(high < 0.0, np.maximum(high, -PARKED_MOST), most)
+
+    def hazard_lamps(self) -> np.ndarray:
+        """Whether each parked vehicle's hazard lights are lit this moment."""
+        p = self.parked
+        return p.hazard & lit(self.time + 0.37 * np.arange(len(p)))
+
+    def lamps(self) -> np.ndarray:
+        """Which way each vehicle's signal lamps are lit this moment (+1 left, -1 right, 0 dark)."""
+        return np.where(lit(self.signal_on), self.signal, 0).astype(np.int8)
 
     def _events(self, dt: float) -> None:
         rng, t = self.rng, self.trait
@@ -745,6 +798,9 @@ class Traffic:
         # A wide vehicle has little lane to drift in: a truck keeps to under half what a car does.
         drift = drift * np.clip((1.5 - self.half_wid) / 0.6, 0.25, 1.0)
         target = self.lat_bias + drift * np.clip(v / 4.0, 0.0, 1.0) + self.swerve
+        # Round whatever is parked at the edge of its lane.
+        least, most = self._round_parked()
+        target = np.minimum(np.maximum(target, least), most)
         # After a crash it eases towards the kerb while it is still rolling.
         target = np.where(self.crashed > 0.0, self.pull, target)
         # Sideways only as fast as it is rolling forward allows: a car that is standing cannot slide.
@@ -1264,20 +1320,26 @@ class Traffic:
 
         ``x, z`` centre, ``y`` height of the ground under it, ``yaw``,
         ``half_len``, ``half_wid``, ``vx, vz``, ``klass`` (:data:`VEHICLE`,
-        :data:`PERSON`, :data:`CYCLIST`) and ``uid``.  A semi is two boxes.
+        :data:`PERSON`, :data:`CYCLIST`), ``uid`` and ``parked`` (see
+        :mod:`.parked`).  A semi is two boxes.
         """
         on = self.active if self.n else np.zeros(0, dtype=bool)
         index, tx, ty, tz, tyaw, _ = self.trailers()
         t_len = np.array([0.5 * self.models[self.model[i]].trailer.length for i in index])
+        p = self.parked
+        still, moving = np.zeros(len(p)), np.zeros(int(on.sum()) + len(index) + self.wn)
         cols = {
-            "x": [self.x[on], tx, self.wx], "z": [self.z[on], tz, self.wz], "y": [self.y[on], ty, self.wy],
-            "yaw": [self.yaw[on], tyaw, self.wyaw],
-            "half_len": [self.half_len[on], t_len, np.where(self.wklass == CYCLIST, 0.85, 0.3)],
-            "half_wid": [self.half_wid[on], np.full(len(index), 1.3), np.full(self.wn, 0.3)],
-            "vx": [self.vx[on], self.vx[index], self.wvx], "vz": [self.vz[on], self.vz[index], self.wvz],
-            "klass": [self.klass[on], np.full(len(index), VEHICLE), self.wklass],
-            "uid": [self.uid[on], self.uid[index], self.wuid],
-            "turn": [self.turn[on], self.turn[index], np.zeros(self.wn)],
+            "x": [self.x[on], tx, self.wx, p.x], "z": [self.z[on], tz, self.wz, p.z], "y": [self.y[on], ty, self.wy, p.y],
+            "yaw": [self.yaw[on], tyaw, self.wyaw, p.yaw],
+            "half_len": [self.half_len[on], t_len, np.where(self.wklass == CYCLIST, 0.85, 0.3), p.half_len],
+            "half_wid": [self.half_wid[on], np.full(len(index), 1.3), np.full(self.wn, 0.3), p.half_wid],
+            "vx": [self.vx[on], self.vx[index], self.wvx, still], "vz": [self.vz[on], self.vz[index], self.wvz, still],
+            "klass": [self.klass[on], np.full(len(index), VEHICLE), self.wklass, np.full(len(p), VEHICLE)],
+            "uid": [self.uid[on], self.uid[index], self.wuid, p.uid],
+            "turn": [self.turn[on], self.turn[index], np.zeros(self.wn), still],
+            "signal": [self.signal[on].astype(float), self.signal[index].astype(float), np.zeros(self.wn), still],
+            # Left at the side of the road: 1 parked, 2 with its hazard lights on.
+            "parked": [moving, np.where(p.hazard, 2.0, 1.0)],
         }
         return {name: np.concatenate(parts) for name, parts in cols.items()}
 

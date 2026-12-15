@@ -37,8 +37,10 @@ import numpy as np
 from .carmodel import mount_pose
 
 # What a return came off.
-GROUND, STRUCTURE, BUILDING, SIGN, VEHICLE, PERSON, CYCLIST = 0, 1, 2, 3, 4, 5, 6
-KIND_NAMES = ("ground", "structure", "building", "sign", "vehicle", "person", "cyclist")
+# Things lying in the road: those that give the radar a return (metal, stone), and the litter
+# that gives it nothing (lidar sees both).
+GROUND, STRUCTURE, BUILDING, SIGN, VEHICLE, PERSON, CYCLIST, THING, LITTER = 0, 1, 2, 3, 4, 5, 6, 7, 8
+KIND_NAMES = ("ground", "structure", "building", "sign", "vehicle", "person", "cyclist", "thing", "litter")
 
 _VERTEX = """
 #version 330
@@ -136,7 +138,15 @@ class RangeRenderer:
             # The road's potholes and paint are a few centimetres of nothing at this scale.
             for name in ("deck", "skirt"):
                 parts.append((road[name].reshape(-1, 7)[:, :3], GROUND))
-            parts.append((road["structures"].reshape(-1, 10)[:, :3], STRUCTURE))
+            structures = road["structures"].reshape(-1, 10)[:, :3]
+            radar = np.asarray(getattr(world, "debris_radar", np.zeros(0, dtype=bool)), dtype=bool)
+            debris = len(radar) if len(radar) <= len(structures) else 0
+            parts.append((structures[:len(structures) - debris], STRUCTURE))
+            if debris:
+                # The things lying in the road, at the end of the structures (see ``World.road_vertices``).
+                lying = structures[len(structures) - debris:]
+                parts.append((lying[radar], THING))
+                parts.append((lying[~radar], LITTER))
             furniture = world.furniture
             parts.append((np.asarray(furniture.posts).reshape(-1, 7)[:, :3], SIGN))
             parts.append((np.asarray(furniture.signal_static).reshape(-1, 10)[:, :3], SIGN))
@@ -499,7 +509,8 @@ class Radar:
         r, n, k, d = ranges[0], normals[0], kinds[0], directions[0]
         # A vehicle or a person is seen whatever angle it is met at: there is always
         # some corner of it to send the beam back.
-        seen = (r > 0.0) & (k != GROUND) & ((k >= VEHICLE) | (-(d * n).sum(axis=-1) >= cfg.min_return))
+        # Litter lying in the road (cloth, wood, plastic, card) sends nothing back.
+        seen = (r > 0.0) & (k != GROUND) & (k != LITTER) & ((k >= VEHICLE) | (-(d * n).sum(axis=-1) >= cfg.min_return))
         hit = d[seen] * r[seen][:, None]
         # How fast each is moving along the radar's own line, for ``read``.
         self._speeds = renderer.velocities[0][seen] @ forward
@@ -627,6 +638,6 @@ class Radar:
 
 
 __all__ = [
-    "GROUND", "STRUCTURE", "BUILDING", "SIGN", "VEHICLE", "PERSON", "CYCLIST", "KIND_NAMES", "Lidar", "LidarConfig", "LidarScan", "Radar",
+    "GROUND", "STRUCTURE", "BUILDING", "SIGN", "VEHICLE", "PERSON", "CYCLIST", "THING", "LITTER", "KIND_NAMES", "Lidar", "LidarConfig", "LidarScan", "Radar",
     "RadarConfig", "RadarScan", "RadarTrack", "RangeRenderer",
 ]

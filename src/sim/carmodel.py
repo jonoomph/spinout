@@ -116,6 +116,9 @@ DARK = (0.07, 0.07, 0.08, 1.0)
 TRIM = (0.16, 0.16, 0.17, 1.0)
 HEADLIGHT = (0.95, 0.95, 0.85, 1.0)
 TAILLIGHT = (0.75, 0.05, 0.04, 1.0)
+# A turn signal's lamp, lit: amber, one over, which the car's shaders take for a lamp that
+# shines by itself (unshaded) rather than a colour lit by the sun.
+SIGNAL_LIT = (2.0, 1.58, 1.06)
 PLATE = (0.88, 0.88, 0.84, 1.0)
 TYRE = (0.06, 0.06, 0.065, 1.0)
 RIM = (0.66, 0.67, 0.70, 1.0)
@@ -485,6 +488,26 @@ def _placed(triangles: np.ndarray, matrix: np.ndarray, origin: np.ndarray) -> np
     return out
 
 
+_SIGNAL_LAMPS: dict = {}
+
+
+def signal_lamps(model: CarModel) -> dict:
+    """Which of the body's vertices blink for each turn signal: ``{"left": mask, "right": mask}``.
+
+    The lamps at the corners, front and back (not a bar across the middle of the tail).
+    """
+    found = _SIGNAL_LAMPS.get(id(model))
+    if found is None or found[0] is not model:
+        tri = np.asarray(model.triangles)
+        colour = tri[:, 6:10]
+        lamp = np.all(np.isclose(colour, HEADLIGHT), axis=1) | np.all(np.isclose(colour, TAILLIGHT), axis=1)
+        x = np.repeat(tri[:, 0].reshape(-1, 3).mean(axis=1), 3) if len(tri) % 3 == 0 else tri[:, 0]
+        # The model's +x is the car's right.
+        found = (model, {"left": lamp & (x < -0.3), "right": lamp & (x > 0.3)})
+        _SIGNAL_LAMPS[id(model)] = found
+    return found[1]
+
+
 def body_vertices(car, model: CarModel) -> np.ndarray:
     """The painted body in the world: ``(n, 10)`` x y z, normal, r g b a."""
     return _placed(model.triangles, rotation_matrix(car.body.rot), np.asarray(car.body.pos, dtype=float))
@@ -525,5 +548,5 @@ def mount_height(car, name: str) -> float:
 
 __all__ = [
     "BodyStyle", "CarModel", "STYLES", "SENSORS", "build_car_model", "car_model", "body_vertices",
-    "wheel_vertices", "wire_vertices", "mount_pose", "mount_height", "rotation_matrix",
+    "wheel_vertices", "wire_vertices", "signal_lamps", "SIGNAL_LIT", "mount_pose", "mount_height", "rotation_matrix",
 ]

@@ -71,6 +71,12 @@ class World:
                 self._meshes["structures"] = np.concatenate(
                     [self._meshes["structures"], self.streetscape.astype("f4").ravel()]
                 )
+            # Things lying in the road (see ``debris.py``) come last, so the radar can tell them.
+            debris = getattr(self, "debris", None)
+            if debris is not None and len(debris):
+                self._meshes["structures"] = np.concatenate(
+                    [self._meshes["structures"], np.asarray(debris, dtype="f4").ravel()]
+                )
         return self._meshes
 
     # -- used by the picture tool --------------------------------------

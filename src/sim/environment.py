@@ -197,6 +197,7 @@ class Environment:
         self.step_count = 0
         self.time = 0.0
         self.episode_cost = 0.0
+        self.struck, self._struck_ids = [], set()
         self.distance_m = 0.0
         self.top_speed = 0.0
         self.plan: Dict = {}
@@ -417,6 +418,8 @@ class Environment:
         self._last_car_camera_mode = 0
         self.wind_vectors_enabled = False
         self.scenario = None
+        self.debris = None
+        self.holes = None
         if self.cfg.get("scenario"):
             # A scenario level is driven in the dry, at noon.
             for key, value in (("weather", "dry"), ("precipitation", "none"), ("sun_time_hours", 12.0)):
@@ -505,6 +508,17 @@ class Environment:
 
                 self.scenario = Scenario(str(scenario), self.world, seed=int(self.cfg.get("seed") or 0))
                 self.scenario.furnish(self.world)
+            self.debris = None
+            amount = self.cfg.get("debris", "random")
+            if not scenario and amount not in (0, 0.0, False, None, "none"):
+                # Things lying in the road (on most drives none): their own stream of chance, so
+                # the rest is as it was.  ``debris`` is a level (see ``debris.LEVELS``) or "random".
+                from .debris import scatter
+
+                self.debris = scatter(self.world, int(self.world.look_seed), amount)
+            from .holes import Holes
+
+            self.holes = Holes.of(self.world)
             self.terrain = self.world.terrain
             self.plan = self.world.plan
             rp = self.world.route.drive_line
@@ -560,6 +574,7 @@ class Environment:
         self.step_count = 0
         self.time = 0.0
         self.episode_cost = 0.0
+        self.struck, self._struck_ids = [], set()
         self.distance_m = 0.0
         self.top_speed = 0.0
         self.termination_reason = None
@@ -579,6 +594,7 @@ class Environment:
         from .traffic.collide import CRASH_PENALTIES, Obstacles
 
         self.crash = None
+        self.struck: List[dict] = []                     # what lying in the road has been hit, and its cost
         self.traffic = None
         self.props = None
         self.crash_penalties = {**CRASH_PENALTIES, **(self.cfg.get("crash_penalties") or {})}
@@ -597,8 +613,14 @@ class Environment:
             self.props = scenario
             return
         config = traffic_config(self.cfg.get("traffic"), np.random.default_rng([seed, 811]))
+        # Vehicles left at the side of the road: most drives have none, a few a great many
+        # (``traffic.parked.LEVELS``).  ``parked`` is a level, or "random"; they come with the traffic,
+        # or alone where a level is asked for by name.
+        parked = self.cfg.get("parked", "random")
+        if config is None and isinstance(parked, str) and parked not in ("random", "none"):
+            config = traffic_config({"vehicles": 0, "walkers": 0}, None)
         if config is not None:
-            self.traffic = Traffic(world, config, seed=seed)
+            self.traffic = Traffic(world, config, seed=seed, parked=parked)
 
     def _sign_image(self, key):
         """The face of a sign, ``key`` = (kind, look seed, text); each is drawn once per world."""
@@ -760,6 +782,62 @@ class Environment:
         return find_hit(position, velocity, yaw, 0.5 * length, 0.5 * width, position[1] - self.car.cg_height_m,
                         height, self.obstacles, self.traffic)
 
+    def _strike_debris(self) -> List[dict]:
+        """What lying in the road the car has just run into: each costs once, and the drive goes on."""
+        debris = getattr(self, "debris", None)
+        if debris is None or not len(debris) or not self.cfg.get("collisions", True):
+            return []
+        position, velocity, yaw, length, width, height = self._ego_box()
+        bottom = float(position[1]) - self.car.cg_height_m
+        hit = debris.struck(float(position[0]), float(position[2]), yaw, 0.5 * length, 0.5 * width, bottom,
+                            bottom + height, wheels=self._wheel_points(), tyre=float(self.car.tire_width),
+                            clearance=float(getattr(self.car, "ground_clearance", 0.15)))
+        done = self.__dict__.setdefault("_struck_ids", set())
+        out = []
+        if not hasattr(self, "struck"):
+            self.struck = []
+        for i in hit:
+            if int(i) in done:
+                continue
+            done.add(int(i))
+            from .debris import UID_BASE, strike_cost
+
+            item = debris.items[int(i)]
+            speed = float(math.hypot(velocity[0], velocity[2]))
+            strike = {"kind": item.kind, "penalty": round(strike_cost(item, speed), 1), "speed": speed,
+                      "position": (item.x, item.z), "uid": UID_BASE + int(i)}
+            self.struck.append(strike)
+            out.append(strike)
+            self.hud_note(f"Hit a {item.kind}", f"+{strike['penalty']:.0f}")
+        return out
+
+    def _wheel_points(self) -> np.ndarray:
+        """Where each wheel meets the road, ``(x, z)``."""
+        body = self.car.body
+        return np.array([[p[0], p[2]] for p in (body.pos + body.rot.rotate(w.rel_pos) for w in self.car.wheels)])
+
+    def _strike_holes(self) -> List[dict]:
+        """Potholes a wheel has just dropped into: each costs once, and the drive goes on."""
+        holes = getattr(self, "holes", None)
+        if holes is None or not len(holes) or not self.cfg.get("collisions", True):
+            return []
+        from .holes import UID_BASE, drop_cost
+
+        under = holes.under(self._wheel_points())
+        done = self.__dict__.setdefault("_struck_ids", set())
+        speed = float(math.hypot(self.car.body.vel[0], self.car.body.vel[2]))
+        out = []
+        for i in sorted({int(i) for i in under if i >= 0}):
+            if UID_BASE + i in done:
+                continue
+            done.add(UID_BASE + i)
+            strike = {"kind": "pothole", "penalty": round(drop_cost(float(holes.depth[i]), speed), 1), "speed": speed,
+                      "position": (float(holes.x[i]), float(holes.z[i])), "uid": UID_BASE + i}
+            self.struck.append(strike)
+            out.append(strike)
+            self.hud_note("Hit a pothole", f"+{strike['penalty']:.0f}")
+        return out
+
     def _set_surface(self, weather: str, terrain_type: str) -> None:
         """Update terrain/weather without regenerating the world."""
         weather_override = self.cfg.get("weather") if self.cfg.get("weather") in ("dry", "wet") else None
@@ -915,6 +993,7 @@ class Environment:
         self.step_count = 0
         self.time = 0.0
         self.episode_cost = 0.0
+        self.struck, self._struck_ids = [], set()
         self.distance_m = 0.0
         self.top_speed = 0.0
         self.termination_reason = None
@@ -1300,6 +1379,8 @@ class Environment:
         """Move the turn-signal stalk: ``"left"``, ``"right"`` or ``""`` for off."""
         if side not in ("", "left", "right"):
             raise ValueError(f"turn signal is 'left', 'right' or '', not {side!r}")
+        if side != getattr(self, "turn_signal", ""):
+            self._signal_since = float(getattr(self, "time", 0.0))
         self.turn_signal = side
         self._signal_turned = False
 
@@ -1910,6 +1991,11 @@ class Environment:
             if not wire:
                 model = car_model(self.car, sensors)
                 body = body_vertices(self.car, model)
+                if self.turn_signal:
+                    from .carmodel import SIGNAL_LIT, signal_lamps
+                    from .indicators import lit
+                    if lit(self.time - getattr(self, "_signal_since", 0.0)):
+                        body[signal_lamps(model)[self.turn_signal], 6:9] = SIGNAL_LIT
                 if getattr(self, "_inside_view", False):
                     body = body[~np.all(np.isclose(body[:, 6:10], GLASS), axis=1)]
                 self.render_ctx.render_car_solid(
@@ -1934,6 +2020,8 @@ class Environment:
         """How the drive has gone so far, as ``(label, value)`` rows for a person to read."""
         rows: List[Tuple[str, str]] = []
         penalties = float(self.crash["penalty"]) if getattr(self, "crash", None) else 0.0
+        struck = getattr(self, "struck", None) or []
+        penalties += sum(float(s["penalty"]) for s in struck)
         rows.append(("Score (cost, lower is better)", f"{self.episode_cost:,.0f}"))
         rows.append(("  time", f"{self.episode_cost - penalties:,.0f}"))
         rows.append(("  penalties", f"{penalties:,.0f}"))
@@ -1958,6 +2046,8 @@ class Environment:
         lights = [p for p in stops if p.kind == "signal" and p.cleared]
         if lights:
             rows.append(("Red lights run", f"{sum(1 for p in lights if p.ran)} of {len(lights)}"))
+        if struck:
+            rows.append(("Junk hit", f"{len(struck)} ({sum(float(s['penalty']) for s in struck):,.0f})"))
         crash = getattr(self, "crash", None)
         if crash:
             rows.append(("Crash", f"hit a {crash['kind']} at {crash['speed'] * 2.23694:.0f} mph"))
@@ -2365,6 +2455,9 @@ class Environment:
         self.distance_m += speed_now * self.dt
         self.top_speed = max(self.top_speed, speed_now)
         hit = self._step_traffic()
+        struck = self._strike_debris() + self._strike_holes()
+        for strike in struck:
+            step_cost += strike["penalty"]
         if hit is not None:
             self.crash = {"kind": hit.kind, "penalty": float(self.crash_penalties.get(hit.kind, 0.0)),
                           "speed": hit.speed, "position": hit.position, "uid": hit.uid}
@@ -2409,6 +2502,8 @@ class Environment:
             info["controller"] = self._controller.name
         if hit is not None:
             info["crash"] = dict(self.crash)
+        if struck:
+            info["struck"] = struck
         if self.traffic is not None:
             info["traffic"] = self.traffic.summary()
         if terminated:

@@ -109,7 +109,9 @@ def town_env():
 
 def test_the_world_knows_what_stands_in_it(town_env):
     obstacles = town_env.obstacles
-    assert len(obstacles.box) == len(town_env.buildings["instances"]) > 10
+    assert obstacles.box_kind.count("building") == len(town_env.buildings["instances"]) > 10
+    # (Not what lies in the road: striking that costs, but is no crash; see ``debris.py``.)
+    assert "debris" not in obstacles.box_kind
     kinds = set(obstacles.post_kind)
     assert {"sign", "pole", "tree"} <= kinds
     assert len(obstacles.post) > 200

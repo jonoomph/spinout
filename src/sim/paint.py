@@ -152,6 +152,8 @@ void main() {
     float is_glass = step(distance(v_color.rgb, glass), 0.01);
     float shine = max(is_paint * gloss, is_glass * 0.8);
     if (shine > 0.0) col = glossy(col, v_pos, N, shine, is_glass);
+    // A lamp that is lit shines by itself: its colour comes one over (see ``carmodel.SIGNAL_LIT``).
+    if (v_color.r > 1.5) col = v_color.rgb - 1.0;
     fragColor = vec4(pow(max(fogged(col, v_pos), 0.0), vec3(1.0 / 2.2)), v_color.a);
 }
 """

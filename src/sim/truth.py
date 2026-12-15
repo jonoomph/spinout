@@ -57,6 +57,9 @@ class FairPlay:
     occlude: bool = True
 
 
+#: The height taken for whatever does not say: well above any car's underside [m].
+TALL = 2.0
+
 @dataclass
 class Known:
     """Road users as the driver knows them, in the car's frame (one entry each).
@@ -84,12 +87,21 @@ class Known:
     heading: np.ndarray            # its heading less the car's [rad]
     accel: Optional[np.ndarray] = None
     turn: Optional[np.ndarray] = None         # how fast its road is turning it, to the right positive [rad/s]
+    signal: Optional[np.ndarray] = None       # the turn signal it shows: +1 left, -1 right, 0 none
+    height: Optional[np.ndarray] = None       # how high it stands off the road [m]; a hole, how deep (negative)
+    parked: Optional[np.ndarray] = None       # a vehicle left at the side of the road: 1 parked, 2 with its hazard lights on
 
     def __post_init__(self) -> None:
         if self.accel is None:
             self.accel = np.zeros(len(self.uid))
         if self.turn is None:
             self.turn = np.zeros(len(self.uid))
+        if self.signal is None:
+            self.signal = np.zeros(len(self.uid))
+        if self.height is None:
+            self.height = np.full(len(self.uid), TALL)
+        if self.parked is None:
+            self.parked = np.zeros(len(self.uid))
 
     def __len__(self) -> int:
         return len(self.uid)
@@ -116,11 +128,20 @@ def boxes_of(env) -> Optional[Dict[str, np.ndarray]]:
     props = getattr(env, "props", None)
     if props is not None:
         parts.append(props.boxes())
+    debris = getattr(env, "debris", None)
+    if debris is not None and len(debris):
+        parts.append(debris.boxes())
+    holes = getattr(env, "holes", None)
+    if holes is not None and len(holes):
+        parts.append(holes.boxes())
     if not parts:
         return None
     for p in parts:
-        # How fast each is turning with its road [rad/s]: nothing, for what does not say.
+        # How fast each is turning with its road [rad/s], and the signal it shows: nothing, for what does not say.
         p.setdefault("turn", np.zeros(len(p["x"])))
+        p.setdefault("signal", np.zeros(len(p["x"])))
+        p.setdefault("height", np.full(len(p["x"]), TALL))         # (anyone, any vehicle: taller than a car's underside)
+        p.setdefault("parked", np.zeros(len(p["x"])))
     if len(parts) == 1:
         return parts[0]
     return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
@@ -198,12 +219,19 @@ class TruthView:
                 axis = np.column_stack([np.sin(yaw), np.cos(yaw)])
                 index = {int(c): j for j, c in enumerate(cars)}
                 own = np.array([index.get(int(i), -1) for i in near])
-                targets = np.column_stack([x[near], z[near]])
-                hidden = _hidden(e, targets, np.column_stack([x[cars], z[cars]]), axis,
-                                 boxes["half_len"][cars], boxes["half_wid"][cars], own)
+                # Seen if any of it is: its middle, or a corner (the side of the second car of a
+                # parked row shows past the first, though its middle does not).
+                fy = boxes["yaw"][near]
+                ax, az = np.sin(fy) * boxes["half_len"][near], np.cos(fy) * boxes["half_len"][near]
+                wx, wz = np.cos(fy) * boxes["half_wid"][near], -np.sin(fy) * boxes["half_wid"][near]
+                hidden = np.ones(len(near), dtype=bool)
+                for along, across in ((0.0, 0.0), (0.9, 0.9), (0.9, -0.9), (-0.9, 0.9), (-0.9, -0.9)):
+                    targets = np.column_stack([x[near] + along * ax + across * wx, z[near] + along * az + across * wz])
+                    hidden &= _hidden(e, targets, np.column_stack([x[cars], z[cars]]), axis,
+                                      boxes["half_len"][cars], boxes["half_wid"][cars], own)
                 near = near[~hidden]
         return {k: np.asarray(boxes[k])[near] for k in
-                ("uid", "x", "z", "vx", "vz", "yaw", "half_len", "half_wid", "klass", "turn")}
+                ("uid", "x", "z", "vx", "vz", "yaw", "half_len", "half_wid", "klass", "turn", "signal", "height", "parked")}
 
     def look(self, env) -> Known:
         """Update and return :attr:`known`: road users as the driver knows them now."""
@@ -265,7 +293,8 @@ class TruthView:
             else:
                 x, z = x + went * vx * age, z + went * vz * age
                 vx, vz = keeps * vx, keeps * vz
-            rows.append((uid, x, z, vx, vz, yaw, snap["half_len"][j], snap["half_wid"][j], snap["klass"][j], accel, turn))
+            rows.append((uid, x, z, vx, vz, yaw, snap["half_len"][j], snap["half_wid"][j], snap["klass"][j], accel, turn,
+                         snap["signal"][j], snap["height"][j], snap["parked"][j]))
         a = np.array(rows, dtype=float)
         self.known = self._in_car_frame(env, a)
         return self.known
@@ -292,7 +321,9 @@ class TruthView:
         return Known(uid=a[:, 0].astype(np.int64), kind=a[:, 8].astype(np.int64), ahead=ahead, left=left,
                      centre_ahead=c_ahead, centre_left=c_left, speed=speed, cross=cross,
                      half_len=hl, half_wid=hw, heading=heading,
-                     accel=a[:, 9] if a.shape[1] > 9 else None, turn=a[:, 10] if a.shape[1] > 10 else None)
+                     accel=a[:, 9] if a.shape[1] > 9 else None, turn=a[:, 10] if a.shape[1] > 10 else None,
+                     signal=a[:, 11] if a.shape[1] > 11 else None, height=a[:, 12] if a.shape[1] > 12 else None,
+                     parked=a[:, 13] if a.shape[1] > 13 else None)
 
 
 __all__ = ["FairPlay", "Known", "ROAD_USERS", "THING", "TruthView", "boxes_of"]

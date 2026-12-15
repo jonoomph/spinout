@@ -13,6 +13,7 @@ from .follow import FollowGains, Lead, LeadFinder, follow_accel
 from .hazards import VEHICLE, Decider, Decision, Gains, Path, Turns
 from .longitudinal import SpeedController, SpeedGains
 from .overtake import PassGains, Passer, RouteAhead
+from src.sim.indicators import route_signals, signal_at
 from src.sim.blindspot import blind_spot
 from src.sim.carmodel import mount_pose
 from src.sim.control_api import DriverCommand, TelemetrySnapshot
@@ -553,6 +554,7 @@ class PIDDriveController(PIDSteeringController):
         self._avoid_users = None
         self._road: Optional[RouteAhead] = None
         self._signalled = ""
+        self._spans = None              # the route, and where along it the signal is on
         self.lead: Optional[Lead] = None
         #: True while the lead, not the plan, sets the car's speed.
         self.following = False
@@ -607,6 +609,11 @@ class PIDDriveController(PIDSteeringController):
             change = move.changing(s, reach=max(3.0 * telemetry.state.v_ego, 30.0))
             if change is not None:
                 side = change[0]
+        if not side:
+            # The route's own turns and lane changes: on in good time, off once done.
+            if self._spans is None or self._spans[0] is not route:
+                self._spans = (route, route_signals(route))
+            side = {1: "left", -1: "right"}.get(signal_at(self._spans[1], s), "")
         self._signal(side)
 
     def _keep_clear_off(self) -> None:
@@ -623,6 +630,12 @@ class PIDDriveController(PIDSteeringController):
         route = getattr(getattr(self._env, "world", None), "route", None)
         over = getattr(route, "kerb_room_over", None)
         return math.inf if over is None else over(s0, s1)
+
+    def _far_room(self, s0: float, s1: float) -> float:
+        """Least room from the route's line to the paved edge across the road between two stations."""
+        route = getattr(getattr(self._env, "world", None), "route", None)
+        over = getattr(route, "far_room_over", None)
+        return 0.0 if over is None else over(s0, s1)
 
     def _keep_clear(self, telemetry: TelemetrySnapshot, dt: float) -> Decision:
         """The one decision about everything else on the road, put into the plan."""
@@ -642,7 +655,7 @@ class PIDDriveController(PIDSteeringController):
         if path is not None and speed.ready:
             ahead = np.arange(0.0, self.decider.gains.reach + 1e-9, 2.0)
             pace = (ahead, np.interp(s + ahead, speed.s, speed.cap))
-        decision = self.decider.step(known, path, s, v, want, side, dt, kerb=self._kerb_room,
+        decision = self.decider.step(known, path, s, v, want, side, dt, kerb=self._kerb_room, far=self._far_room,
                                      stop_ahead=stop, line_ahead=line, lines=self._lines(now) if path is not None else None,
                                      pace=pace)
         planner.nudge = decision.nudge

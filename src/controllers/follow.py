@@ -200,7 +200,9 @@ class LeadFinder:
         # the corner the car is coming to is a street away, not a few metres off the nose.
         gap = np.where(np.isnan(on), ahead, np.maximum(on - self.users.along, 0.1))
         pace = np.where(np.isnan(on), speed, along_line)
-        mine = (np.abs(beside) < g.corridor + g.widen * gap) & (pace > -g.oncoming) & (users.kind != THING)
+        # (Nor a vehicle left parked at the side of the road: it is not the back of a queue.)
+        mine = ((np.abs(beside) < g.corridor + g.widen * gap) & (pace > -g.oncoming) & (users.kind != THING)
+                & ~(users.parked > 0))
         if not mine.any():
             return None
         i = int(np.flatnonzero(mine)[np.argmin(gap[mine])])

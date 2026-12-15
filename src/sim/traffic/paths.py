@@ -20,6 +20,7 @@ import math
 
 import numpy as np
 
+from ..indicators import route_signals
 from ..roads.route import build_route
 
 MPH = 0.44704
@@ -56,6 +57,7 @@ class PathTable:
     length: np.ndarray
     stops: List[List[Stop]] = field(default_factory=list)
     at_border: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
+    signal: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int8))   # turn signal: +1 left, -1 right
 
     @property
     def count(self) -> int:
@@ -90,7 +92,7 @@ def build_paths(world, seed: int, per_start: int = 2) -> PathTable:
     rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, 9173])
     width, height = float(world.terrain.width), float(world.terrain.height)
     cols = {name: [] for name in ("x", "z", "y", "yaw", "roll", "limit", "bend")}
-    base, length, stops, border = [], [], [], []
+    base, length, stops, border, signals = [], [], [], [], []
     at = 0
     for edge in net.edges.values():
         for direction in ((1,) if edge.spec.one_way else (1, -1)):
@@ -114,6 +116,10 @@ def build_paths(world, seed: int, per_start: int = 2) -> PathTable:
                                      ("roll", np.interp(s, route.s, route.roll)),
                                      ("limit", np.interp(s, route.s, route.mph) * MPH), ("bend", bend)):
                     cols[name].append(np.append(values, values[-1]))
+                signal = np.zeros(len(s) + 1, dtype=np.int8)
+                for on, off, side in route_signals(route):
+                    signal[np.flatnonzero((s >= on) & (s <= off))] = side
+                signals.append(signal)
                 base.append(at)
                 length.append(float(s[-1]))
                 at += len(s) + 1
@@ -126,7 +132,7 @@ def build_paths(world, seed: int, per_start: int = 2) -> PathTable:
     return PathTable(
         **{name: np.concatenate(values) for name, values in cols.items()},
         base=np.asarray(base, dtype=np.int64), length=np.asarray(length), stops=stops,
-        at_border=np.asarray(border, dtype=bool),
+        at_border=np.asarray(border, dtype=bool), signal=np.concatenate(signals),
     )
 
 

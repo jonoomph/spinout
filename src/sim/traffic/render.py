@@ -23,7 +23,7 @@ import numpy as np
 from ..actors.mesh import Part, wheel_pose
 from ..actors.people import build_person, build_rider, pose_person, pose_rider
 from ..actors.vehicles import build_vehicle
-from .sim import CYCLIST, Model, Traffic
+from .sim import CYCLIST, VEHICLE, Model, Traffic
 
 MAX_BONES = 48
 WHEEL_ROWS = 32          # poses in one turn of a wheel
@@ -35,8 +35,10 @@ INSTANCE_FORMAT = "3f 3f 3f 3f 3f 1f 1f 2f /i"
 INSTANCE_NAMES = ("i_pos", "i_rot", "i_paint", "i_second", "i_anim", "i_brake", "i_fade", "i_id")
 MAX_INSTANCES = 192      # of one mesh
 
-# Tags: how a vertex takes its colour.
+# Tags: how a vertex takes its colour.  A lamp to one side of the middle also blinks amber
+# when that side's turn signal is lit.
 PLAIN, FIRST, SECOND, GLASS, HEADLIGHT, TAILLIGHT = 0.0, 1.0, 2.0, 3.0, 4.0, 5.0
+HEAD_SIGNAL, TAIL_SIGNAL = 6.0, 7.0
 
 
 @dataclass
@@ -77,6 +79,11 @@ def _tagged(model, first: Part, second: Optional[Part]) -> np.ndarray:
     out[parts == int(Part.GLASS), 10] = GLASS
     out[parts == int(Part.HEADLIGHT), 10] = HEADLIGHT
     out[parts == int(Part.TAILLIGHT), 10] = TAILLIGHT
+    # The lamps at the corners (not one in the middle, as on a motorcycle, nor a bar across
+    # the tail) are the turn signals as well: a whole triangle to one side.
+    corner = np.repeat(np.abs(tri[:, 0].reshape(-1, 3).mean(axis=1)) > 0.3, 3) if len(tri) % 3 == 0 else np.zeros(len(tri), bool)
+    out[corner & (parts == int(Part.HEADLIGHT)), 10] = HEAD_SIGNAL
+    out[corner & (parts == int(Part.TAILLIGHT)), 10] = TAIL_SIGNAL
     return out
 
 
@@ -148,7 +155,7 @@ in vec3 i_rot;        // yaw, pitch, roll
 in vec3 i_paint;
 in vec3 i_second;
 in vec3 i_anim;       // first pose row, second pose row, blend
-in float i_brake;
+in float i_brake;      // brake light, plus 2 for the left signal lit and 4 for the right
 in float i_fade;
 in vec2 i_id;         // kind, slot (for radar and lidar)
 
@@ -228,11 +235,14 @@ void main() {
     vec3 col = lambert + spec * light_color;
     // Lamps give their own light, whatever lights them: headlights when lit, tail lights
     // dimly, brake lights brightly.  An unlit lens is a dark red, so a lit one stands out by day.
-    if (in_tag > 3.5 && in_tag < 4.5) col = max(col, base * lamps_on);
-    if (in_tag > 4.5) {
-        float glow = max(0.55 * lamps_on, i_brake);
-        col = mix(col * 0.6, vec3(1.0, 0.04 + 0.04 * i_brake, 0.03 + 0.02 * i_brake), glow);
+    float brake = mod(i_brake, 2.0);
+    float signal = in_vert.x < 0.0 ? mod(floor(i_brake * 0.5 + 0.01), 2.0) : floor(i_brake * 0.25 + 0.01);
+    if ((in_tag > 3.5 && in_tag < 4.5) || (in_tag > 5.5 && in_tag < 6.5)) col = max(col, base * lamps_on);
+    if ((in_tag > 4.5 && in_tag < 5.5) || in_tag > 6.5) {
+        float glow = max(0.55 * lamps_on, brake);
+        col = mix(col * 0.6, vec3(1.0, 0.04 + 0.04 * brake, 0.03 + 0.02 * brake), glow);
     }
+    if (in_tag > 5.5) col = mix(col, vec3(1.0, 0.62, 0.08), signal);
 
     color = vec4(min(col, vec3(1.0)), in_color.a);
     v_fade = i_fade;
@@ -429,15 +439,24 @@ class TrafficView:
         if t.n:
             near = np.where(t.active & (np.abs(t.x - cx) < radius) & (np.abs(t.z - cz) < radius))[0]
             mesh_ids = np.asarray(self.mesh_index)[t.model[near]]
+            lamps = t.brake_light + 2.0 * (t.lamps() > 0) + 4.0 * (t.lamps() < 0)
             add(mesh_ids, t.x[near], t.y[near], t.z[near], t.yaw[near], t.pitch[near], t.roll[near], t.paint[near],
-                t.paint2[near], t.odo[near], None, t.brake_light[near], t.klass[near], t.vx[near], t.vz[near])
+                t.paint2[near], t.odo[near], None, lamps[near], t.klass[near], t.vx[near], t.vz[near])
             if self.trailer_index:
                 index, x, y, z, yaw, pitch = t.trailers()
                 keep = np.isin(index, near)
                 index, x, y, z, yaw, pitch = index[keep], x[keep], y[keep], z[keep], yaw[keep], pitch[keep]
                 mesh_ids = np.array([self.trailer_index[int(t.model[i])] for i in index], dtype=np.int64)
                 add(mesh_ids, x, y, z, yaw, pitch, t.roll[index], t.paint[index], t.paint2[index], t.odo[index], None,
-                    t.brake_light[index], t.klass[index], t.vx[index], t.vz[index])
+                    lamps[index], t.klass[index], t.vx[index], t.vz[index])
+        p = t.parked
+        if len(p):
+            near = np.where((np.abs(p.x - cx) < radius) & (np.abs(p.z - cz) < radius))[0]
+            zeros = np.zeros(len(near))
+            # (Both signal lamps at once: its hazard lights.)
+            add(np.asarray(self.mesh_index)[p.model[near]], p.x[near], p.y[near], p.z[near], p.yaw[near], zeros,
+                p.roll[near], p.paint[near], p.paint2[near], zeros, None, 6.0 * t.hazard_lamps()[near],
+                np.full(len(near), VEHICLE), zeros, zeros)
         if t.wn:
             near = np.where((np.abs(t.wx - cx) < radius) & (np.abs(t.wz - cz) < radius))[0]
             mesh_ids = np.asarray(self.mesh_index)[t.wmodel[near]]

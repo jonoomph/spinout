@@ -81,6 +81,7 @@ class StopPoint:
     # Live state, managed by :class:`SpeedPlanner`.
     cleared: bool = False
     committed: bool = False   # decided to drive through (green, or late yellow)
+    stopping: bool = False    # decided to stop for this yellow: kept to, not thought again every metre
     arrived_at: Optional[float] = None
     ran: bool = False         # passed without stopping
 
@@ -468,16 +469,19 @@ class SpeedPlanner:
     def _signal_wants_stop(self, p: StopPoint, s_now: float, v_now: float, time: float) -> bool:
         state = p.state_fn(time) if p.state_fn else "green"
         if state == "green":
-            p.committed = False
+            p.committed = p.stopping = False
             return False
         if p.committed:
             return False
         dist = p.s - s_now
-        if state == "yellow":
-            # Too close to stop comfortably: carry on through.
+        if state == "yellow" and not p.stopping:
+            # Too close to stop comfortably: carry on through.  Decided once, when the light is
+            # first seen yellow: a car that began to brake for it and then, the line nearer and the
+            # sum a shade the other way, let go again would reach the line late, at red.
             if dist <= 0.0 or v_now * v_now / (2.0 * max(dist, 0.1)) > self.limits.yellow_decel:
                 p.committed = True
                 return False
+        p.stopping = True
         return True
 
     def _active_stops(self, s_now: float, v_now: float, time: float) -> List[StopPoint]:

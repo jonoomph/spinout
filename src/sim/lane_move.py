@@ -9,9 +9,11 @@ ahead, as a driver sees where the car will go.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Optional, Tuple
+
+import numpy as np
 
 # Sideways acceleration a calm lane change peaks at [m/s^2]; a rest-to-rest
 # quintic of height h lasting T seconds peaks at 5.77 h / T^2.
@@ -121,10 +123,54 @@ class Nudge:
         return s >= self.end_s
 
 
+@dataclass
+class Weave:
+    """The line eased over along a curve of any shape: offsets ``d`` every ``step`` metres from
+    ``start_s`` (left-positive [m]), back to nothing at the end.  A way through several things
+    lying in the road, fitted to them (``src.controllers.weave``).  It answers as a
+    :class:`Nudge` does: ``offset`` is its furthest over, ``back_s`` where the last thing it goes
+    round is behind the car.
+    """
+
+    start_s: float
+    step: float
+    d: np.ndarray = field(repr=False)
+    back_s: float = 0.0
+    offset: float = field(init=False, default=0.0)
+    length: float = field(init=False, default=0.0)
+    back_length: float = field(init=False, default=0.0)
+    end_s: float = field(init=False, default=0.0)
+
+    def __post_init__(self) -> None:
+        self.d = np.asarray(self.d, dtype=float)
+        self._slope = np.gradient(self.d, self.step) if len(self.d) > 1 else np.zeros(len(self.d))
+        self._bend = np.gradient(self._slope, self.step) if len(self.d) > 1 else np.zeros(len(self.d))
+        peak = int(np.argmax(np.abs(self.d))) if len(self.d) else 0
+        self.offset = float(self.d[peak]) if len(self.d) else 0.0
+        self.length = peak * self.step
+        self.end_s = self.start_s + self.step * max(len(self.d) - 1, 0)
+        self.back_length = self.end_s - max(self.back_s, self.start_s + self.length)
+
+    def sample(self, s: float) -> Tuple[float, float, float]:
+        """``(offset, slope, curvature)`` at station ``s``."""
+        if not len(self.d) or s >= self.end_s:
+            return 0.0, 0.0, 0.0
+        x = (s - self.start_s) / self.step
+        if x <= 0.0:
+            return float(self.d[0]), float(self._slope[0]), float(self._bend[0])
+        i = min(int(x), len(self.d) - 2)
+        f = x - i
+        lerp = lambda a: float(a[i] + (a[i + 1] - a[i]) * f)
+        return lerp(self.d), lerp(self._slope), lerp(self._bend)
+
+    def done(self, s: float) -> bool:
+        return s >= self.end_s
+
+
 def nudge_length(change: float, speed: float, lat_accel: float, least: float = 6.0) -> float:
     """Road a sideways move of ``change`` metres takes at ``speed`` peaking at ``lat_accel`` [m]."""
     seconds = math.sqrt(5.77 * abs(change) / max(lat_accel, 1e-3))
     return max(least, max(speed, 0.0) * seconds)
 
 
-__all__ = ["LaneMove", "Nudge", "lane_change_length", "nudge_length", "LANE_CHANGE_LAT_ACCEL"]
+__all__ = ["LaneMove", "Nudge", "Weave", "lane_change_length", "nudge_length", "LANE_CHANGE_LAT_ACCEL"]

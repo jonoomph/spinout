@@ -500,3 +500,67 @@ def test_people_walking_together_go_round_corners_at_a_walk(town):
 
     run(traffic, 120.0, ego, look)
     assert worst[0] < 0.9
+
+
+# -- turn signals ------------------------------------------------------------------
+
+
+def test_routes_signal_each_turn_the_right_way_in_good_time_and_cancel_after(town):
+    # Where a route swings through a junction, the signal is on the side it turns to well before
+    # (the swing is found up to 25 m early), and off again a little way past the end of the turn.
+    paths = build_paths(town, seed=7)
+    turns = good = cancelled = 0
+    for r in range(paths.count):
+        b, n = int(paths.base[r]), int(paths.length[r])
+        yaw, signal = paths.yaw[b:b + n], paths.signal[b:b + n]
+        k = 40
+        while k < n - 70:
+            swing = yaw[k + 25] - yaw[k]
+            if abs(swing) < 1.2:
+                k += 1
+                continue
+            turns += 1
+            # Yaw grows turning right; the signal is +1 for left.
+            side = -1 if swing > 0 else 1
+            before = signal[k - 10:k]
+            good += bool(np.all(before == side))
+            cancelled += bool(np.all(signal[k + 45:k + 70] != side) or np.any(np.abs(np.diff(yaw[k + 30:k + 70])) > 0.02))
+            k += 60
+    assert turns >= 10
+    assert good >= 0.9 * turns, (good, turns)
+    assert cancelled >= 0.9 * turns, (cancelled, turns)
+
+
+def test_vehicles_show_their_signals_blinking_and_the_driver_sees_them(town):
+    from src.sim.truth import boxes_of
+
+    traffic = Traffic(town, TrafficConfig(vehicles=40, walkers=0), seed=3)
+    ego = Ego(np.array([-1e6, 0.0, -1e6]), np.zeros(3), 0.0)
+    shown, lit_frames, frames = 0, 0, 0
+    for k in range(int(30.0 / DT)):
+        traffic.step(DT, k * DT, ego)
+        on = traffic.signal != 0
+        shown = max(shown, int(on.sum()))
+        frames += int(on.sum())
+        lit_frames += int((traffic.lamps() != 0).sum())
+        # Only in a direction it signals, and only while it signals.
+        assert np.all(traffic.lamps()[~on] == 0)
+        assert np.all(np.isin(traffic.lamps()[on], [0]) | (traffic.lamps()[on] == traffic.signal[on]))
+    assert shown >= 2
+    # Lit about half the time: they blink.
+    assert 0.35 < lit_frames / frames < 0.65
+    env = type("E", (), {"traffic": traffic})()
+    boxes = boxes_of(env)
+    assert "signal" in boxes and len(boxes["signal"]) == len(boxes["x"])
+
+
+def test_corner_lamps_of_a_car_are_its_turn_signals_and_the_middle_ones_are_not():
+    from src.sim.traffic.render import HEAD_SIGNAL, TAIL_SIGNAL
+
+    mesh, _ = mesh_of(vehicle_model(11, "sedan"))
+    tags, x = mesh.vertices[:, 10], mesh.vertices[:, 0]
+    for tag in (HEAD_SIGNAL, TAIL_SIGNAL):
+        lamps = tags == tag
+        assert (x[lamps] < -0.3).any() and (x[lamps] > 0.3).any()
+    motorbike, _ = mesh_of(vehicle_model(11, "motorcycle"))
+    assert not np.isin(motorbike.vertices[:, 10], [HEAD_SIGNAL, TAIL_SIGNAL]).any()

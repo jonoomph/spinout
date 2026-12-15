@@ -196,6 +196,24 @@ def test_late_yellow_is_run_but_early_yellow_is_stopped_for():
     assert early.status.stop_kind == "signal"
 
 
+def test_a_stop_begun_for_a_yellow_is_kept_to_however_the_sum_comes_out_nearer_the_line():
+    s, cap = _route(length=600.0, cruise=15.0)
+    planner = SpeedPlanner()
+    light = StopPoint(s=200.0, kind="signal", state_fn=lambda t: "yellow")
+    planner.set_route(s, cap, [light])
+    planner.update(165.0, 10.5, 0.0, 0.0, following=True)     # 35 m out at 10.5 m/s: room to stop gently
+    assert planner.status.stop_kind == "signal" and light.stopping
+    # A moment on it has slowed less than it might have, and stopping now would take a shade
+    # more than is comfortable: it still stops; it does not let go and reach the line at red.
+    planner.update(181.0, 10.0, 0.0, 1.5, following=True)     # 19 m out: 2.63 m/s^2
+    assert not light.committed
+    assert planner.status.stop_kind == "signal"
+    # The next green wipes the slate.
+    light.state_fn = lambda t: "green"
+    planner.update(185.0, 6.0, 0.0, 3.0, following=True)
+    assert not light.stopping and not light.committed
+
+
 def test_plan_is_held_while_followed_and_redrawn_while_not():
     s, cap = _route(length=600.0, cruise=15.0)
     held = SpeedPlanner()

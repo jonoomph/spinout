@@ -158,6 +158,19 @@ def test_an_oncoming_car_in_its_own_lane_round_the_corner_is_left_alone():
             assert left_alone(out) and d.reason == "", (along, speed, d.reason)
 
 
+def test_oncoming_traffic_on_the_road_the_car_turns_off_is_not_waited_for():
+    # Turning right off the road, oncoming cars in the far lane go by 3.3 m to the left of where
+    # the car is: a pass, not a crossing, however far down the turn the car's path has gone
+    # by the time they are level.  (The car once sat at a green light for every one of them.)
+    for ahead in (12.0, 25.0, 45.0, 70.0):
+        for v in (0.5, 3.0):
+            who = users((VEHICLE, ahead, 3.3, -13.0, 0.0))
+            d = Decider()
+            for _ in range(10):
+                out = d.step(who, corner(at=4.0), 100.0, v, 11.0, RIGHT, DT, pace=pace_round(at=4.0))
+            assert not out.stops and out.nudge is None, (ahead, v, d.reason)
+
+
 def bend(radius: float = 150.0, side: float = -1.0) -> Path:
     """A road bending steadily (to the right)."""
     angle = np.arange(-10.0, 200.0, 1.0) / radius
@@ -212,10 +225,10 @@ def test_someone_on_the_sidewalk_is_passed_in_lane_however_fast_the_road():
 
 
 def test_the_line_is_not_moved_out_while_a_vehicle_ahead_is_turning():
-    # Something at the edge of the lane would be gone round, towards the middle of the road.
-    thing = (THING, 45.0, -1.1, 0.0, 0.0)
+    # Something well into the lane would be gone round, out over the middle of the road.
+    thing = (THING, 45.0, -0.6, 0.0, 0.0)
     out, _ = decide(users(thing))
-    assert out.nudge is not None and out.nudge.offset > 0.0
+    assert out.nudge is not None and out.nudge.offset > 0.9
     # Not while a vehicle is coming round out of a side road ahead: where it will end up is
     # not known, and the other lane is one of the places.  The car slows or stops instead.
     who = users(thing, (VEHICLE, 70.0, 12.0, -1.0, -3.5))
@@ -223,6 +236,11 @@ def test_the_line_is_not_moved_out_while_a_vehicle_ahead_is_turning():
     out, d = decide(who, steps=12)
     assert out.nudge is None, d.reason
     assert out.stops or out.cap is not None
+    # A little room made within its own lane, well short of the middle, is another matter.
+    who = users((THING, 45.0, -1.4, 0.0, 0.0), (VEHICLE, 70.0, 12.0, -1.0, -3.5))
+    who.turn[:] = (0.0, 0.3)
+    out, d = decide(who, steps=12)
+    assert out.nudge is not None and 0.0 < out.nudge.offset < 0.6, d.reason
 
 
 def test_the_line_comes_back_as_soon_as_what_it_went_round_has_gone():
@@ -323,16 +341,54 @@ def test_with_no_way_round_it_stops_short():
     assert d.reason.startswith("stopping for")
 
 
+def test_something_filling_the_lane_is_gone_round_in_the_next_lane_when_that_is_clear():
+    # A mattress across the lane (2.4 m of it): no way by inside the lane or a nudge over, so
+    # the car goes round it a lane over, as it would a parked van, and comes back after.
+    mattress = [(THING, 60.0, x, 0.0, 0.0) for x in np.arange(-1.2, 1.21, 0.4)]
+    out, d = decide(users(*mattress))
+    assert out.nudge is not None and 2.0 < out.nudge.offset <= 3.8 and not out.stops, d.reason
+    assert d.reason == "going round something in the road"
+    # With a car coming the other way in that lane, it waits behind it instead.
+    out, d = decide(users(*mattress, (VEHICLE, 90.0, 3.5, -13.0, 0.0)))
+    assert (out.nudge is None or out.nudge.offset < 1.0) and out.stops, d.reason
+
+
+def test_junk_is_gone_round_late_and_briefly_slowing_a_little_for_it():
+    # A box in the lane 60 m on: it is going nowhere, so the car need not move over yet.  It
+    # eases off a little, curves out to be by it just in time, and back once its tail is by.
+    out, d = decide(users((THING, 60.0, -0.2, 0.0, 0.0)), v=13.0)
+    n = out.nudge
+    assert n is not None and d.reason == "going round something in the road"
+    at = lambda ahead: n.sample(100.0 + ahead)[0]
+    assert abs(at(20.0)) < 0.15                                # hardly over yet, 40 m short of it
+    need = 0.1 + 0.92 + 0.4                                    # its far side, half the car, the air
+    assert abs(at(59.0)) >= need and abs(at(65.0)) >= need     # by it all the while it is alongside
+    assert abs(at(60.3 + 4.6 + 30.0)) < 0.1                     # and soon back
+    # Smooth: no more sideways than a calm driver's, at the speed it passes at.
+    bend = max(abs(n.sample(100.0 + e)[2]) for e in np.arange(0.0, 100.0, 0.5))
+    assert bend * 10.0 ** 2 < 3.0
+    assert out.cap is not None and out.cap < 0.0 and not out.stops
+
+
+def test_junk_leaving_only_a_little_room_is_crept_by_not_waited_behind():
+    # A branch from just left of the car's line out across most of the other lane, the kerb close
+    # on the right: no way by with the usual room either side, but a hand's width at a crawl.
+    branch = [(THING, 30.0, x, 0.0, 0.0) for x in np.arange(0.69, 2.81, 0.3)]
+    out, d = decide(users(*branch), v=6.0, steps=12, kerb=lambda a, b: 1.875, far=lambda a, b: 5.15)
+    assert out.nudge is not None and out.nudge.offset < -0.6 and not out.stops, d.reason
+    assert out.cap is not None and out.cap < 0.0              # slowly
+
+
 def test_keeps_to_the_side_it_chose():
     d = Decider()
     out, _ = decide(users((THING, 20.0, -0.3, 0.0, 0.0)), v=3.0, decider=d)
     first = out.nudge.offset
     assert first > 0.0                                      # the only way round it
     # Seen a little differently, so that the other side is now open too, and a little the cheaper.
-    fresh, _ = decide(users((THING, 20.0, -0.25, 0.0, 0.0)), v=3.0)
+    fresh, _ = decide(users((THING, 20.0, 0.1, 0.0, 0.0)), v=3.0)
     assert fresh.nudge.offset < 0.0
-    out, _ = decide(users((THING, 20.0, -0.25, 0.0, 0.0)), v=3.0, decider=d)
-    assert out.nudge.offset == first
+    out, _ = decide(users((THING, 20.0, 0.1, 0.0, 0.0)), v=3.0, decider=d)
+    assert np.sign(out.nudge.offset) == np.sign(first)
 
 
 def test_a_vehicle_standing_in_the_road_is_followed_not_gone_round_or_stopped_for():
@@ -597,3 +653,81 @@ def test_it_does_not_wait_for_ever():
     for _ in range(4):
         _turn(turns, 0.0, [stuck])
     assert turns.clear
+
+
+# ---------------------------------------------------------------------- potholes and what lies flat
+def low(who: Known, height: float = -0.06) -> Known:
+    """``who`` as things lower than the underside of the car: a pothole, a strip of tread."""
+    from dataclasses import replace
+
+    return replace(who, height=np.full(len(who.uid), height))
+
+
+def _wheels_clear(nudge, ahead: float, left: float, half: float = 0.3) -> bool:
+    """Whether both wheel tracks miss something ``half`` wide at ``left``, ``ahead`` of where the car was."""
+    at = 0.0 if nudge is None else float(nudge.sample(100.0 + ahead)[0])
+    return all(abs(at + side * 0.8 - left) > half + 0.1 for side in (-1.0, 1.0))
+
+
+def test_a_small_pothole_under_the_middle_of_the_car_is_driven_over():
+    out, _ = decide(low(users((THING, 25.0, 0.0, 0.0, 0.0))), v=10.0)
+    assert not out.stops and out.cap is None
+    assert _wheels_clear(out.nudge, 25.0, 0.0)
+    assert out.nudge is None or abs(out.nudge.offset) < 0.2
+
+
+def test_a_pothole_in_a_wheel_track_is_taken_between_the_wheels_not_gone_right_round():
+    out, _ = decide(low(users((THING, 25.0, 0.8, 0.0, 0.0))), v=10.0)
+    assert not out.stops
+    assert out.nudge is not None and _wheels_clear(out.nudge, 25.0, 0.8)
+    assert abs(out.nudge.offset) < 1.0                       # a barrel there would take twice that
+    tall, _ = decide(users((THING, 25.0, 0.8, 0.0, 0.0)), v=10.0)
+    assert abs(tall.nudge.offset) > abs(out.nudge.offset) + 0.3
+
+
+def test_the_car_never_stops_for_a_pothole_it_cannot_miss():
+    wide = low(users((THING, 6.0, -1.2, 0.0, 0.0), (THING, 6.0, -0.6, 0.0, 0.0), (THING, 6.0, 0.0, 0.0, 0.0),
+                     (THING, 6.0, 0.6, 0.0, 0.0), (THING, 6.0, 1.2, 0.0, 0.0)))
+    out, _ = decide(wide, v=3.0, steps=30)
+    assert not out.stops
+
+
+# ---------------------------------------------------------------------- parked vehicles
+def parked(who: Known, *rows: int) -> Known:
+    """``who`` with the vehicles at ``rows`` known to be parked."""
+    from dataclasses import replace
+
+    flag = np.zeros(len(who.uid))
+    flag[list(rows)] = 1.0
+    return replace(who, parked=flag)
+
+
+def test_a_vehicle_standing_in_the_edge_of_the_lane_is_waited_behind_as_a_queue_would_be():
+    out, d = decide(users((VEHICLE, 30.0, -1.3, 0.0, 0.0)), v=8.0)
+    assert out.nudge is None or abs(out.nudge.offset) < 0.5
+
+
+def test_one_known_to_be_parked_is_gone_round_with_a_small_curve_and_never_waited_behind():
+    out, d = decide(parked(users((VEHICLE, 30.0, -1.3, 0.0, 0.0)), 0), v=8.0)
+    assert not out.stops, d.reason
+    assert out.nudge is not None and 0.5 < out.nudge.offset < 1.6
+    assert d.reason == "going round a parked vehicle"
+    # A row of them is one curve, held alongside them all.
+    row = parked(users((VEHICLE, 30.0, -1.3, 0.0, 0.0), (VEHICLE, 36.0, -1.3, 0.0, 0.0), (VEHICLE, 42.0, -1.3, 0.0, 0.0)),
+                 0, 1, 2)
+    out, d = decide(row, v=8.0)
+    assert not out.stops and d.reason == "going round parked vehicles"
+    line = [float(out.nudge.sample(100.0 + a)[0]) for a in (30.0, 36.0, 42.0, 46.0)]
+    assert min(line) > 0.5 and max(line) - min(line) < 0.25
+
+
+def test_one_parked_clear_of_the_lane_is_driven_past_without_a_thought():
+    out, _ = decide(parked(users((VEHICLE, 30.0, -2.9, 0.0, 0.0)), 0), v=8.0)
+    assert left_alone(out)
+
+
+def test_a_parked_vehicle_is_still_property_and_is_stopped_for_where_there_is_no_way_round():
+    # Square in the lane with a car coming the other way: the car waits short of it.
+    who = parked(users((VEHICLE, 30.0, 0.0, 0.0, 0.0), (VEHICLE, 60.0, 3.5, -10.0, 0.0)), 0)
+    out, d = decide(who, v=8.0)
+    assert out.stops and "parked vehicle" in d.reason
