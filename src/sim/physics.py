@@ -337,8 +337,24 @@ class Terrain:
         if road_surface is not None:
             road_h = road_surface.height_at(x, z, include_features, y=y)
             if road_h is not None:
-                return float(road_h)
+                return self._beside_road(road_surface, x, z, y, float(road_h), base)
         return base
+
+    VERGE_OVER = 0.03       # m the ground may stand over a road's verge before it counts
+
+    def _beside_road(self, road_surface, x, z, y, road_h, base):
+        """The height beside a road: its graded verge, or the ground where that stands higher.
+
+        A road answers for a strip well beyond its pavement.  A hillside or the plot of a house
+        within that strip is drawn at the ground's own height, and is as solid as it looks.
+        """
+        over = base - road_h - self.VERGE_OVER
+        if over <= 0.0:
+            return road_h
+        open_ground = getattr(road_surface, "open_ground", None)
+        if open_ground is None or not open_ground(x, z, y):
+            return road_h
+        return road_h + over
 
     def get_contact_height(self, x, z, vx, vz, radius, y=None):
         """Height a tyre of ``radius`` rolling along ``(vx, vz)`` rests at."""
@@ -346,7 +362,7 @@ class Terrain:
         if road_surface is not None:
             road_h = road_surface.contact_height(x, z, vx, vz, radius, y=y)
             if road_h is not None:
-                return float(road_h)
+                return self._beside_road(road_surface, x, z, y, float(road_h), self._height_from_grid(x, z))
         return self._height_from_grid(x, z)
 
     NORMAL_REUSE = 0.04     # m: a slope measured over 0.2 m is reused this close by

@@ -238,6 +238,11 @@ class NetworkSurface:
         hit = self.query(x, z, True, (vx, vz, radius), y)
         return None if hit is None else hit[0]
 
+    def open_ground(self, x: float, z: float, y: Optional[float] = None) -> bool:
+        """Whether a point is beside a road on open ground (see ``RoadSurface.open_ground``)."""
+        hit = self.query(x, z, False, None, y)
+        return hit is not None and not hit[1] and self.parts[hit[2]].open_ground(x, z)
+
     def on_deck(self, x: float, z: float, y: Optional[float] = None) -> bool:
         hit = self.query(x, z, False, None, y)
         return bool(hit and hit[1])

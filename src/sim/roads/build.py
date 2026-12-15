@@ -990,6 +990,18 @@ class RoadSurface:
                 d += 0.05
         return height + best, on_deck
 
+    def open_ground(self, x: float, z: float, y: Optional[float] = None) -> bool:
+        """Whether a point is beside the road on open ground: off the pavement, on no bridge, in no tunnel.
+
+        The road keeps a graded verge out to some way from its edge.  Ground that was left or
+        built higher than that verge (a hillside, the plot of a house) is the ground there.
+        """
+        hit = self.sample(x, z, False)
+        if hit is None or hit[1]:
+            return False
+        found = self._project(x, z)
+        return found is not None and self._span[found[0]] == 0
+
     def height_at(
         self, x: float, z: float, include_features: bool = True, y: Optional[float] = None
     ) -> Optional[float]:
