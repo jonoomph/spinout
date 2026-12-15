@@ -80,6 +80,46 @@ def test_a_vehicle_left_at_the_side_is_passed_with_room_and_without_a_stop():
     assert run.reasons <= {"going round a parked vehicle", "slowing to pass a parked vehicle"}
 
 
+def _swings(left, least=0.05):
+    """How many times the car's sideways movement changes direction (by more than ``least`` each way)."""
+    turns, last, way = 0, float(left[0]), 0
+    for x in left:
+        if abs(x - last) < least:
+            continue
+        now = 1 if x > last else -1
+        turns += way != 0 and now != way
+        way, last = now, float(x)
+    return turns
+
+
+def test_parked_on_both_sides_of_the_road_it_moves_over_once_and_never_towards_the_kerb_first():
+    run = play("test_flat", 9.0, start=AT_30, parked=[Parked(160.0, -2.5), Parked(157.0, 4.9, facing=-1)])
+    t, s, left, v = run.arrays()
+    assert run.crash is None and run.slowest > 10.0
+    assert left.min() > -0.08, "no swing in towards the kerb for a run at it"
+    assert _swings(left) <= 1, "out, and back: one curve"
+
+
+def test_between_parked_cars_and_one_coming_the_other_way_it_holds_one_line_in_its_lane():
+    run = play("test_flat", 10.0, start=AT_30, parked=[Parked(160.0, -2.3), Parked(168.0, -2.3)],
+               drivers=[Driver(215.0, 2.9, speed=9.0)])
+    t, s, left, v = run.arrays()
+    assert run.crash is None and s[-1] > 190.0
+    # Room given to the parked cars, taken inside its own lane (0.83 m is the paint) ...
+    assert 0.3 < left[run.between(156.0, 172.0)].min() and left.max() < 0.85
+    # ... on one line: not over for the one and back for the other, turn about.
+    assert _swings(left) <= 1 and run.hardest_brake() < 2.0
+
+
+def test_the_line_comes_back_from_going_round_something_in_one_sweep():
+    run = play("test_flat", 9.0, start=AT_30, junk=[Junk("drum", 150.0, -0.3)])
+    t, s, left, v = run.arrays()
+    assert run.crash is None and not run.struck
+    back = left[run.between(152.0, 195.0)]
+    assert back[0] > 1.2 and abs(back[-1]) < 0.15
+    assert _swings(back) == 0, "straight back in: no kink, no second thoughts"
+
+
 def test_one_standing_half_in_the_lane_is_waited_behind_for_oncoming_traffic():
     run = play("test_flat", 12.0, start=AT_30, parked=[Parked(170.0, -1.6)], drivers=[Driver(260.0, 3.4, speed=10.0)])
     t, s, left, v = run.arrays()

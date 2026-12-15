@@ -675,7 +675,11 @@ class Decider:
         # about, the potholes on the way went unseen until they were under the wheels.  The
         # curve goes no nearer anyone than the line as it is.)
         mild = np.isin(sc.kind, _PEOPLE) & (air >= sc.least)
-        fitted = moved and (clash & junk).any() and not (clash & ~sc.crossing & ~junk & ~coming & ~mild).any()
+        # (Nor, part way along such a curve, is something coming the other way a reason to drop
+        # it for a plain move over: the curve is fitted again, to them both.  Turn about, a
+        # step each, the two had the line jumping from one side of the lane to the other.)
+        fitted = moved and ((clash & junk).any() or isinstance(self.nudge, Weave)) \
+            and not (clash & ~sc.crossing & ~junk & ~coming & ~mild).any()
         if fitted:
             if self._weave(sc, s, v, side, kerb, far, laid):
                 laid = self._laid(s, sc.ego)
@@ -787,6 +791,15 @@ class Decider:
             if sc.crossing[i] and needed > g.pass_decel and not self._touches(sc, i, on_line[i], laid):
                 # Only too close in time for manners, and too near to give way to gently: the
                 # car goes on ahead of it.  Hard braking is for what it would otherwise hit.
+                if kind in _PEOPLE:
+                    # ...but not at full speed across the front of someone walking into the
+                    # road: eased off, as for anyone it passes with less air than it likes.
+                    by = float(np.interp(max(float(air[i]), 0.0), g.people_margin, g.people_speed))
+                    if max(v, float(sc.pace[i])) > by:
+                        ask = -min((v * v - by * by) / (2.0 * max(near - g.gap, 1.0)), g.ease_decel)
+                        cap = ask if cap is None else min(cap, ask)
+                        if not self.reason or self.reason.startswith("going round"):
+                            self.reason = "slowing for someone crossing"
                 continue
             stops[who] = stop
             if needed > worst or not self.reason:
@@ -829,6 +842,15 @@ class Decider:
         if self._idle >= self.gains.hold:
             here = float(self.nudge.sample(s)[0])
             length = nudge_length(here, v, self.gains.lat_accel)
+            # (A line already on its way back, and most of the way by when a fresh one would be, is left
+            # alone.  Laid again from where the car is, it begins level where the old one was
+            # sloping: a kink, and the wheel snatched; and again a second later, all the way in.)
+            ahead = [abs(float(self.nudge.sample(s + f * length)[0])) for f in (0.25, 0.5, 0.75, 1.0)]
+            # (On its way back for good, that is: nowhere further out from here to its end.)
+            rest = max(abs(float(self.nudge.sample(x)[0])) for x in np.linspace(s, self.nudge.back_s, 12))
+            if max(max(ahead), rest) <= abs(here) + 0.05 and ahead[3] <= 0.1 + 0.3 * abs(here):
+                self._idle = 0.0
+                return
             self.nudge = Nudge(start_s=s, start_offset=here, offset=0.0, length=length, back_s=s + length, back_length=6.0)
             self._idle = 0.0
 
@@ -1114,6 +1136,17 @@ class Decider:
                     return False
             return True
 
+        # Where the line may go to before it is nearer than it should be to something coming the
+        # other way that will be alongside while the car is among these.
+        oncoming_edge = math.inf if side < 0.0 else -math.inf
+        for i in coming:
+            if sc.a_lo[i, 0] + sc.speed[i] * (stretch / max(v, 2.0)) > stretch:
+                continue                                    # not here until the car is past them all
+            if side < 0.0:
+                oncoming_edge = min(oncoming_edge, float(sc.bare_lo[i, 0]) - g.car_half - float(sc.margin[i]) - g.weave_spare)
+            else:
+                oncoming_edge = max(oncoming_edge, float(sc.bare_hi[i, 0]) + g.car_half + float(sc.margin[i]) + g.weave_spare)
+
         outmost = [0.0]                                      # how far towards the middle the firm curve goes
 
         def solve(use: np.ndarray, band: Optional[Tuple[float, float]], wide: bool = False):
@@ -1141,15 +1174,24 @@ class Decider:
             other = None
             # With the air wanted at the speed it passes at; failing that, at a crawl with no more than
             # the least (and the kerb closer); and out over the middle only if that is clear.
-            for crawl in ((False, True) if band is None else (False,)):
+            # (...and between the two, slower by steps: a parked car is passed nearer at a lower
+            # speed, and that is the room to give up first when something is coming the other way.)
+            levels = [(False, speed)]
+            if band is None:
+                # (Set speeds, not shares of the speed it is doing: a share of that, taken afresh
+                # each time, came to less and less until the car stood beside what it was passing.)
+                levels += [(False, slower) for slower in (9.0, 6.0, 4.0, 2.5)
+                           if slower < speed - 0.5 and slower >= slowest - 0.5]
+                levels += [(True, g.slow[0])]
+            for crawl, pass_at in levels:
                 if crawl and slowest > max(g.slow[0], 3.0) + 0.5:
                     # (A curve for a crawl is no use to a car that cannot be down to one by
                     # then: it was driven at three times the speed, wide of its line, into
                     # what it was meant to squeeze past.  The car slows; it will fit later.)
                     continue
-                pass_at = g.slow[0] if crawl else speed
                 air = float(np.interp(pass_at, g.slow, g.slow_margin))
-                wide = float(np.interp(pass_at if crawl else min(pace, max(v, pass_at)), g.parked_speed, g.parked_margin))
+                wide = float(np.interp(pass_at if crawl or pass_at < speed else min(pace, max(v, pass_at)),
+                                       g.parked_speed, g.parked_margin))
                 blocks = [Block(float(near_end[i]), float(far_end[i]), float(sc.bare_lo[i, 0]), float(sc.bare_hi[i, 0]),
                                 min(((0.6 if crawl else 1.0) * g.low_margin if sc.low[i] else
                                      wide if sc.parked[i] else air) + g.weave_spare,
@@ -1161,6 +1203,14 @@ class Decider:
                 # (Failing all else, no nearer the kerb than it is now: round the other way.)
                 for limit, kerbward in [(limit, own) for limit in limits] + [(limits[0], min(own, max(side * here, 0.0)))]:
                     lo, hi = sorted((side * kerbward, -side * limit))
+                    # (No nearer anything coming the other way than the air it is owed: with a
+                    # parked car on the one hand and that on the other, the place between.)
+                    if side < 0.0:
+                        hi = min(hi, max(oncoming_edge, min(here, 0.0)))
+                    else:
+                        lo = max(lo, min(oncoming_edge, max(here, 0.0)))
+                    if lo > hi:
+                        continue
                     if band is not None:
                         lo, hi = max(lo, band[0]), min(hi, band[1])
                         if lo > hi:

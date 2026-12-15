@@ -21,6 +21,17 @@ def test_someone_running_out_late_is_braked_hard_for_and_not_hit():
     assert run.hardest_brake() > 4.0 and "braking hard for someone in the road" in run.reasons
 
 
+def test_someone_walking_into_the_road_too_late_to_give_way_to_is_still_slowed_for():
+    # From the far lane and walking in, seen under two seconds out: no time to stop for them
+    # gently, and no need to (they are metres off yet).  Not sailed by at 30 mph either.
+    run = play("test_flat", 5.0, start=AT_30, walkers=[Walker(150.0, 5.6, -6.0, speed=1.3, go=24.0)])
+    assert run.crash is None and run.closest > 1.2
+    level = float(np.asarray(run.v)[run.at(149.0)])
+    assert level < run.fastest - 1.0, "eased off by the time it is level with them"
+    assert run.hardest_brake() < 3.0, "...and no more than eased"
+    assert "slowing for someone crossing" in run.reasons
+
+
 def test_someone_standing_clear_of_the_road_is_passed_without_fuss():
     run = play("test_flat", 6.0, start=AT_30, walkers=[Walker(150.0, -4.5, -4.5)])
     assert run.crash is None and run.closest > 2.5

@@ -220,11 +220,17 @@ def _fit(blocks: Sequence[Block], here: float, slope: float, lo: float, hi: floa
                 b_lo[k] = np.maximum(b_lo[k], b.b_hi + b.margin - g.track_inner)
                 b_hi[k] = np.minimum(b_hi[k], b.b_lo - b.margin + g.track_inner)
         # No leaning the other way first: up to the first thing, only ever towards the side it is passed on.
-        first = int(np.argmin([b.a_lo for b in blocks]))
-        early = e < blocks[first].a_lo - 0.5
-        if combo[first] == "l":
+        # (The first that asks anything of the line, that is.  A car parked across the road,
+        # a few metres nearer than the one on this side, asks nothing: taken as the first, it
+        # forbade moving over until the car was level with it, and the curve swung in towards
+        # the kerb for a run-up and then out sharply in the couple of metres left.)
+        asks = [i for i, (b, (k, right, left), way) in enumerate(zip(blocks, spans, combo))
+                if (way == "r" and right < 0.0) or (way == "l" and left > 0.0) or way == "s"]
+        first = min(asks, key=lambda i: blocks[i].a_lo) if asks else None
+        early = e < blocks[first].a_lo - 0.5 if first is not None else np.zeros(n, dtype=bool)
+        if first is not None and combo[first] == "l":
             b_lo[early] = np.maximum(b_lo[early], min(here, 0.0) - 0.02)
-        elif combo[first] == "r":
+        elif first is not None and combo[first] == "r":
             b_hi[early] = np.minimum(b_hi[early], max(here, 0.0) + 0.02)
         b_lo[0], b_hi[0] = here - 1e-3, here + 1e-3
         if (b_lo > b_hi + 1e-6).any():

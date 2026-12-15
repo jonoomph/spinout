@@ -41,6 +41,19 @@ def test_it_never_leans_the_wrong_way_first():
     assert (side * d[:60] >= -0.03).all()
 
 
+def test_something_across_the_road_that_asks_nothing_does_not_hold_the_line_back():
+    # A car parked on this side to be given room, and one across the road a little nearer
+    # that is nowhere near the line.  The one across is no reason to wait until level with
+    # it before moving over: that left two metres to do it in, and the curve swung in
+    # towards the kerb first for a run at it.
+    mine = [Block(28.7, 39.1, -2.96, -1.15, 0.87), Block(33.9, 44.3, -2.95, -1.16, 0.87)]
+    across = [Block(26.2, 37.1, 4.28, 6.14, 0.87), Block(31.8, 42.7, 4.36, 6.22, 0.87)]
+    alone, _, _ = fit(mine, 0.0, 0.0, -0.74, 1.27, 10.7, RIGHT)
+    both, _, _ = fit(mine + across, 0.0, 0.0, -0.74, 1.27, 10.7, RIGHT)
+    assert both.min() > -0.03 and both.max() < alone.max() + 0.05
+    assert lateral(both, 10.7) < lateral(alone, 10.7) + 0.1
+
+
 def test_things_too_close_to_go_between_are_gone_round_as_one():
     pair = [Block(30.0, 31.0, -0.5, 0.0, 0.45), Block(31.5, 32.5, 0.6, 1.0, 0.45)]
     assert len(merged(pair, Shape())) == 1
