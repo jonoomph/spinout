@@ -424,7 +424,11 @@ def test_stats_count_the_drive():
     rows = dict(env.stats())
     assert env.distance_m > 50.0 and env.top_speed > 5.0
     assert rows["Time driving"] == "0:15"
-    assert rows["Score (cost, lower is better)"] == "15"
+    # A second of driving costs one; a pothole taken on the way (this road has a cluster no
+    # small move misses altogether) costs its own.
+    taken = sum(strike["penalty"] for strike in env.struck)
+    assert env.episode_cost == pytest.approx(15.0 + taken, abs=0.05) and taken < 25.0
+    assert rows["Score (cost, lower is better)"] == f"{env.episode_cost:.0f}"
     assert rows["Route"].endswith("mi") and "%" in rows["Route"]
     assert rows["Seed"] == "4"          # to drive the same world again (game.py --seed)
 

@@ -453,20 +453,16 @@ class _Builder:
         return np.where(centred & there, side * width, 0.0)
 
     def _kerb_room(self, b: BuiltEdge, d: int, off) -> np.ndarray:
-        """Distance from the driving line to the kerb on the side traffic keeps to, or inf.
+        """Distance from the driving line to the edge of the paving on the side traffic keeps to.
 
-        A town street is kerbed both sides; elsewhere a road with a sidewalk on
-        that side (see ``streetscape.sidewalk_stretches``).  The kerb stands at
-        the paved edge, shoulder included.  ``off`` is left of travel.
+        A kerb where there is one (a town street, a road with a sidewalk), which stands at
+        the paved edge, shoulder included; elsewhere the edge of the shoulder itself.
+        Beyond it is grass, a ditch or a barrier: not room for the car to use.  (It used to
+        be unlimited where there was no kerb, and a curve round something lying in a fast
+        road put the car off the paving and along the barrier.)  ``off`` is left of travel.
         """
-        spec = b.edge.spec
         keep = -1.0 if self.convention.drive_side == "right" else 1.0      # left of travel
-        edge_side = keep * d                                                # the same side, in the edge's own frame
-        kerbed = self.net.template == "town" or (
-            spec.sidewalk > 0.0 and spec.sidewalk_side in (0, int(edge_side)))
-        if not kerbed:
-            return np.full(len(off), math.inf)
-        return np.maximum(spec.half_width - keep * np.asarray(off, dtype=float), 0.0)
+        return np.maximum(b.edge.spec.half_width - keep * np.asarray(off, dtype=float), 0.0)
 
     def _far_room(self, b: BuiltEdge, off) -> np.ndarray:
         """Distance from the driving line to the paved edge across the road from the car's side."""
@@ -502,7 +498,9 @@ class _Builder:
         self.road_chunk.append(markings is not None)
         self.passing.append(np.zeros(len(pts)) if passing is None else np.asarray(passing, dtype=float))
         if kerb is None:
-            kerb = np.full(len(pts), math.inf)
+            # (A piece with no edge of its own worked out, a taper say: as the road before it.)
+            last = [k[-1] for k in self.kerb if len(k) and math.isfinite(k[-1])]
+            kerb = np.full(len(pts), last[-1] if last else math.inf)
         self.kerb.append(np.asarray(kerb, dtype=float))
         self.far.append(np.zeros(len(pts)) if far is None else np.asarray(far, dtype=float))
         self.markings.append(
@@ -590,11 +588,12 @@ class _Builder:
 
         That turn hugs the corner, which in town is kerbed; going straight on or
         turning across the road the corners are well clear, and the room is the
-        road's on the way in.  Outside town the corners are open ground.
+        road's on the way in.  Outside town the corners are open, and the room is the
+        road's on the way in there too: beyond its paving is still not road.
         """
         before = self.kerb[-1][-1] if self.kerb and len(self.kerb[-1]) else math.inf
         if self.net.template != "town":
-            return np.full(n, math.inf)
+            return np.full(n, before)
         keep = -1.0 if self.convention.drive_side == "right" else 1.0
         d0, d1 = np.asarray(d0, dtype=float), np.asarray(d1, dtype=float)
         towards_left = float(d1[0] * -d0[1] + d1[1] * d0[0])      # d1 along the left of d0

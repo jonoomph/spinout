@@ -118,3 +118,15 @@ def test_making_room_for_oncoming_traffic_stops_at_the_kerb():
     assert open_road is not None and open_road.offset < -1.0
     kerbed = _settled(car, kerb=lambda s0, s1: 2.0)
     assert kerbed is None or -(2.0 - CAR_HALF) < kerbed.offset <= 0.0
+
+
+def test_a_road_with_no_kerb_still_ends_at_the_edge_of_its_paving():
+    # An open highway: no kerb anywhere, and the room on the car's own side is what paving
+    # there is, lane edge and shoulder, never without limit (beyond it: grass, a barrier).
+    env = Environment({"seed": 2, "world": "interchange", "dt": 1 / 60, "realtime": False,
+                       "traffic": {"vehicles": 0, "walkers": 0, "mix": "calm"}}, mode="train")
+    env.reset(seed=2)
+    route = env.world.route
+    assert env.world.network.template == "interchange"
+    assert np.isfinite(route.kerb_room).all()
+    assert route.kerb_room_over(50.0, 250.0) < 8.0

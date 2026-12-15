@@ -1120,7 +1120,7 @@ class RenderContext:
     _COMMON_UNIFORMS = (
         'cam_pos', 'fog_density', 'fog_color', 'wetness', 'light_dir', 'light_color', 'ambient_k', 'sky_brightness',
         'rain_strength', 'rain_time', 'headlight_dir', 'headlight_pos0', 'headlight_pos1', 'headlight_intensity',
-        'headlight_range', 'shadow_map', 'shadow_vp', 'shadow_on',
+        'headlight_range', 'shadow_map', 'shadow_vp', 'shadow_on', 'hero_map', 'hero_vp', 'hero_on',
     )
 
     def _apply_common_uniforms(self, prog):
@@ -1170,6 +1170,14 @@ class RenderContext:
                 has['shadow_map'].value = 7
             if on > 0.0 and 'shadow_vp' in has:
                 has['shadow_vp'].write(np.asarray(self.shadow_vp, dtype="f4").T.tobytes())
+            # (The car's own map, ``shadows.py``.)
+            hero = self.__dict__.get("hero_vp") if on > 0.0 else None
+            if 'hero_map' in has:
+                has['hero_map'].value = 8
+            if 'hero_on' in has:
+                has['hero_on'].value = 1.0 if hero is not None else 0.0
+            if hero is not None and 'hero_vp' in has:
+                has['hero_vp'].write(np.asarray(hero, dtype="f4").T.tobytes())
 
     def set_headlights(self, pos_left, pos_right, direction, intensity=1.8, range_m=30.0):
         self.headlight_pos[0] = np.array(pos_left, dtype="f4")

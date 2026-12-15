@@ -678,11 +678,13 @@ def _ramp_noses(terrain, built: BuiltNetwork, major: BuiltEdge, grids: Dict[int,
         # Lane edge, shoulder edge and verge edge: the ramp's at one end, the
         # through road's at the other.
         ramp_lane = abs(zone["outer"]) - zone["shoulder"]
-        tip = grid.section(float(stations[-1]), [side * spec.half_road, side * spec.half_width,
-                                                 side * float(np.abs(grid.offsets).max())])
+        # (At the point the verge is the through road's own again: no wider than that ever
+        # is, not out to the edge of everything the road was measured over.)
+        widest = min(float(np.abs(grid.offsets).max()), spec.half_width + VERGE_MAX)
+        tip = grid.section(float(stations[-1]), [side * spec.half_road, side * spec.half_width, side * widest])
         lane_o = ramp_lane + (spec.half_road - ramp_lane) * f
         kerb_o = abs(zone["outer"]) + (spec.half_width - abs(zone["outer"])) * f
-        far_o = kerb_o + CORNER_VERGE + (float(np.abs(grid.offsets).max()) - spec.half_width - CORNER_VERGE) * f ** 4
+        far_o = kerb_o + CORNER_VERGE + (widest - spec.half_width - CORNER_VERGE) * f ** 4
 
         def ring(offsets):
             return np.array([major.edge.offset_point(s, side * o) for s, o in zip(stations, offsets)])

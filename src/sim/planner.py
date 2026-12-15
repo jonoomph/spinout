@@ -130,6 +130,18 @@ class PlannerPreviewer:
         grid[-1] = min(grid[-1], total)
         grid = np.unique(np.clip(grid, 0.0, total))
         limit = np.array([self._speed_limit_at(float(s)) for s in grid], dtype=float)
+        # Leaving a fast road for a slow ramp, the car keeps the road's pace until it is out of
+        # the through lane, and slows on the ramp: not in the lane, with traffic behind it.  The
+        # ramp's limit comes in over the distance it takes to brake down to it from there.
+        route = self.plan_meta.get("route")
+        for move in getattr(route, "maneuvers", None) or ():
+            if move.get("kind") != "exit":
+                continue
+            start = float(move["s"])
+            before = float(np.interp(start - 5.0, grid, limit))
+            eased = np.sqrt(np.maximum(before * before - 2.0 * 0.9 * float(self.comfort.decel) * (grid - start), 0.0))
+            on_ramp = grid >= start
+            limit[on_ramp] = np.maximum(limit[on_ramp], np.minimum(eased[on_ramp], before))
         cap = limit * float(self.comfort.limit_factor)
         # Curvature from the change of heading over a few metres of road.
         if len(grid) >= 3:

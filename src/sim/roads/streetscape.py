@@ -298,11 +298,27 @@ def _corner(terrain, built: BuiltNetwork, b: BuiltEdge, grids: Dict[int, _EdgeGr
     return [_strip(foot, top, KERB), paving, _strip(edge_line, edge_line - drop, KERB)]
 
 
+SIGN_SIGHT = 18.0        # m before (or behind) a sign's face that no tree stands in
+SIGN_BESIDE = 3.2        # m either side of it
+
+
+def _hides_a_sign(spot, signs: Optional[np.ndarray]) -> bool:
+    """Whether a tree at ``spot`` would stand over a sign or between it and the drivers it is for."""
+    if signs is None or not len(signs):
+        return False
+    dx, dz = spot[0] - signs[:, 0], spot[2] - signs[:, 1]
+    along = np.abs(dx * signs[:, 2] + dz * signs[:, 3])           # out from its face
+    beside = np.abs(dx * signs[:, 3] - dz * signs[:, 2])
+    return bool(((along < SIGN_SIGHT) & (beside < SIGN_BESIDE)).any())
+
+
 def _furnish(terrain, grid: _EdgeGrid, b: BuiltEdge, side: float, lo: float, hi: float, rng, lit, glow,
-             sites: Optional[list] = None) -> None:
+             sites: Optional[list] = None, signs: Optional[np.ndarray] = None) -> None:
     """Lamps, trees, benches and bins along one stretch of sidewalk.
 
-    ``sites`` collects where each stands, as ``(kind, x, y, z)``.
+    ``sites`` collects where each stands, as ``(kind, x, y, z)``.  ``signs`` are the signs
+    already standing (``x z`` and the way each faces): no tree is planted over one, or in
+    front of it where its crown would hide it from the road.
     """
     sites = [] if sites is None else sites
     edge = b.edge
@@ -334,8 +350,10 @@ def _furnish(terrain, grid: _EdgeGrid, b: BuiltEdge, side: float, lo: float, hi:
             if roll < 0.7:
                 spot = stand(between, float(rng.uniform(1.2, 1.7)))
                 if spot is not None:
-                    lit.append(street_tree(spot, rng))
-                    sites.append(("tree", *spot))
+                    tree = street_tree(spot, rng)          # (drawn for either way: the rest of the street is the same)
+                    if not _hides_a_sign(spot, signs):
+                        lit.append(tree)
+                        sites.append(("tree", *spot))
             if rng.random() < 0.25:
                 spot = stand(between + float(rng.uniform(3.0, 6.0)), SIDEWALK_WIDTH - 1.6)
                 if spot is not None and between + 6.0 < hi:
@@ -370,13 +388,30 @@ def _tunnel_lights(b: BuiltEdge, rng, lit, glow) -> None:
 # ---------------------------------------------------------------------------
 
 
+def sign_faces(signs) -> np.ndarray:
+    """Where each roadside sign stands and the way its face lies: rows of ``x z nx nz``."""
+    rows = []
+    for sign in signs or ():
+        if getattr(sign, "overhead", False):
+            continue
+        quad = np.asarray(sign.verts, dtype=float).reshape(-1, 5)[:, :3]
+        normal = np.cross(quad[1] - quad[0], quad[2] - quad[0])
+        flat = float(np.hypot(normal[0], normal[2]))
+        if flat > 1e-9:
+            rows.append((float(sign.position[0]), float(sign.position[2]), normal[0] / flat, normal[2] / flat))
+    return np.asarray(rows, dtype=float).reshape(-1, 4)
+
+
 def build_streetscape(terrain, built: BuiltNetwork, seed: int = 0,
-                      sites: Optional[list] = None) -> Tuple[np.ndarray, np.ndarray]:
+                      sites: Optional[list] = None, signs=None) -> Tuple[np.ndarray, np.ndarray]:
     """Sidewalks, street furniture and tunnel lights of a network.
 
     The same ``seed`` always gives the same streets.  ``sites``, if given,
     collects where each lamp, tree, bench and bin stands as ``(kind, x, y, z)``.
+    ``signs`` are the signs standing along the roads (``furniture.signs``): the street's
+    trees keep out of their way.
     """
+    faces = sign_faces(signs)
     network = built.network
     rng = np.random.default_rng(int(seed) + 7717)
     lit: List[np.ndarray] = []
@@ -390,7 +425,7 @@ def build_streetscape(terrain, built: BuiltNetwork, seed: int = 0,
             for side in (-1.0, 1.0):
                 for lo, hi in open_stretches(built, b, side):
                     lit += _sidewalk(grid, b, side, lo, hi)
-                    _furnish(terrain, grid, b, side, lo, hi, rng, lit, glow, sites)
+                    _furnish(terrain, grid, b, side, lo, hi, rng, lit, glow, sites, faces)
             for arc in _corner_arcs(built, b):
                 lit += _corner(terrain, built, b, grids, arc)
     else:

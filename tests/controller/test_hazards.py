@@ -676,13 +676,29 @@ def test_a_small_pothole_under_the_middle_of_the_car_is_driven_over():
     assert out.nudge is None or abs(out.nudge.offset) < 0.2
 
 
-def test_a_pothole_in_a_wheel_track_is_taken_between_the_wheels_not_gone_right_round():
-    out, _ = decide(low(users((THING, 25.0, 0.8, 0.0, 0.0))), v=10.0)
-    assert not out.stops
-    assert out.nudge is not None and _wheels_clear(out.nudge, 25.0, 0.8)
-    assert abs(out.nudge.offset) < 1.0                       # a barrel there would take twice that
-    tall, _ = decide(users((THING, 25.0, 0.8, 0.0, 0.0)), v=10.0)
-    assert abs(tall.nudge.offset) > abs(out.nudge.offset) + 0.3
+def test_a_pothole_near_a_wheel_track_is_missed_with_a_small_correction_inside_the_lane():
+    for left in (0.45, 0.6, 1.0, -1.0):
+        out, _ = decide(low(users((THING, 25.0, left, 0.0, 0.0))), v=10.0)
+        assert not out.stops and out.cap is None, left
+        assert out.nudge is not None and 0.1 < abs(out.nudge.offset) <= Decider().gains.low_shift, left
+    # A barrel in the same place takes a good deal more.
+    tall, _ = decide(users((THING, 25.0, 0.6, 0.0, 0.0)), v=10.0)
+    hole, _ = decide(low(users((THING, 25.0, 0.6, 0.0, 0.0))), v=10.0)
+    assert abs(tall.nudge.offset) > abs(hole.nudge.offset) + 0.3
+
+
+def test_a_pothole_that_would_take_more_than_that_is_rolled_over_only_a_little_slower():
+    # Square under a wheel: missing it would mean most of a metre sideways.
+    dead_on = low(users((THING, 25.0, 0.8, 0.0, 0.0)))
+    out, _ = decide(dead_on, v=13.0, steps=12)
+    assert not out.stops and out.nudge is None
+    # Eased to four fifths of the road's speed, no lower.
+    eased = Decider()
+    v = 13.0
+    for _ in range(60):
+        step = eased.step(dead_on, ROAD, 100.0, v, 13.0, RIGHT, DT)
+        v = max(v + (step.cap or 0.0) * DT, 0.0) if step.cap is not None else v
+    assert 0.78 * 13.0 < v < 13.0
 
 
 def test_the_car_never_stops_for_a_pothole_it_cannot_miss():
@@ -690,6 +706,72 @@ def test_the_car_never_stops_for_a_pothole_it_cannot_miss():
                      (THING, 6.0, 0.6, 0.0, 0.0), (THING, 6.0, 1.2, 0.0, 0.0)))
     out, _ = decide(wide, v=3.0, steps=30)
     assert not out.stops
+
+
+def test_a_pothole_is_never_a_reason_to_leave_the_lane():
+    # Too wide a patch to miss inside the lane: rolled over a little slower, not gone round
+    # into the next lane (a closed one, or one with traffic coming).
+    patch = low(users((THING, 25.0, -0.9, 0.0, 0.0), (THING, 25.0, 0.0, 0.0, 0.0), (THING, 25.0, 0.9, 0.0, 0.0)))
+    out, _ = decide(patch, v=10.0, steps=12)
+    assert not out.stops
+    assert out.nudge is None or abs(out.nudge.offset) < 0.95
+    # ...and no slower than fits the road: nowhere near a stop on a fast one.
+    fast, d = decide(patch, v=13.0, steps=12)
+    assert fast.cap is None or fast.cap >= -Decider().gains.ease_decel - 1e-9
+
+
+def test_a_pothole_is_not_missed_by_steering_towards_people():
+    from dataclasses import replace
+
+    hole = (THING, 25.0, 1.0, 0.0, 0.0)
+    # Alone, it is missed by a small move towards the kerb.
+    alone, _ = decide(low(users(hole)), v=13.0, steps=12)
+    assert alone.nudge is not None and -0.6 <= alone.nudge.offset < -0.2
+    # With people walking at the kerb, the car keeps its line and takes the pothole.
+    who = users(hole, (PERSON, 22.0, -2.3, 1.2, 0.0), (PERSON, 26.0, -2.4, 1.2, 0.0))
+    who = replace(who, height=np.array([-0.06, 1.7, 1.7]))
+    out, _ = decide(who, v=13.0, steps=12)
+    assert not out.stops
+    assert out.nudge is None or out.nudge.offset > -0.05
+
+
+def test_where_no_small_move_misses_every_pothole_the_fewest_are_taken():
+    from dataclasses import replace
+
+    def holes(*at):
+        who = low(users(*[(THING, ahead, left, 0.0, 0.0) for ahead, left in at]))
+        return replace(who, half_len=np.full(len(at), 0.3), half_wid=np.full(len(at), 0.22))
+
+    # Three under the left wheel's track and one just outside it: straight on drops into
+    # three, a little to the left into one.  That one, not a wide move round them all.
+    cluster = [(40.0, 0.55), (40.0, 1.17), (41.0, 0.45), (42.0, 0.41)]
+    out, _ = decide(holes(*cluster), v=10.0, steps=12)
+    assert not out.stops and out.nudge is not None and abs(out.nudge.offset) <= Decider().gains.low_shift + 0.05
+    assert [_wheels_clear(out.nudge, ahead, left, 0.22) for ahead, left in cluster] == [True, False, True, True]
+    # Where the only small move trades one for another, the car keeps its line.
+    out, _ = decide(holes((40.0, 0.6), (40.5, 1.4)), v=10.0, steps=12)
+    assert not out.stops and out.nudge is None
+
+
+def test_a_pothole_beyond_junk_does_not_swing_the_line_back_across_the_lane():
+    from dataclasses import replace
+
+    # Junk in the kerb side of the lane, then a pothole out towards the middle: the curve
+    # round the junk is the curve, give or take a little; no S across the lane after it.
+    junk = users((THING, 20.0, -1.2, 0.0, 0.0))
+    alone, _ = decide(junk, v=7.0, steps=12)
+    both = replace(users((THING, 20.0, -1.2, 0.0, 0.0), (THING, 44.0, 1.9, 0.0, 0.0)), height=np.array([1.0, -0.06]))
+    out, _ = decide(both, v=7.0, steps=12)
+    assert not out.stops and out.nudge is not None
+    line = np.array([float(out.nudge.sample(100.0 + a)[0]) for a in np.arange(0.0, 70.0, 2.0)])
+    assert line.max() < alone.nudge.offset + 0.3 and line.min() > -Decider().gains.low_shift - 0.05
+
+
+def test_the_edge_of_the_paving_is_a_limit_where_there_is_no_kerb():
+    # Junk towards the middle, the edge of the shoulder 1.6 m from the line: not round it on
+    # the grass (the car's side would be 0.4 m past the edge), but the other way.
+    out, _ = decide(users((THING, 25.0, 0.9, 0.0, 0.0)), v=13.0, steps=12, kerb=lambda a, b: 1.6)
+    assert out.nudge is None or out.nudge.offset > -(1.6 - 0.9) + 0.25
 
 
 # ---------------------------------------------------------------------- parked vehicles
@@ -724,6 +806,17 @@ def test_one_known_to_be_parked_is_gone_round_with_a_small_curve_and_never_waite
 def test_one_parked_clear_of_the_lane_is_driven_past_without_a_thought():
     out, _ = decide(parked(users((VEHICLE, 30.0, -2.9, 0.0, 0.0)), 0), v=8.0)
     assert left_alone(out)
+
+
+def test_a_parked_vehicle_is_given_more_room_the_faster_it_is_passed():
+    # On the shoulder, clear of the lane: in town it is all but ignored, at speed the car drifts wide of it.
+    slow, _ = decide(parked(users((VEHICLE, 40.0, -2.9, 0.0, 0.0)), 0), v=8.0)
+    fast, _ = decide(parked(users((VEHICLE, 70.0, -2.9, 0.0, 0.0)), 0), v=25.0)
+    assert slow.nudge is None or abs(slow.nudge.offset) < 0.15
+    assert fast.nudge is not None and 0.3 < fast.nudge.offset < 0.95 and not fast.stops
+    # Nearer the lane than the car can make room for inside it: gone wider still, and slowed for.
+    near, _ = decide(parked(users((VEHICLE, 70.0, -2.4, 0.0, 0.0)), 0), v=25.0)
+    assert near.nudge.offset > fast.nudge.offset and near.cap is not None and near.cap < 0.0
 
 
 def test_a_parked_vehicle_is_still_property_and_is_stopped_for_where_there_is_no_way_round():

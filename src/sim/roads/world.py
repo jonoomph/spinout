@@ -276,7 +276,7 @@ def build_world(
     world = World(terrain, network, built, route, plan, furniture, convention)
     world.road_type = road_type
     world.look_seed = int(rng.integers(0, 2**30))
-    world.streetscape, furniture.glow = build_streetscape(terrain, built, world.look_seed, world.sites)
+    world.streetscape, furniture.glow = build_streetscape(terrain, built, world.look_seed, world.sites, furniture.signs)
     world.streetscape = np.concatenate([world.streetscape, build_roadworks(built, convention)])
     if buildings:
         from ..buildings import generate_network_buildings

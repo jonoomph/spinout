@@ -148,6 +148,29 @@ def test_hitting_something_fixed_ends_the_drive(town_env, what):
         assert info["crash"]["kind"] == what
 
 
+def test_hitting_a_roadside_barrier_ends_the_drive_and_a_near_miss_does_not():
+    env = Environment({"seed": 2, "world": "interchange", "dt": 1 / 60, "realtime": False, "traffic": None,
+                       "debris": 0, "parked": "none"}, mode="train")
+    env.reset(seed=2)
+    walls = [i for i, kind in enumerate(env.obstacles.box_kind) if kind == "wall"]
+    assert len(walls) > 20
+    x, z, yaw, _, half_wid = env.obstacles.box[walls[len(walls) // 2], :5]
+    across = np.array([math.cos(yaw), -math.sin(yaw)])
+    # Alongside it with a hand's width to spare: nothing.  (Run close to, a barrier is not hit.)
+    off = half_wid + 0.89 + 0.25
+    hit = find_hit(np.array([x + across[0] * off, 0.6, z + across[1] * off]), STILL, yaw=float(yaw), half_len=2.3,
+                   half_wid=0.89, bottom=float(env.obstacles.box[walls[len(walls) // 2], 5]) + 0.5, height=1.4,
+                   obstacles=env.obstacles)
+    assert hit is None
+    # Into it: the drive is over, at a wall's price.
+    _put_car(env, float(x), float(z), None)
+    before = env.episode_cost
+    _, reward, terminated, _, info = env.step(None, [])
+    assert terminated and info["reason"] == "crash" and info["crash"]["kind"] == "wall"
+    assert reward == pytest.approx(-(env.dt + CRASH_PENALTIES["wall"]))
+    assert env.episode_cost == pytest.approx(before + env.dt + CRASH_PENALTIES["wall"])
+
+
 def test_hitting_a_vehicle_ends_the_drive(town_env):
     env = town_env
     env.reset(seed=4)

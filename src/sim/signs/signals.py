@@ -321,22 +321,26 @@ def build_signal_head(spec: SignalHeadSpec, origin: Sequence[float], facing: Seq
         hw, hh = width / 2 + m, height / 2 + m
         plate = _worn(_BACKPLATE_COLOR, spec.wear)
 
-        def plate_quad(x0, x1, y0, y1, push, color):
-            base = origin + forward * push
+        # One flat sheet, in pieces that meet edge to edge: a border laid a few millimetres
+        # in front of the plate is closer to it than the depth buffer can tell apart down
+        # the street, and the two flickered through each other (from behind as well).
+        def plate_quad(x0, x1, y0, y1, color):
             mesh.quad(
-                base - right * x1 + up * y0, base - right * x0 + up * y0,
-                base - right * x0 + up * y1, base - right * x1 + up * y1,
+                origin - right * x1 + up * y0, origin - right * x0 + up * y0,
+                origin - right * x0 + up * y1, origin - right * x1 + up * y1,
                 color, double_sided=True,
             )
 
-        plate_quad(-hw, hw, -hh, hh, 0.0, plate)
         if spec.backplate_border:
             b = 0.05
             gold = _worn(_BORDER_COLOR, spec.wear)
-            plate_quad(-hw, hw, hh - b, hh, 0.004, gold)
-            plate_quad(-hw, hw, -hh, -hh + b, 0.004, gold)
-            plate_quad(-hw, -hw + b, -hh + b, hh - b, 0.004, gold)
-            plate_quad(hw - b, hw, -hh + b, hh - b, 0.004, gold)
+            plate_quad(-hw + b, hw - b, -hh + b, hh - b, plate)
+            plate_quad(-hw, hw, hh - b, hh, gold)
+            plate_quad(-hw, hw, -hh, -hh + b, gold)
+            plate_quad(-hw, -hw + b, -hh + b, hh - b, gold)
+            plate_quad(hw - b, hw, -hh + b, hh - b, gold)
+        else:
+            plate_quad(-hw, hw, -hh, hh, plate)
 
     lamps = []
     front = origin + forward * (depth / 2)

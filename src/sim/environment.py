@@ -720,7 +720,7 @@ class Environment:
         from .shadows import SunShadows, enabled
 
         scene = self.render_ctx
-        scene.shadow_on = 0.0
+        scene.shadow_on, scene.hero_vp = 0.0, None
         if scene.mode == 0 or not getattr(self, "sun_shadows", True) or not enabled():
             return
         shadows = scene.__dict__.get("sun_shadows")
@@ -741,15 +741,20 @@ class Environment:
             if actors is not None:
                 scene._apply_common_uniforms(actors.programs["lit"])
                 actors.draw("lit", matrix, {"noise_scale": 0.0, "terrain_mode": 0})
-            if self.car is not None:
-                model = car_model(self.car, self.fitted_sensors)
-                scene.render_car_solid(np.concatenate([body_vertices(self.car, model),
-                                                       wheel_vertices(self.car, model, self.wheel_spin)]), matrix)
 
-        shadows.draw(scene.light_dir, cam_pos, forward, casters)
+        def hero(matrix) -> None:
+            # The car, alone in a map of its own that moves with it: the one shadow always in
+            # the middle of the picture, and the one whose edge must keep still.
+            model = car_model(self.car, self.fitted_sensors)
+            scene.render_car_solid(np.concatenate([body_vertices(self.car, model),
+                                                   wheel_vertices(self.car, model, self.wheel_spin)]), matrix)
+
+        middle = np.asarray(self.car.body.pos, dtype=float) if self.car is not None else None
+        shadows.draw(scene.light_dir, cam_pos, forward, casters, hero if middle is not None else None, middle)
         if shadows.on > 0.0:
             shadows.bind()
             scene.shadow_vp, scene.shadow_on = shadows.matrix, shadows.on
+            scene.hero_vp = shadows.hero_matrix
 
     def _ego_box(self):
         """The car as traffic and collisions see it: position, velocity, heading, size."""
@@ -1494,7 +1499,20 @@ class Environment:
             )
         data = verts.tobytes()[:capacity]
         rc.driving_line_vbo.write(data)
-        rc.render_terrain(rc.driving_line_vao, mvp, 0.0, vertices=len(data) // (7 * 4))
+        # A guide laid over the picture, not paint on the road: it takes no shadow and none
+        # of the hour's light, and reads the same under a tree, in the car's shadow, at night.
+        keep = {name: rc.__dict__.get(name) for name in ("shadow_on", "ambient_k", "light_color", "wetness",
+                                                           "headlight_intensity", "light_dir")}
+        rc.shadow_on, rc.ambient_k, rc.light_color, rc.wetness, rc.headlight_intensity = 0.0, 1.0, (1.0, 1.0, 1.0), 0.0, 0.0
+        rc.light_dir = np.array([0.0, -1.0, 0.0], dtype="f4")
+        try:
+            rc.render_terrain(rc.driving_line_vao, mvp, 0.0, vertices=len(data) // (7 * 4))
+        finally:
+            for name, value in keep.items():
+                if value is None:
+                    rc.__dict__.pop(name, None)
+                else:
+                    setattr(rc, name, value)
 
     def _release_road_layers(self) -> None:
         if not getattr(self, "road_layers", None):
@@ -1536,7 +1554,13 @@ class Environment:
         if states != self._lamp_states:
             self._lamp_states = states
             self.lamp_vbo.write(furniture.lamp_vertices(self.time).tobytes())
+        # (The lenses lie a centimetre proud of the housing: brought a shade nearer still,
+        # so the two never flicker through each other from down the road.)
+        ctx = self.render_ctx.ctx
+        offset = ctx.polygon_offset
+        ctx.polygon_offset = (-2.0, -6.0)
         self.render_ctx.render_signs(self.lamp_vao, mvp)
+        ctx.polygon_offset = offset
 
     def _build_road_layers(self) -> None:
         if not getattr(self, "render_ctx", None):

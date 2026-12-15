@@ -40,7 +40,8 @@ def route_signals(route) -> List[Tuple[float, float, int]]:
         kind = item.get("kind")
         if kind in ("left", "right"):
             side = 1 if kind == "left" else -1
-        elif kind == "exit" and item.get("side") in ("left", "right"):
+        elif kind in ("exit", "merge") and item.get("side") in ("left", "right"):
+            # (Leaving for a ramp, and joining the road from one: towards the lane it moves into.)
             side = 1 if item["side"] == "left" else -1
         else:
             continue

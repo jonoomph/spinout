@@ -359,3 +359,14 @@ def test_overhead_faces_draw_and_stay_clean(kind):
         pixels = np.asarray(image.convert("RGB"), dtype=float)
         assert (pixels[..., 1] > pixels[..., 0] + 15).mean() > 0.35
         assert signs.sign_wear(kind, seed) <= 0.6
+
+
+@pytest.mark.parametrize("template, seed", INTERCHANGES)
+def test_a_highway_bends_no_tighter_than_its_speed_can_hold(template, seed):
+    from src.sim.roads.templates import _min_radius
+
+    world = world_for(template, seed)
+    highway = next(b.edge for b in world.built.edges.values() if b.edge.spec.road_class == "highway")
+    line = np.array([highway.point_at(float(s)) for s in np.arange(0.0, highway.length, 10.0)])
+    # The limit, held round every bend at 2 m/s^2 sideways (what the car plans for).
+    assert _min_radius(line) > 0.9 * (highway.spec.speed_mph * 0.44704) ** 2 / 2.0

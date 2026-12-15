@@ -167,6 +167,20 @@ def _min_radius(path) -> float:
     return 1.0 / max(float(kappa.max()) if len(kappa) else 0.0, 1e-9)
 
 
+def _opened_out(course: np.ndarray, radius: float) -> np.ndarray:
+    """A bottom-to-top road with its bends opened out to ``radius`` metres or more."""
+    from scipy.ndimage import gaussian_filter1d
+
+    step = max(float(np.median(np.diff(course[:, 1]))), 0.1)
+    out = course
+    for metres in (0.0, 30.0, 50.0, 80.0, 120.0, 180.0, 260.0, 380.0, 550.0, 800.0):
+        if metres:
+            out = np.column_stack((gaussian_filter1d(course[:, 0], metres / step, mode="nearest"), course[:, 1]))
+        if _min_radius(out[::5]) >= radius:
+            break
+    return out
+
+
 def _clear_curve(p0, d0, p1, d1, keep_off: Edge, gap: float):
     """The gentlest curve from ``p0`` to ``p1`` that stays ``gap`` metres off a road."""
     best, best_score = None, -1.0
@@ -343,7 +357,9 @@ def interchange(rng, convention: Convention = US, **terrain_kwargs):
     spec.shoulder = max(spec.shoulder, 1.0)
     # Slide the highway towards the middle of the map: an interchange needs
     # room on both sides for its ramps and the cross road.
-    course = np.array(winding_road(terrain, rng, spec))
+    # ...and drawn for its speed: bends a car can hold the limit round in comfort (2 m/s^2
+    # sideways), not ones it must brake to half the limit for.
+    course = _opened_out(np.array(winding_road(terrain, rng, spec)), (spec.speed_mph * 0.44704) ** 2 / 2.0)
     middle = float(np.median(course[len(course) // 3: 2 * len(course) // 3, 0]))
     shift = float(np.clip(
         0.5 * terrain.width - middle,

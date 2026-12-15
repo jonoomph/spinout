@@ -117,6 +117,28 @@ def test_tree_mesh_is_cheap_repeatable_and_part_of_the_world():
     assert len(np.unique(np.round(trees[:, 6:9], 2), axis=0)) > 6
 
 
+def test_no_street_tree_stands_over_a_sign_or_between_it_and_the_road():
+    from src.sim.roads.streetscape import SIGN_BESIDE, SIGN_SIGHT, sign_faces
+
+    world = world_for("town")
+    faces = sign_faces(world.furniture.signs)
+    assert len(faces) > 20
+    trees = np.array([site[1:] for site in world.sites if site[0] == "tree"])
+    assert len(trees) > 50                                   # the streets still have their trees
+    dx, dz = trees[:, None, 0] - faces[None, :, 0], trees[:, None, 2] - faces[None, :, 1]
+    along = np.abs(dx * faces[None, :, 2] + dz * faces[None, :, 3])
+    beside = np.abs(dx * faces[None, :, 3] - dz * faces[None, :, 2])
+    assert not ((along < SIGN_SIGHT) & (beside < SIGN_BESIDE)).any()
+    # Planted without regard to the signs, a good many would be.
+    sites = []
+    build_streetscape(world.terrain, world.built, world.look_seed, sites)
+    blind = np.array([site[1:] for site in sites if site[0] == "tree"])
+    dx, dz = blind[:, None, 0] - faces[None, :, 0], blind[:, None, 2] - faces[None, :, 1]
+    hid = (np.abs(dx * faces[None, :, 2] + dz * faces[None, :, 3]) < SIGN_SIGHT) & \
+          (np.abs(dx * faces[None, :, 3] - dz * faces[None, :, 2]) < SIGN_BESIDE)
+    assert hid.any(axis=1).sum() >= 5
+
+
 def test_no_skyscrapers_outside_town():
     for template in ("country", "crossroad", "interchange"):
         world = build_world(np.random.default_rng(5), template)
@@ -291,12 +313,13 @@ def test_verges_end_where_they_reach_the_ground(template):
     from src.sim.roads.mesh import CORNER_VERGE, VERGE_MAX
 
     world = world_for(template)
-    skirt = _mesh(world)["skirt"].reshape(-1, 7)
+    mesh = _mesh(world)
+    skirt = mesh["skirt"].reshape(-1, 7)
     assert len(skirt)
-    reach = np.full(len(skirt), np.inf)
-    for b in world.built.edges.values():
-        dist, _ = cKDTree(b.centers).query(skirt[:, [0, 2]])
-        reach = np.minimum(reach, dist - b.edge.spec.half_width)
+    # From the paving itself, not the road's nominal width: where a ramp joins, the paving
+    # runs out to the ramp (its nose), and the verge is beyond that.
+    deck = mesh["deck"].reshape(-1, 7)
+    reach, _ = cKDTree(deck[:, [0, 2]]).query(skirt[:, [0, 2]])
     # No strip of verge lying on the ground far beyond the foot of the embankment.
     assert reach.max() < VERGE_MAX + CORNER_VERGE + 2.5
 

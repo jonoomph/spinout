@@ -29,6 +29,12 @@ def test_a_lane_change_is_signalled_its_way_and_going_straight_is_not():
     assert signal_at(spans, 395.0) == 1 and signal_at(spans, 430.0) == 1 and signal_at(spans, 445.0) == 0
 
 
+def test_joining_a_road_from_a_ramp_is_signalled_towards_it():
+    spans = route_signals(route(maneuvers=[{"kind": "merge", "s": 600.0, "end_s": 670.0, "side": "left"}]))
+    assert signal_at(spans, 500.0) == 0
+    assert signal_at(spans, 590.0) == 1 and signal_at(spans, 640.0) == 1 and signal_at(spans, 675.0) == 0
+
+
 def test_the_lamps_blink_lit_first():
     t = np.arange(0.0, 4.0, 0.01)
     on = lit(t)
