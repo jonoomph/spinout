@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Dict, List, Optional, Tuple
+from typing import Sequence, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -260,7 +260,7 @@ class Traffic:
             self.walker_models.append(len(self.models))
             self.models.append(model)
 
-    def _init_vehicles(self, n: int) -> None:
+    def _init_vehicles(self, n: int, models: Optional[Sequence[int]] = None) -> None:
         self.n = n
         f = lambda value=0.0: np.full(n, value, dtype=float)
         self.route, self.model = np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.int64)
@@ -300,7 +300,7 @@ class Traffic:
         self.uid = np.arange(n, dtype=np.int64)
         self._next_uid = n
         for i in range(n):
-            self.model[i] = int(self.rng.integers(self.vehicle_models))
+            self.model[i] = int(self.rng.integers(self.vehicle_models)) if models is None else int(models[i])
             m = self.models[self.model[i]]
             self.half_len[i], self.rear[i], self.half_wid[i], self.klass[i] = 0.5 * m.length, m.rear, 0.5 * m.width, m.klass
         # Discs standing in for each vehicle (and its trailer) when others look for it.
@@ -413,6 +413,62 @@ class Traffic:
         self.x[i] = self.z[i] = -1e6
         return False
 
+    # -- put there on purpose (a scene: see ``src.sim.scenario``) -----------------
+
+    def put_drivers(self, x, z, speed, cap=None, kinds=None, seed: int = 0) -> None:
+        """Vehicles driving from chosen places, in place of any drawn at random.
+
+        Each starts in the lane nearest ``(x, z)``, going that lane's way at ``speed``, and
+        keeps to no more than its ``cap`` [m/s] where one is given (0: it stands where it is).
+        From there it drives as any other does.  Traffic's own lines run down one lane each
+        way; a place in another lane of the road is kept to as a set distance to the side.
+        """
+        n = len(x)
+        first = len(self.models)
+        for k in range(n):
+            self.models.append(_vehicle_model(int(seed) * 131 + 17 * k + 7, kinds[k] if kinds else "sedan"))
+        self._init_vehicles(n, models=range(first, first + n))
+        paths = self.paths
+        for i in range(n):
+            at = int(np.argmin(np.hypot(paths.x - float(x[i]), paths.z - float(z[i]))))
+            r = int(np.searchsorted(paths.base, at, side="right")) - 1
+            s = float(np.clip(at - paths.base[r], self.rear[i] + 1.0, paths.length[r] - 2.0))
+            self.route[i], self.s[i] = r, s
+            self._new_driver(i)
+            self.v[i] = float(speed[i])
+            if cap is not None and cap[i] is not None:
+                self.trait["cap"][i] = float(cap[i])
+            # An ordinary, attentive driver: what a scene is about is where it is and how fast.
+            for name in ("wander", "glance_rate", "phantom_rate", "distraction", "offset"):
+                self.trait[name][i] = 0.0
+            self.pushy[i], self.stop_mode[i], self.runs_red[i] = False, 0, False
+            stops = paths.stops[r]
+            self.next_stop[i] = next((k for k, stop in enumerate(stops) if stop.s > s + self.half_len[i]), len(stops))
+            self.lead_gap[i] = self.wall[i] = self.stop_wall[i] = 1e3
+            self.active[i] = True
+            px, pz, _, yaw = (float(c[0]) for c in paths.sample(np.array([r]), np.array([s])))
+            aside = -(float(x[i]) - px) * math.cos(yaw) + (float(z[i]) - pz) * math.sin(yaw)
+            if abs(aside) > 0.5:
+                self.lat[i] = self.lat_bias[i] = aside
+            self.x[i], self.z[i] = px, pz
+        self._placed_all = True
+        self._poses()
+
+    def leave_parked(self, kinds, x, z, y, yaw, hazard, seed: int = 0) -> None:
+        """Vehicles left standing at chosen places, in place of any drawn at random."""
+        n = len(kinds)
+        first = len(self.models)
+        for k, kind in enumerate(kinds):
+            self.models.append(_vehicle_model(int(seed) * 977 + 31 * k + 5, kind))
+        models = [self.models[first + k] for k in range(n)]
+        paint = np.array([m.spec.paint for m in models], dtype=float).reshape(n, 3)
+        f = lambda values: np.asarray(values, dtype=float)
+        self.parked = Parked(x=f(x), y=f(y), z=f(z), yaw=f(yaw), roll=np.zeros(n),
+                             model=np.arange(first, first + n, dtype=np.int64), paint=paint, paint2=paint.copy(),
+                             half_len=f([0.5 * m.length for m in models]), half_wid=f([0.5 * m.width for m in models]),
+                             hazard=np.asarray(hazard, dtype=bool), row=np.arange(n, dtype=np.int64),
+                             takes=np.zeros(n), on_route=np.ones(n, dtype=bool), level="some")
+
     # -- one step -------------------------------------------------------------
 
     def step(self, dt: float, time: float, ego: Optional[Ego] = None) -> None:
@@ -519,7 +575,9 @@ class Traffic:
         reach = np.sqrt(bend_speed ** 2 + 2.0 * decel * look[None, :])
         # ...and a lower limit further on is slowed for before it is reached.
         i_far, _ = paths.index(route, self.s[rows][:, None] + LIMIT_AHEAD[None, :])
-        posted = np.maximum(2.5, np.minimum(paths.limit[i_far] + t["offset"][rows][:, None], t["cap"][rows][:, None]))
+        # (Never slower than a crawl, unless it is kept slower: a scene's car held still.)
+        posted = np.maximum(np.minimum(2.5, t["cap"][rows][:, None]),
+                            np.minimum(paths.limit[i_far] + t["offset"][rows][:, None], t["cap"][rows][:, None]))
         # (The limit may change anywhere in the ten metres before a reading.)
         room = np.maximum(LIMIT_AHEAD - 10.0, 0.0)[None, :]
         cruise = np.sqrt(posted ** 2 + 1.6 * decel * room).min(axis=1)

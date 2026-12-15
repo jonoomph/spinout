@@ -54,6 +54,9 @@ class Shape:
     most: the most things (the nearest) one curve is fitted through
     tries: how many of the ways round them, the likeliest, are fitted and compared
     tyre: the width of a tyre: two low things closer than this (and their margins) are one [m]
+    bend_most: the sharpest the curve may bend at all [1/m]: about the tightest the car turns
+        at full lock.  A sharper one cannot be driven at any speed, and a car sent along one
+        stood where it was.
     lat_most: the sideways acceleration the curve may peak at; more, and it is made gentler, or
       failing that driven slower [m/s^2]
     v_shape: its shape is judged as if driven at least this fast: drivable, however slow [m/s]
@@ -74,6 +77,7 @@ class Shape:
     tries: int = 6
     tyre: float = 0.25
     lat_most: float = 2.5
+    bend_most: float = 0.2
     v_shape: float = 8.0
     switch: float = 1e4
 
@@ -128,12 +132,17 @@ def fit(blocks: Sequence[Block], here: float, slope: float, lo: float, hi: float
             return None
         bend = np.abs(np.diff(got[0], 2)).max() / (g.step * g.step) if len(got[0]) > 2 else 0.0
         if v * v * bend <= g.lat_most * 1.05 or v <= 3.0 + 1e-6:
-            return got[0], got[1], v
+            if bend <= g.bend_most:
+                return got[0], got[1], v
+            if stiff >= 16.0:
+                return None                  # tighter than the car can turn, however slowly
+            stiff *= 4.0
+            continue
         if stiff < 16.0:
             stiff *= 4.0                     # too sharp at that speed: gentler, begun sooner
         else:
             v = max(3.0, 0.95 * math.sqrt(g.lat_most / bend))       # and if it cannot be: slower
-    return got[0], got[1], v
+    return (got[0], got[1], v) if bend <= g.bend_most else None
 
 
 def _way(before: Optional[np.ndarray], k: np.ndarray, b: Block, g: Shape) -> Optional[str]:

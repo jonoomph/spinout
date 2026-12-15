@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import math
 
 import numpy as np
@@ -37,10 +39,12 @@ def _worlds(template="country", seeds=range(1, 5)):
     return [world_for(template, seed) for seed in seeds]
 
 
+@pytest.mark.slow
 def test_a_town_has_no_ponds():
     assert world_for("town").ponds == []
 
 
+@pytest.mark.slow
 def test_ponds_lie_clear_of_roads_and_buildings_with_ground_round_them():
     worlds = [w for w in _worlds() if w.ponds]
     assert worlds, "no country world with a pond"
@@ -63,6 +67,7 @@ def test_ponds_lie_clear_of_roads_and_buildings_with_ground_round_them():
         assert water.shape[1] == 4 and len(water) % 3 == 0 and np.isfinite(water).all()
 
 
+@pytest.mark.slow
 def test_no_tree_stands_in_a_pond():
     for world in [w for w in _worlds() if w.ponds]:
         trees = np.array([(x, z) for kind, x, _, z in world.sites if kind == "tree"])
@@ -98,6 +103,7 @@ def test_autumn_is_a_share_and_the_same_for_a_seed():
     assert autumn_share(7) == autumn_share(7)
 
 
+@pytest.mark.slow
 def test_some_country_roads_have_a_sidewalk_and_it_keeps_off_bridges():
     found = 0
     for template in ("country", "crossroad", "interchange"):

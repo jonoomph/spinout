@@ -19,6 +19,7 @@ from src.sim.truth import THING, FairPlay, TruthView
 from tools.scenarios import run
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("name, gentlest", [("cones", 2.5), ("crossing", 8.5), ("crowd", 3.5), ("traffic", 3.5)])
 def test_level_is_passed_without_touching_anyone_or_anything(name, gentlest):
     result = run(name, seed=0, watch=VISUALIZE)
@@ -52,6 +53,7 @@ def test_places_are_along_and_left_of_the_cars_lane(monkeypatch):
     assert person.centre_left[0] == pytest.approx(-3.0, abs=0.3)
 
 
+@pytest.mark.slow
 def test_no_one_walks_into_the_side_of_the_car(monkeypatch):
     # The car stands still; someone crosses right where it is.
     level = Level("test", walkers=[Walker(15.0, -4.0, 7.5, speed=1.4, go=100.0)], limit=20.0)

@@ -14,7 +14,7 @@ from src.sim.device import CameraSpec, Device, DriveLog, PLAN_POINTS, T_IDXS, X_
 from src.sim.environment import Environment
 
 
-def _env(world: str = "crossroad", seed: int = 4, drive: bool = True):
+def _env(world: str = "test_stop", seed: int = 4, drive: bool = True):
     env = Environment({"seed": seed, "world": world, "weather": "dry", "dt": 0.01, "substeps": 3}, mode="train")
     env.reset(seed=seed)
     if drive:
@@ -184,7 +184,7 @@ def test_command_turns_acceleration_and_wheel_angle_into_controls():
 
 
 def test_plan_path_is_where_the_car_then_goes():
-    env = _env("crossroad", 4)
+    env = _env("test_stop", 4)
     device = Device(env)
     _run(env, 12.0)
     frame = device.read(images=False)
@@ -211,7 +211,7 @@ def test_plan_path_is_where_the_car_then_goes():
 
 
 def test_drive_log_labels_each_frame_with_where_the_device_went():
-    env = _env("crossroad", 4)
+    env = _env("test_stop", 4)
     device = Device(env)
     _run(env, 8.0)
     log = DriveLog()
@@ -245,7 +245,7 @@ def test_drive_log_labels_each_frame_with_where_the_device_went():
 
 
 def test_lane_lines_lie_either_side_of_the_car_on_the_road():
-    env = _env("crossroad", 4)
+    env = _env("test_stop", 4)
     device = Device(env)
     route = env.world.route
     assert route.lines.shape == (len(route.points), 4, 3) and route.edges.shape == (len(route.points), 2, 3)
@@ -274,7 +274,7 @@ def test_lane_lines_lie_either_side_of_the_car_on_the_road():
 
 
 def test_lane_lines_stop_across_a_junction():
-    env = _env("town", 2)
+    env = _env("test_city", 2)
     route = env.world.route
     painted = np.isfinite(route.lines[:, 1, 0])
     # Every turn across a junction is a stretch with no lane lines.
@@ -311,7 +311,7 @@ def camera_env():
     try:
         pygame.display.set_mode((320, 200), pygame.OPENGL | pygame.DOUBLEBUF)
         env = Environment(
-            {"seed": 4, "world": "crossroad", "weather": "dry", "dt": 0.01, "substeps": 3,
+            {"seed": 4, "world": "test_stop", "weather": "dry", "dt": 0.01, "substeps": 3,
              "realtime": False, "sun_time_hours": 12.0},
             mode="eval",
         )
@@ -408,7 +408,7 @@ def test_a_lane_change_to_pass_is_the_intent():
     from src.sim.device import INTENTS
     from src.sim.lane_move import LaneMove
 
-    env = _env("country", 1)
+    env = _env("test_country", 1)
     _run(env, 2.0)
     device = Device(env)
     s = float(env._planner._last_projection[0])
@@ -419,7 +419,7 @@ def test_a_lane_change_to_pass_is_the_intent():
 
 
 def test_stats_count_the_drive():
-    env = _env("crossroad", 4)
+    env = _env("test_stop", 4)
     _run(env, 15.0)
     rows = dict(env.stats())
     assert env.distance_m > 50.0 and env.top_speed > 5.0

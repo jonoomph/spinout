@@ -311,8 +311,10 @@ def build_surface_marks(built, grids: dict, road_col, seed: Optional[int] = None
     """Every road's marks.  ``grids`` is each edge's cross-sections, as the pavement was built from."""
     from .roadworks import network_seed
 
-    if built.network.template.startswith("track"):
-        return np.zeros((0, 7))          # a scenario track has only what its level puts there
+    if built.network.template.startswith("track") or getattr(built.network, "drive", None) is not None:
+        # A scenario track or a test world has only what its level puts there: an old patch
+        # down a lane looked like something lying in it.
+        return np.zeros((0, 7))
     seed = network_seed(built.network) if seed is None else int(seed)
     parts = [road_marks(built, b, grids[b.edge.id], road_col, seed) for b in built.edges.values()]
     parts = [p for p in parts if len(p)]

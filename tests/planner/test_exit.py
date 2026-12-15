@@ -35,6 +35,7 @@ def _speed_at(planner, cap, start, at):
     return float(np.interp(at, plan.s, plan.v))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("seed", SEEDS)
 def test_the_lane_change_for_an_exit_is_done_before_the_car_slows_for_it(seed):
     planner, exits, moves = _exits(seed)
@@ -56,5 +57,6 @@ def test_the_lane_change_for_an_exit_is_done_before_the_car_slows_for_it(seed):
             f"({taking * 2.237:.0f} mph against {cruise * 2.237:.0f} mph at {move['end_s']:.0f} m)")
 
 
+@pytest.mark.slow
 def test_some_routes_take_an_exit_from_another_lane():
     assert any(_exits(seed)[2] for seed in SEEDS)

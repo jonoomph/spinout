@@ -106,6 +106,36 @@ def _window_kind(flags: int) -> int:
     return flags & ~(pygame.FULLSCREEN | pygame.RESIZABLE | pygame.NOFRAME)
 
 
+_TEST_WORLDS: Dict[Tuple[str, str], tuple] = {}
+
+
+def _test_world(template: str, weather: str):
+    """Test world ``template`` (``roads/testworlds.py``), built once and handed out as new each time.
+
+    Nothing about one is drawn from the drive's own stream of chance, so it is the same
+    world whichever drive asks first; and what a drive adds to it (things stood in the
+    road, junk) is taken out again before the next has it.
+    """
+    key = (template, weather)
+    if key not in _TEST_WORLDS:
+        friction = WEATHER_MODIFIERS[weather]
+        ground = TERRAIN_TYPES["grass"]
+        world = build_world(
+            np.random.default_rng([4242, sum(map(ord, template))]), template=template, road_type="asphalt",
+            road_friction=ROAD_TYPES["asphalt"]["friction"] * friction, road_color=ROAD_TYPES["asphalt"]["color"],
+            skirt_color=ground["color"], terrain_type="grass", color=ground["color"],
+            friction=ground["friction"] * friction,
+        )
+        _TEST_WORLDS[key] = (world, list(world.sites), world.streetscape)
+    world, sites, streetscape = _TEST_WORLDS[key]
+    if len(world.sites) != len(sites) or world.streetscape is not streetscape or getattr(world, "debris", None) is not None:
+        world.sites[:] = sites
+        world.streetscape = streetscape
+        world.debris = world.debris_radar = world.debris_boxes = None
+        world._meshes = None
+    return world
+
+
 class Environment:
     """Spinout simulator wrapped in a Gym-style API.
 
@@ -420,9 +450,14 @@ class Environment:
         self.scenario = None
         self.debris = None
         self.holes = None
-        if self.cfg.get("scenario"):
-            # A scenario level is driven in the dry, at noon.
-            for key, value in (("weather", "dry"), ("precipitation", "none"), ("sun_time_hours", 12.0)):
+        from .roads.testworlds import is_test_world
+
+        made_by_hand = is_test_world(self.cfg.get("world"))
+        if self.cfg.get("scenario") or made_by_hand:
+            # A scenario level, like any world made by hand for tests, is driven in the dry,
+            # at noon, with nothing in it that was not put there.
+            for key, value in (("weather", "dry"), ("precipitation", "none"), ("sun_time_hours", 12.0),
+                               ("debris", "none"), ("parked", "none"), ("traffic", None)):
                 self.cfg.setdefault(key, value)
 
         self._set_status(0.2, "Generating terrain...")
@@ -492,21 +527,30 @@ class Environment:
             # ``world`` in the config picks the layout ("country", "crossroad",
             # "interchange" or "town"); left out, the seed decides.
             scenario = self.cfg.get("scenario")
-            self.world = build_world(
-                self.rng,
-                template=template_for(str(scenario), int(self.cfg.get("seed") or 0)) if scenario else self.cfg.get("world"),
-                road_type=self.road_type,
-                road_friction=ROAD_TYPES[self.road_type]["friction"] * weather_mod,
-                road_color=ROAD_TYPES[self.road_type]["color"],
-                skirt_color=t["color"],
-                terrain_type=self.terrain_type,
-                color=t["color"],
-                friction=t["friction"] * weather_mod,
-            )
+            template = template_for(scenario, int(self.cfg.get("seed") or 0)) if scenario else self.cfg.get("world")
+            if is_test_world(template):
+                # Made by hand: the same road and ground whatever the seed, on asphalt and grass.
+                # Built once and kept (see ``_test_world``): a test run uses each many times.
+                self.road_type, self.terrain_type = "asphalt", "grass"
+                weather_mod = WEATHER_MODIFIERS[self.weather]
+                t = TERRAIN_TYPES[self.terrain_type]
+                self.world = _test_world(str(template), self.weather)
+            else:
+                self.world = build_world(
+                    self.rng,
+                    template=template,
+                    road_type=self.road_type,
+                    road_friction=ROAD_TYPES[self.road_type]["friction"] * weather_mod,
+                    road_color=ROAD_TYPES[self.road_type]["color"],
+                    skirt_color=t["color"],
+                    terrain_type=self.terrain_type,
+                    color=t["color"],
+                    friction=t["friction"] * weather_mod,
+                )
             if scenario:
                 from .scenario import Scenario
 
-                self.scenario = Scenario(str(scenario), self.world, seed=int(self.cfg.get("seed") or 0))
+                self.scenario = Scenario(scenario, self.world, seed=int(self.cfg.get("seed") or 0))
                 self.scenario.furnish(self.world)
             self.debris = None
             amount = self.cfg.get("debris", "random")
@@ -519,6 +563,10 @@ class Environment:
             from .holes import Holes
 
             self.holes = Holes.of(self.world)
+            if scenario:
+                # A scene's own junk and potholes.
+                self.debris = self.scenario.debris
+                self.holes = self.scenario.holes if self.scenario.holes is not None else self.holes
             self.terrain = self.world.terrain
             self.plan = self.world.plan
             rp = self.world.route.drive_line
@@ -567,6 +615,16 @@ class Environment:
         else:
             pos, rot = get_safe_start_position_and_rot(self.terrain, rp, 15.0)
             self.car.body.pos, self.car.body.rot = pos, rot
+            begin = self.scenario.start() if self.scenario is not None else None
+            if begin is not None:
+                # A scene says where the car is, the way it points and how fast it is going.
+                (x, z), yaw, speed = begin
+                self.car.body.pos = np.array([float(x), self.scenario._ground(x, z) + (pos[1] - self.terrain.get_height(pos[0], pos[2])),
+                                              float(z)])
+                self.car.body.rot = type(rot)(math.cos(0.5 * yaw), 0.0, math.sin(0.5 * yaw), 0.0)
+                self.car.body.vel = speed * np.array([math.sin(yaw), 0.0, math.cos(yaw)])
+                for wheel in self.car.wheels:
+                    wheel.ang_vel = speed / wheel.radius
 
         self.skidmarks.reset()
 
@@ -608,7 +666,9 @@ class Environment:
         if scenario is not None:
             # A level brings its own people, things and traffic, and nothing else.
             vehicles = scenario.level.vehicles
-            self.traffic = Traffic(world, traffic_config({"vehicles": vehicles, "walkers": 0}, None), seed=seed)
+            self.traffic = Traffic(world, traffic_config({"vehicles": vehicles, "walkers": 0, "mix": "calm"}
+                                                         if scenario.level.world else
+                                                         {"vehicles": vehicles, "walkers": 0}, None), seed=seed)
             scenario.attach(self.traffic)
             self.props = scenario
             return

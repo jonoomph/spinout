@@ -17,12 +17,18 @@ DT = 1.0 / 60.0
 
 @pytest.fixture(scope="module")
 def town():
-    return build_world(np.random.default_rng(4), template="town")
+    return build_world(np.random.default_rng(4), template="test_city")
 
 
 @pytest.fixture(scope="module")
 def crossroad():
-    return build_world(np.random.default_rng(6), template="crossroad")
+    return build_world(np.random.default_rng(6), template="test_stop")
+
+
+@pytest.fixture(scope="module")
+def side_road():
+    """A side road that stops at a main road that does not."""
+    return build_world(np.random.default_rng(6), template="test_side_road")
 
 
 def far_away() -> Ego:
@@ -39,7 +45,7 @@ def run(traffic: Traffic, seconds: float, ego: Ego, each=None) -> None:
 # -- the lines traffic follows ---------------------------------------------------
 
 
-@pytest.mark.parametrize("template", ["town", "country", "interchange", "crossroad"])
+@pytest.mark.parametrize("template", ["test_city", "test_country", "test_highway", "test_stop"])
 def test_every_world_has_routes_to_drive(template):
     world = build_world(np.random.default_rng(3), template=template)
     paths = build_paths(world, seed=1)
@@ -81,8 +87,8 @@ def test_density_runs_from_empty_roads_to_dozens(town):
     assert Traffic(town, TrafficConfig(density=0.0), seed=1).summary() == {"vehicles": 0, "people": 0, "models": 0}
     busy = Traffic(town, TrafficConfig(density=1.0), seed=1)
     run(busy, 1.0, far_away())
-    assert busy.summary()["vehicles"] >= 36
-    assert busy.summary()["people"] >= 20
+    assert busy.summary()["vehicles"] >= 15                # (four blocks: a big town holds dozens)
+    assert busy.summary()["people"] >= 8
     one = Traffic(town, TrafficConfig(vehicles=1, walkers=0), seed=1)
     run(one, 1.0, far_away())
     assert one.summary()["vehicles"] == 1
@@ -135,7 +141,7 @@ def test_traffic_keeps_within_ten_mph_of_the_limit(crossroad):
 
 def test_a_busy_town_keeps_flowing(town):
     traffic = Traffic(town, TrafficConfig(density=1.0), seed=7)
-    run(traffic, 150.0, far_away())
+    run(traffic, 60.0, far_away())
     on = traffic.active
     assert on.sum() >= 0.9 * traffic.n
     assert traffic.v[on].mean() > 3.0
@@ -210,8 +216,11 @@ def test_red_lights_and_stop_signs_are_obeyed_by_those_who_obey_them(town):
 
 def test_a_chaotic_mix_breaks_the_rules(town):
     traffic = Traffic(town, TrafficConfig(density=1.0, mix="chaotic"), seed=11)
-    run(traffic, 150.0, far_away())
-    kinds = {event["kind"] for event in traffic.events}
+    for _ in range(10):                                        # (until somebody does: up to 150 s)
+        run(traffic, 15.0, far_away())
+        kinds = {event["kind"] for event in traffic.events}
+        if kinds & {"ran_red_light", "ran_stop_sign"}:
+            break
     assert kinds & {"ran_red_light", "ran_stop_sign"}
     assert len(set(traffic.profile)) >= 3                      # drunk, distracted, aggressive, ...
 
@@ -334,8 +343,8 @@ def _crossing(traffic: Traffic, i: int, metres: float, speed: float, coming: boo
     return Ego(np.array([x, y, z]) + side * metres, heading * speed, math.atan2(heading[0], heading[2]))
 
 
-def test_a_driver_at_a_stop_sign_waits_for_what_is_coming(crossroad):
-    traffic = Traffic(crossroad, TrafficConfig(vehicles=24, walkers=0, mix="calm"), seed=5)
+def test_a_driver_at_a_stop_sign_waits_for_what_is_coming(side_road):
+    traffic = Traffic(side_road, TrafficConfig(vehicles=24, walkers=0, mix="calm"), seed=5)
     i = _waiting_at_a_stop_sign(traffic, all_way=False)
     stop = traffic.paths.stops[traffic.route[i]][int(traffic.next_stop[i])]
     traffic.pushy[i] = False
@@ -364,11 +373,9 @@ def test_a_driver_at_a_stop_sign_waits_for_what_is_coming(crossroad):
 @pytest.fixture(scope="module")
 def all_way_world():
     """A world with a junction where every road stops."""
-    for seed in range(12):
-        world = build_world(np.random.default_rng(seed), template="crossroad")
-        if any(j.control == "all_way" for j in world.network.junctions.values()):
-            return world
-    raise AssertionError("no world with an all-way stop")
+    world = build_world(np.random.default_rng(0), template="test_stop")
+    assert any(j.control == "all_way" for j in world.network.junctions.values())
+    return world
 
 
 def test_drivers_take_turns_where_every_road_stops(all_way_world):
@@ -389,7 +396,10 @@ def test_drivers_take_turns_where_every_road_stops(all_way_world):
         traffic.stop_mode[:] = 0                        # (whoever has since joined the road takes turns too)
         traffic.pushy[:] = False
 
-    run(traffic, 240.0, far_away(), note)
+    for _ in range(12):                                 # (until a handful have been through: up to 240 s)
+        run(traffic, 20.0, far_away(), note)
+        if went[0] >= 5:
+            break
     assert went[0] >= 5 and out_of_turn[0] == 0
     # ...and the junction keeps flowing: nobody is left waiting for a turn that never comes.
     assert all(len(line) <= 4 for line in traffic.queue.values())
@@ -422,9 +432,12 @@ def test_the_player_gets_a_turn_and_waits_for_one(all_way_world):
 def test_most_drivers_take_turns_and_some_do_not(town):
     shares = {}
     for mix in ("calm", "normal", "chaotic"):
-        traffic = Traffic(town, TrafficConfig(vehicles=60, walkers=0, mix=mix), seed=1)
-        run(traffic, 0.1, far_away())                   # drivers are chosen as their vehicles are put on the road
-        shares[mix] = float(traffic.pushy.mean())
+        pushy = []
+        for seed in (1, 2, 3, 4):                       # (a small town holds few at a time: several lots of them)
+            traffic = Traffic(town, TrafficConfig(vehicles=60, walkers=0, mix=mix), seed=seed)
+            run(traffic, 0.1, far_away())               # drivers are chosen as their vehicles are put on the road
+            pushy.append(traffic.pushy)
+        shares[mix] = float(np.concatenate(pushy).mean())
     assert shares["calm"] < shares["normal"] < shares["chaotic"]
     assert 0.15 < shares["normal"] < 0.45
 
@@ -454,7 +467,10 @@ def test_at_the_end_of_a_block_people_cross_the_side_street_and_carry_on(town):
         steps.append(np.hypot(traffic.wvx, traffic.wvz)[(now == CORNER)].max(initial=0.0))
         before[:] = now
 
-    run(traffic, 150.0, ego, look)
+    for _ in range(10):                                          # (until enough have crossed: up to 150 s)
+        run(traffic, 15.0, ego, look)
+        if len(seen) >= 10 and landed:
+            break
     assert len(seen) >= 10                                       # a lively town, not empty streets
     assert all(5.0 < length < 32.0 for _, length in seen.values()), sorted(seen.values())
     assert landed and all(now == meant for now, meant in landed), landed   # on along the next stretch

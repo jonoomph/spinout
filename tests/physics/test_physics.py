@@ -149,6 +149,7 @@ def run_test(car_data, visualize: int = VISUALIZE):
     return accel_time, brake_time
 
 
+@pytest.mark.slow
 class TestWindEffects:
     def test_affects_longitudinal_speed(self):
         env = Environment({"flat": True, "sun_time_hours": TEST_SUN_TIME_HOURS}, mode="train")
@@ -422,6 +423,7 @@ def test_coastdown_locked():
     assert 10 <= t <= 16
 
 
+@pytest.mark.slow
 def test_coastdown_unlocked():
     t = _coastdown(CARS[1], lockup_speed=100.0, trans_type="auto")
     assert 12 <= t <= 22

@@ -35,6 +35,7 @@ def _surface_along(world, step: float = 0.25):
     return s, hits
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("template", TEMPLATES)
 def test_same_seed_gives_the_same_world(template):
     a = build_world(np.random.default_rng(11), template, buildings=False)
@@ -171,6 +172,7 @@ def test_tunnel_and_bridge_spans_in_a_ridge_world():
     assert b.surface.sample(wall[0], wall[1], False) is not None
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("template", TEMPLATES)
 def test_meshes_are_well_formed(template):
     world = world_for(template)
@@ -251,6 +253,7 @@ def test_left_hand_traffic_mirrors_the_driving_line():
     assert travel_lanes(edge.spec, 1, UK)[-1] >= 0.0
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("template", TEMPLATES)
 def test_worlds_build_quickly(template):
     start = time.perf_counter()
@@ -292,6 +295,7 @@ def test_route_turns_evenly_from_point_to_point(template):
     assert np.percentile(np.abs(np.diff(turn))[open_road], 95) < 0.001
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("template", ["crossroad", "interchange", "town"])
 def test_lane_changes_only_happen_for_a_reason(template):
     for seed in range(6):
@@ -303,6 +307,7 @@ def test_lane_changes_only_happen_for_a_reason(template):
             assert change["side"] in ("left", "right") and change["end_s"] > change["s"]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("template", ["crossroad", "interchange", "town"])
 def test_route_intent_names_the_maneuver_ahead(template):
     seen = set()
@@ -326,6 +331,7 @@ def test_route_intent_names_the_maneuver_ahead(template):
     assert seen
 
 
+@pytest.mark.slow
 def test_exits_keep_to_the_kerb_side_in_either_convention():
     for convention, kerb in ((None, "right"), (UK, "left")):
         found = False
@@ -339,6 +345,7 @@ def test_exits_keep_to_the_kerb_side_in_either_convention():
         assert found, convention
 
 
+@pytest.mark.slow
 def test_passing_lane_is_known_along_the_route():
     seen_one = False
     for template in ("crossroad", "interchange", "country", "town"):
@@ -408,6 +415,7 @@ def test_a_turn_is_one_steady_arc_inside_the_corner_of_its_lanes():
         assert radius.min() > 6.0
 
 
+@pytest.mark.slow
 def test_a_town_turn_keeps_to_its_lane_and_off_the_corner():
     # Round a town corner the line stays between its lanes' lines (it does not swing out
     # into the oncoming lane), and no nearer the corner's edge than a car needs.

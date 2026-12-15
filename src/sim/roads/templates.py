@@ -585,6 +585,11 @@ def generate_world(rng, template: Optional[str] = None, convention: Convention =
     """
     if template is None:
         template = str(rng.choice(TEMPLATES, p=TEMPLATE_WEIGHTS))
+    from . import testworlds
+
+    if testworlds.is_test_world(template):
+        # Made by hand, for tests: nothing about it is drawn.
+        return testworlds.build(template, convention, **terrain_kwargs)
     if template not in BUILDERS:
         raise ValueError(f"unknown world template {template!r}")
     return BUILDERS[template](rng, convention, **terrain_kwargs)

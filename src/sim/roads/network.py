@@ -246,6 +246,10 @@ class RoadNetwork:
     crossings: List[Tuple[int, int]] = field(default_factory=list)
     # Lanes shut for roadworks.
     closures: List[Closure] = field(default_factory=list)
+    # A world made by hand for tests (``testworlds.py``): its name, and the way its drive
+    # goes (see ``route.build_route``).  Such a world has no roadworks, walls or worn patches.
+    name: str = ""
+    drive: Optional[dict] = None
 
     def add_edge(self, path: Sequence[Point], spec: RoadSpec, name: str = "") -> Edge:
         edge = Edge(id=len(self.edges), path=list(path), spec=spec, name=name)

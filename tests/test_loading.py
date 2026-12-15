@@ -1,5 +1,6 @@
 """The screen while a new world is built: the last scene dimmed, and a ring that keeps turning."""
 
+import pytest
 import numpy as np
 import pygame
 
@@ -34,6 +35,7 @@ def test_the_ring_turns():
     assert 0 < lit.sum() < 0.6 * ringed.sum()
 
 
+@pytest.mark.slow
 def test_a_new_world_is_built_while_the_ring_turns(monkeypatch):
     from src.game import DEFAULT_GAME_ENV_CFG, rebuild
     from src.sim.environment import Environment

@@ -50,7 +50,7 @@ def town_env():
     """A car driving itself through a town."""
     import pygame
 
-    env = _renderer({"world": "town"})
+    env = _renderer({"world": "test_city"})
     controller = PIDDriveController()
     controller.attach(env)
     env.attach_controller(controller)

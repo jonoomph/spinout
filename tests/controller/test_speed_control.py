@@ -65,6 +65,7 @@ def stop_sign_drive():
     return env, rows
 
 
+@pytest.mark.slow
 def test_drive_tracks_the_planned_speed(stop_sign_drive):
     _, rows = stop_sign_drive
     moving = rows[(rows[:, 0] > 2.0)]
@@ -112,6 +113,7 @@ def test_driver_pedals_take_over_while_pressed():
     assert rows[-1, 5] == 0.0
 
 
+@pytest.mark.slow
 def test_telemetry_reports_the_upcoming_stop():
     env, _ = _env(stops=[{"s": 300.0, "kind": "stop_sign"}])
     _run(env, 15.0)

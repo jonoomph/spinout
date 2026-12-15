@@ -29,6 +29,7 @@ def _with_closure(template="country", seeds=range(1, 30)):
 
 # -- streetscape ------------------------------------------------------------
 
+@pytest.mark.slow
 def test_streetscape_is_the_same_every_time_and_sound():
     world = world_for("town")
     lit, glow = build_streetscape(world.terrain, world.built, world.look_seed)
@@ -40,6 +41,7 @@ def test_streetscape_is_the_same_every_time_and_sound():
     assert np.allclose(np.linalg.norm(lit[:, 3:6], axis=1), 1.0, atol=1e-3)
 
 
+@pytest.mark.slow
 def test_only_towns_get_street_furniture_and_paving_goes_only_where_a_road_has_a_sidewalk():
     for template in ("country", "crossroad", "interchange"):
         world = world_for(template)
@@ -69,6 +71,7 @@ def test_tall_street_furniture_keeps_off_the_road():
     assert on_road == 0
 
 
+@pytest.mark.slow
 def test_some_tunnels_are_lit():
     lit_tunnels = 0
     for seed in (28, 3, 5, 9, 12, 17, 21):
@@ -85,6 +88,7 @@ def test_some_tunnels_are_lit():
 
 # -- trees ------------------------------------------------------------------
 
+@pytest.mark.slow
 @pytest.mark.parametrize("template", ["country", "interchange", "town"])
 def test_trees_stand_clear_of_roads_and_buildings(template):
     world = build_world(np.random.default_rng(3), template)
@@ -139,6 +143,7 @@ def test_no_street_tree_stands_over_a_sign_or_between_it_and_the_road():
     assert hid.any(axis=1).sum() >= 5
 
 
+@pytest.mark.slow
 def test_no_skyscrapers_outside_town():
     for template in ("country", "crossroad", "interchange"):
         world = build_world(np.random.default_rng(5), template)
@@ -148,6 +153,7 @@ def test_no_skyscrapers_outside_town():
 
 # -- lane closures ----------------------------------------------------------
 
+@pytest.mark.slow
 def test_closures_are_repeatable_and_only_on_roads_with_a_spare_lane():
     found = 0
     for seed in range(1, 21):
@@ -165,6 +171,7 @@ def test_closures_are_repeatable_and_only_on_roads_with_a_spare_lane():
     assert found >= 3
 
 
+@pytest.mark.slow
 def test_towns_and_narrow_roads_have_no_closures():
     for seed in (2, 3, 4):
         assert world_for("town", seed).network.closures == []
@@ -257,6 +264,7 @@ def _mesh(world):
     return build_network_vertices(world.terrain, world.built, skirt_color=(0.1, 0.5, 0.1, 1.0))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("template", ["crossroad", "interchange", "town"])
 def test_corner_edges_run_unbroken_from_one_road_to_the_other(template):
     from src.sim.roads.mesh import _EdgeGrid, _corner_arcs, corner_rings
@@ -286,6 +294,7 @@ def test_corner_edges_run_unbroken_from_one_road_to_the_other(template):
     assert seen >= 4
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("template", ["crossroad", "interchange"])
 def test_no_shoulder_or_verge_lies_on_another_roads_lanes(template):
     world = world_for(template)
@@ -352,6 +361,7 @@ def test_closure_has_no_barrels_standing_across_the_lane():
     assert edge.spec.lane_width > 2.5
 
 
+@pytest.mark.slow
 def test_no_signal_pole_stands_in_the_road():
     from src.sim.roads import furniture as fm
 

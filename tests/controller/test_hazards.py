@@ -687,18 +687,57 @@ def test_a_pothole_near_a_wheel_track_is_missed_with_a_small_correction_inside_t
     assert abs(tall.nudge.offset) > abs(hole.nudge.offset) + 0.3
 
 
-def test_a_pothole_that_would_take_more_than_that_is_rolled_over_only_a_little_slower():
-    # Square under a wheel: missing it would mean most of a metre sideways.
-    dead_on = low(users((THING, 25.0, 0.8, 0.0, 0.0)))
-    out, _ = decide(dead_on, v=13.0, steps=12)
-    assert not out.stops and out.nudge is None
-    # Eased to four fifths of the road's speed, no lower.
-    eased = Decider()
-    v = 13.0
+def _wide_hole(*more) -> Known:
+    """One too wide for a tyre to miss inside the lane or to pass between the wheels (1.1 m, at +0.3)."""
+    from dataclasses import replace
+
+    who = low(users((THING, 40.0, 0.3, 0.0, 0.0), *more), height=-0.08)
+    half = who.half_wid.copy()
+    half[0] = 0.55
+    return replace(who, half_wid=half)
+
+
+def test_a_pothole_no_small_move_misses_gets_a_wider_one_only_on_an_empty_road():
+    g = Decider().gains
+    # The road to itself: a metre and more over, at speed, and no slowing.
+    out, _ = decide(_wide_hole(), v=13.0, steps=12)
+    assert not out.stops and out.cap is None and out.nudge is not None
+    assert g.low_shift < abs(out.nudge.offset) <= g.low_wide + 0.05
+    assert _wheels_clear(out.nudge, 40.0, 0.3, 0.55)
+    # Something coming the other way, or someone about: no such move.  Rolled over.
+    for other in ((VEHICLE, 90.0, 3.4, -13.0, 0.0), (PERSON, 60.0, -4.5, 0.0, 0.0)):
+        out, _ = decide(_wide_hole(other), v=13.0, steps=12)
+        assert not out.stops and (out.nudge is None or abs(out.nudge.offset) < 0.3), other
+    # ...eased to four fifths of the road's speed, no lower.
+    eased, v = Decider(), 13.0
     for _ in range(60):
-        step = eased.step(dead_on, ROAD, 100.0, v, 13.0, RIGHT, DT)
+        step = eased.step(_wide_hole((VEHICLE, 90.0, 3.4, -13.0, 0.0)), ROAD, 100.0, v, 13.0, RIGHT, DT)
         v = max(v + (step.cap or 0.0) * DT, 0.0) if step.cap is not None else v
     assert 0.78 * 13.0 < v < 13.0
+    # A shallow one is not worth the wider move even then.
+    from dataclasses import replace
+
+    shallow = replace(_wide_hole(), height=np.array([-0.03]))
+    out, _ = decide(shallow, v=13.0, steps=12)
+    assert not out.stops and out.nudge is None
+
+
+def test_a_huge_hole_is_gone_round_like_anything_standing_in_the_road():
+    from dataclasses import replace
+
+    g = Decider().gains
+    for height, half in ((-0.15, 0.3), (-0.07, 0.65)):         # deep; or too wide to pass between the wheels
+        hole = replace(low(users((THING, 40.0, 0.0, 0.0, 0.0)), height=height), half_wid=np.array([half]))
+        out, _ = decide(hole, v=10.0, steps=12, far=lambda a, b: 5.0)
+        assert out.nudge is not None and not out.stops, (height, half)
+        at = float(out.nudge.sample(140.0)[0])
+        assert abs(at) > half + g.car_half + 0.1, (height, half)          # right round it: nothing between the wheels
+        # With a car coming the other way and no room in the lane, it is waited behind.
+        if half > 0.6:
+            blocked = replace(low(users((THING, 40.0, 0.0, 0.0, 0.0), (VEHICLE, 90.0, 3.4, -10.0, 0.0)), height=height),
+                              half_wid=np.array([half, 0.95]))
+            out, _ = decide(blocked, v=10.0, steps=12, far=lambda a, b: 5.0, kerb=lambda a, b: 1.8)
+            assert out.stops, (height, half)
 
 
 def test_the_car_never_stops_for_a_pothole_it_cannot_miss():
@@ -739,18 +778,30 @@ def test_where_no_small_move_misses_every_pothole_the_fewest_are_taken():
     from dataclasses import replace
 
     def holes(*at):
-        who = low(users(*[(THING, ahead, left, 0.0, 0.0) for ahead, left in at]))
-        return replace(who, half_len=np.full(len(at), 0.3), half_wid=np.full(len(at), 0.22))
+        """Potholes at ``(ahead, left)``; anything longer is another road user, as ``users`` takes them."""
+        spots = [a for a in at if len(a) == 2]
+        rest = [a for a in at if len(a) != 2]
+        who = low(users(*[(THING, ahead, left, 0.0, 0.0) for ahead, left in spots], *rest))
+        n = len(spots)
+        return replace(who, half_len=np.concatenate([np.full(n, 0.3), who.half_len[n:]]),
+                       half_wid=np.concatenate([np.full(n, 0.22), who.half_wid[n:]]),
+                       height=np.concatenate([who.height[:n], np.full(len(rest), 1.5)]))
 
     # Three under the left wheel's track and one just outside it: straight on drops into
     # three, a little to the left into one.  That one, not a wide move round them all.
+    g = Decider().gains
+    coming = (VEHICLE, 90.0, 3.4, -13.0, 0.0)
     cluster = [(40.0, 0.55), (40.0, 1.17), (41.0, 0.45), (42.0, 0.41)]
+    out, _ = decide(holes(*cluster, coming), v=10.0, steps=12)
+    assert not out.stops and out.nudge is not None and abs(out.nudge.offset) <= g.low_shift + 0.05
+    assert sum(_wheels_clear(out.nudge, ahead, left, 0.22) for ahead, left in cluster) >= 3
+    # With the road to itself it may go a little wider, and misses them all.
     out, _ = decide(holes(*cluster), v=10.0, steps=12)
-    assert not out.stops and out.nudge is not None and abs(out.nudge.offset) <= Decider().gains.low_shift + 0.05
-    assert [_wheels_clear(out.nudge, ahead, left, 0.22) for ahead, left in cluster] == [True, False, True, True]
-    # Where the only small move trades one for another, the car keeps its line.
+    assert not out.stops and abs(out.nudge.offset) <= g.low_wide + 0.05
+    assert all(_wheels_clear(out.nudge, ahead, left, 0.22) for ahead, left in cluster)
+    # Never a move that only trades one for another: both missed, or the line kept.
     out, _ = decide(holes((40.0, 0.6), (40.5, 1.4)), v=10.0, steps=12)
-    assert not out.stops and out.nudge is None
+    assert not out.stops and all(_wheels_clear(out.nudge, ahead, left, 0.22) for ahead, left in [(40.0, 0.6), (40.5, 1.4)])
 
 
 def test_a_pothole_beyond_junk_does_not_swing_the_line_back_across_the_lane():

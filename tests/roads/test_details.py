@@ -36,17 +36,20 @@ def _marks(world) -> np.ndarray:
     return world.road_vertices()["marks"].reshape(-1, 7)
 
 
+@pytest.mark.slow
 def test_most_worlds_have_marks_on_the_pavement():
     marked = [len(_marks(world_for(*key))) > 0 for key in OPEN_ROADS + [("town", 2)]]
     assert sum(marked) >= len(marked) - 1
 
 
+@pytest.mark.slow
 def test_the_same_roads_get_the_same_marks():
     first = _marks(build_world(np.random.default_rng(9), "interchange"))
     again = _marks(build_world(np.random.default_rng(9), "interchange"))
     assert np.array_equal(first, again)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("key", OPEN_ROADS)
 def test_marks_lie_on_the_pavement_under_the_painted_lines(key):
     world = world_for(*key)
@@ -75,6 +78,7 @@ def build_surface_marks_of(world, b, grid):
     return road_marks(world.built, b, grid, world.plan["road_color"], network_seed(world.network))
 
 
+@pytest.mark.slow
 def test_a_patch_can_run_a_long_way_but_no_further_than_a_quarter_mile():
     longest = 0.0
     for seed in range(1, 9):
@@ -111,6 +115,7 @@ def _leans(world) -> np.ndarray:
     return np.array(out)
 
 
+@pytest.mark.slow
 def test_town_signs_stand_straighter_than_country_signs_but_never_perfectly():
     town = _leans(world_for("town", 2))
     country = np.concatenate([_leans(world_for("crossroad", seed)) for seed in (4, 6)])
@@ -142,6 +147,7 @@ def test_a_leaning_sign_is_still_a_flat_rectangle_on_its_post():
 # -- walls --------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_some_exit_ramps_are_walled_on_both_sides_nearly_to_the_stop_line():
     from src.sim.roads.junctions import approaches
 
@@ -197,6 +203,7 @@ def test_a_town_has_no_walls():
     assert world_for("town", 2).walls == []
 
 
+@pytest.mark.slow
 def test_the_same_roads_get_the_same_walls():
     first = build_world(np.random.default_rng(2), "interchange").walls
     assert first and first == build_world(np.random.default_rng(2), "interchange").walls
@@ -248,6 +255,7 @@ def _overhead(world):
     return [s for s in world.furniture.signs if s.overhead]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("key", INTERCHANGES)
 def test_a_freeway_has_overhead_signs_high_over_its_lanes(key):
     world = world_for(*key)
@@ -269,6 +277,7 @@ def test_a_freeway_has_overhead_signs_high_over_its_lanes(key):
         assert direction * offset * world.convention.side_sign > 0.0
 
 
+@pytest.mark.slow
 def test_an_exit_has_an_overhead_exit_sign_before_it_on_its_own_side():
     seen = 0
     for key in INTERCHANGES + [("interchange", seed) for seed in (1, 3, 4)]:
@@ -284,6 +293,7 @@ def test_an_exit_has_an_overhead_exit_sign_before_it_on_its_own_side():
     assert seen >= 4
 
 
+@pytest.mark.slow
 def test_gantries_come_in_more_than_one_shape_and_their_posts_are_solid_and_off_the_road():
     posts_per_gantry = set()
     for key in INTERCHANGES + [("country", 28), ("country", 1)]:
@@ -341,6 +351,7 @@ def test_overhead_signs_are_not_posts_to_run_into():
         assert not ((gaps < 0.5) & (np.array(obstacles.post_kind) == "sign")).any()
 
 
+@pytest.mark.slow
 def test_no_overhead_signs_in_town_or_on_small_roads():
     assert not _overhead(world_for("town", 2))
     assert not _overhead(world_for("crossroad", 4))

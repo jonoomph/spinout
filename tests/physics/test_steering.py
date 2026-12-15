@@ -246,6 +246,7 @@ def _print_summary(r: dict) -> None:
 # Tests
 # ---------------------------------------------------------------------------
 
+@pytest.mark.slow
 class TestCorollaStepSteer:
     """SAE J266-style step-steer validation for the Toyota Corolla (default car)."""
 

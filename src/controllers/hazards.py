@@ -173,8 +173,18 @@ class Gains:
       track_inner: from the car's middle to the inside of a tyre: what fits between the wheels [m]
       low_margin: air kept between a tyre and a low thing [m]
       low_over: the speed eased down to for one that cannot be missed; never stopped for [m/s]
+      pull_out_bend: how sharply the car is taken to turn pulling out from behind something
+          it has stopped for [1/m]: what sets how far short of it it stops.
+      back_spare: how long before something coming the other way arrives the car must be back
+          in its lane, for it to set out over the middle round what stands in the road [s].
       pull_out: how long the way must have stayed clear before the car pulls out over the
         middle round something; a gap that comes and goes is not one to go for [s]
+      low_wide: the most the line is moved for one a small move cannot miss, on a road with no one
+          coming and no one about [m]: out over the middle a little, at speed, and back.
+      low_worth: a hole shallower than this is not worth that wider move [m].
+      huge_depth / huge_width: a hole this deep, or a hole or anything flat this wide (too wide
+          to pass between the wheels), is no pothole to be rolled over: it is gone round like anything else standing
+          in the road, slowed for and waited behind while something comes the other way [m].
       low_shift: the most the line is moved for a pothole: a small correction inside the lane,
         or it is rolled over [m]
       weave_step: spacing of the offsets of the curve fitted through junk (``weave.py``) [m]
@@ -249,8 +259,14 @@ class Gains:
     track_inner: float = 0.66
     low_margin: float = 0.1
     low_over: float = 4.0
-    low_shift: float = 0.6
+    low_shift: float = 0.85
+    low_wide: float = 1.4
+    low_worth: float = 0.04
+    huge_depth: float = 0.12
+    huge_width: float = 1.2
     pull_out: float = 0.7
+    back_spare: float = 4.0
+    pull_out_bend: float = 0.15
     weave_step: float = 1.0
     weave_spare: float = 0.1
     thing_lat_accel: float = 2.0
@@ -318,6 +334,7 @@ class _Scene:
     pace: np.ndarray           # how fast the car will be going when it comes level with each
     athwart: np.ndarray        # a vehicle on the move that is not following the car's road
     low: np.ndarray            # lower than the car's underside (or a hole): what the wheels must miss
+    worth: np.ndarray          # ...and enough of one to be worth a wider move on an empty road
     parked: np.ndarray         # a vehicle left at the side of the road: gone round, never waited behind
     fixed: np.ndarray          # junk, a pothole or a parked vehicle: what one curve is fitted round
 
@@ -346,6 +363,7 @@ class Decider:
         self._held: Dict[int, Tuple[float, float]] = {}      # who is waited for: (station of the stop, until)
         self._granted: Dict[int, float] = {}                 # the air each thing all but reached keeps (``_weave``)
         self._way_clear = 0.0                                # how long the way out round something has stayed clear [s]
+        self._trim_only = False                              # the curve laid is only a trim for potholes, behind something waited for
         self._dt = 0.1
         self._pace: Optional[Tuple[np.ndarray, np.ndarray]] = None   # the speed planned, by distance ahead
         self._passing: Optional[Tuple[float, float, float]] = None    # going round junk: (speed, from, to station)
@@ -397,8 +415,12 @@ class Decider:
         ego = self._travel(v, want, limit, pace=pace)
         going = np.hypot(k.speed, k.cross)
         # Out of it before anything is carried on: too far off to be met inside the horizon...
+        # (A vehicle on the move is kept from as far as it is seen: whether to pull out round
+        # something is a question of who will have arrived by the time the car is back, and
+        # one not yet counted had the car set out and think again a second later.)
+        near = np.minimum(g.reach, (max(v, want) + going) * g.horizon + 15.0)
         idx = np.flatnonzero(np.hypot(k.centre_ahead, k.centre_left) - k.half_len
-                             < np.minimum(g.reach, (max(v, want) + going) * g.horizon + 15.0))
+                             < np.where((k.kind == VEHICLE) & (going > 2.0), g.reach, near))
         if idx.size == 0:
             return None
         # ...behind, or too far to the side to get near the widest the car could go.
@@ -530,6 +552,11 @@ class Decider:
         least = np.where(moving, g.margin, np.where(people, g.people_margin[0], g.slow_margin[0]))
         # Something low (a strip of tread, a pothole) is for a tyre to miss, by a little.
         low = (kind == THING) & (k.height[idx] < g.clearance)
+        # (Not a hole big enough to swallow a wheel, nor anything too wide to pass between
+        # the wheels, a plank across the lane: that is gone round, like a drum.)
+        huge = low & ((k.height[idx] <= -g.huge_depth) | (2.0 * across[:, 0] >= g.huge_width))
+        low = low & ~huge
+        worth = low & ((k.height[idx] >= 0.0) | (k.height[idx] <= -g.low_worth))
         margin = np.where(low, g.low_margin, margin)
         least = np.where(low, 0.6 * g.low_margin, least)
         if kerb is not None:
@@ -551,7 +578,7 @@ class Decider:
                       bare_lo=np.minimum(bare_lo[:, :-1], bare_lo[:, 1:]),
                       bare_hi=np.maximum(bare_hi[:, :-1], bare_hi[:, 1:]),
                       middle=a, half=along, with_us=with_us, mine=mine, crossing=crossing, margin=margin,
-                      least=least, ego=ego, pace=pace_there, athwart=athwart, low=low, parked=parked,
+                      least=least, ego=ego, pace=pace_there, athwart=athwart, low=low, worth=worth, parked=parked,
                       fixed=((kind == THING) | parked) & (np.abs(speed_along) < 0.5) & ~crossing)
 
     def _meets(self, sc: _Scene, ego: np.ndarray, line: bool) -> np.ndarray:
@@ -639,12 +666,25 @@ class Decider:
         # detour as it can be and as little over the middle of the road (``weave.py``); none
         # that fits, and the car slows and waits behind them.
         junk = sc.fixed
-        if (clash & ~sc.crossing).any() and settled and not (clash & ~sc.crossing & ~junk).any():
+        # (Something coming the other way as well is no reason for a cruder answer: the curve
+        # is fitted to keep clear of it too.  Sliding over "to make room" for it instead took
+        # the car up to the junk with no way past, and hard on the brakes.)
+        coming = (sc.kind == VEHICLE) & (sc.speed < -1.0) & ~sc.crossing
+        moved = (clash & ~sc.crossing).any() and settled
+        # (Nor is someone on the sidewalk the car is only slowing a little to pass: with them
+        # about, the potholes on the way went unseen until they were under the wheels.  The
+        # curve goes no nearer anyone than the line as it is.)
+        mild = np.isin(sc.kind, _PEOPLE) & (air >= sc.least)
+        fitted = moved and (clash & junk).any() and not (clash & ~sc.crossing & ~junk & ~coming & ~mild).any()
+        if fitted:
             if self._weave(sc, s, v, side, kerb, far, laid):
                 laid = self._laid(s, sc.ego)
                 air, first = self._air(sc, on_line, laid)
                 clash = air < sc.margin
-        elif (clash & ~sc.crossing).any() and settled:
+                moved = False
+            else:
+                moved = bool((clash & ~sc.crossing & ~junk).any())
+        if moved:
             room = self._room(sc, clash & ~sc.crossing, first)
             bare, _ = self._air(sc, on_line, np.zeros(len(sc.ego)))
             in_the_way = (~sc.crossing & (bare < sc.least)).any()
@@ -730,7 +770,15 @@ class Decider:
                         self.reason = "slowing for something in the road"
                 continue
             # (Short of junk by enough to steer round it from a standstill, once the way is clear.)
-            stop = max(near - (g.thing_gap if sc.fixed[i] else g.gap), 0.0)
+            gap = g.gap
+            if sc.fixed[i]:
+                # (The wider the thing, the further over the car must get to pass it, and the
+                # more road that takes from a standstill: stopped the usual way short of a
+                # hole as wide as the lane, it pulled out and could not make the turn.)
+                over = min(float(sc.bare_hi[i, 0]) + g.car_half + 0.3 - float(laid[0]),
+                           float(laid[0]) - (float(sc.bare_lo[i, 0]) - g.car_half - 0.3))
+                gap = max(g.thing_gap, math.sqrt(4.0 * max(over, 0.0) / g.pull_out_bend) + 1.5)
+            stop = max(near - gap, 0.0)
             if sc.crossing[i]:
                 # Waited for at the stop line, not out in the junction.
                 if 0.0 <= line_ahead < near:
@@ -988,8 +1036,15 @@ class Decider:
         still = sc.fixed
         # (Along the path as the rest of the decider takes them: with a little to spare either end.)
         # (...and a time step's travel more, as the decider looks a step at a time.)
-        pad = max(v, 1.0) * g.tick
-        near_end, far_end = sc.a_lo[:, 0] - pad, sc.a_hi[:, 0] + pad
+        # (At the speed it will be doing when it gets to each: pulling out from a standstill it
+        # is quicker by then than now, and a curve that came over only just in time by today's
+        # speed was found, a step at a time, to be too near; the car stood where it was.)
+        pad = np.maximum(np.maximum(v, 1.0), np.minimum(sc.pace, 5.0)) * g.tick
+        # (...and quicker again by the time it is past: the line is not brought back in until
+        # the back of the car is well clear, at the speed it will be leaving at.)
+        leaving = np.sqrt(np.maximum(v, np.minimum(sc.pace, 5.0)) ** 2
+                          + 2.0 * 2.0 * (np.maximum(sc.a_hi[:, 0], 0.0) - np.maximum(sc.a_lo[:, 0], 0.0) + g.car_len + 3.0))
+        near_end, far_end = sc.a_lo[:, 0] - pad, sc.a_hi[:, 0] + np.maximum(pad, np.minimum(leaving, np.maximum(float(np.max(sc.pace)), 9.0)) * g.tick)
         # (Those near enough to steer for now: what is a street further on is fitted to when it
         # is nearer, and the road between here and there, a junction say, takes no room from this.)
         rows = np.flatnonzero(still & (far_end + g.car_len > 0.0) & (near_end < 6.0 * max(v, 3.0) + 20.0))
@@ -1006,9 +1061,12 @@ class Decider:
         # from each new curve, it shrank a little every time until the car stopped beside it.)
         room = np.full(len(now), np.inf)
         granted = {}
+        # (Only for what the line misses: something the car is headed straight at has no air to
+        # keep, and a curve fitted with none round it was one the car then stood behind for good.)
         for i in rows[soon[rows] & np.isfinite(now[rows])]:
             who = int(sc.uid[i])
-            granted[who] = room[i] = self._granted.get(who, max(float(now[i]) - 0.01, 0.0))
+            if who in self._granted or now[i] > 0.02:
+                granted[who] = room[i] = self._granted.get(who, max(float(now[i]) - 0.01, 0.0))
         self._granted = granted
         # Slowed a little for what stands up in the road (not for what the wheels need only
         # miss), as far as the car can be slowed before it gets there.
@@ -1037,12 +1095,58 @@ class Decider:
         was, _ = self._air(sc, meets, laid)
         plenty = float(np.interp(v, [3.0, 15.0], [1.0, 2.0]))
 
-        def solve(use: np.ndarray, band: Optional[Tuple[float, float]]):
-            """A curve past ``use``, kept inside ``band`` if given; None if there is none."""
-            limits = (cross, min(cross, within)) if band is None else (min(cross, within),)
+        coming = np.flatnonzero(others & (sc.kind == VEHICLE) & (sc.speed < -1.0) & (sc.a_hi[:, 0] > 0.0))
+
+        def back_in_time(found, pass_at: float) -> bool:
+            """Whether a curve out over the middle has the car back in its lane, with time to
+            spare, before anything coming the other way gets there.  (Reckoned at the speed it
+            will pass at, not the speed it is doing now: slowed for the junk it took longer,
+            and the gap it set out for had shut by the time it was alongside.)"""
+            out = np.flatnonzero(-side * found[0] > within + 0.05)
+            if not coming.size or not out.size or -side * here > within + 0.05:
+                return True                                 # (already out there: seen through)
+            e0, e1 = out[0] * shape.step, out[-1] * shape.step + g.car_len
+            takes = e1 / max(0.5 * (v + min(pass_at, found[2])), 2.0) + g.back_spare
+            reach = -side * float(np.max(-side * found[0])) # how far over it goes
+            for i in coming:
+                beside = (sc.bare_lo[i, 0] - g.car_half < reach) if side < 0.0 else (sc.bare_hi[i, 0] + g.car_half > reach)
+                if beside and sc.a_lo[i, 0] + sc.speed[i] * takes < e1 and sc.a_hi[i, 0] > e0 - g.car_len:
+                    return False
+            return True
+
+        outmost = [0.0]                                      # how far towards the middle the firm curve goes
+
+        def solve(use: np.ndarray, band: Optional[Tuple[float, float]], wide: bool = False):
+            """A curve past ``use``, kept inside ``band`` if given (and inside the car's own lane,
+            unless ``wide``); None if there is none."""
+            # (A trim keeps to the car's own lane, or to as far out of it as the curve round
+            # what stands in the road already goes: with a parked car to pass further on, no
+            # trim "inside the lane" fitted at all, and every pothole before it was taken.)
+            limits = (cross, min(cross, within)) if band is None else \
+                (cross if wide else min(cross, max(within, outmost[0])),)
+            # Part way round it already: the same side of it, while that still fits.  (A gap
+            # opening on the other side had the car give up a squeeze past half made, for a
+            # turn it was by then too close to make.)
+            first = use[~sc.low[use]]
+            first = int(first[np.argmin(near_end[first])]) if first.size else None
+
+            def which(curve: np.ndarray) -> float:
+                k0 = int(max(near_end[first], 0.0) / shape.step)
+                k1 = max(int(max(far_end[first] + g.car_len, 0.0) / shape.step), k0) + 1
+                at = curve[k0:k1] if k0 < len(curve) else curve[-1:]
+                return float(np.sign(float(np.mean(at)) - 0.5 * float(sc.bare_lo[first, 0] + sc.bare_hi[first, 0])))
+
+            keep = which(before) if first is not None and isinstance(self.nudge, Weave) and before is not None \
+                and near_end[first] < 15.0 else None
+            other = None
             # With the air wanted at the speed it passes at; failing that, at a crawl with no more than
             # the least (and the kerb closer); and out over the middle only if that is clear.
             for crawl in ((False, True) if band is None else (False,)):
+                if crawl and slowest > max(g.slow[0], 3.0) + 0.5:
+                    # (A curve for a crawl is no use to a car that cannot be down to one by
+                    # then: it was driven at three times the speed, wide of its line, into
+                    # what it was meant to squeeze past.  The car slows; it will fit later.)
+                    continue
                 pass_at = g.slow[0] if crawl else speed
                 air = float(np.interp(pass_at, g.slow, g.slow_margin))
                 wide = float(np.interp(pass_at if crawl else min(pace, max(v, pass_at)), g.parked_speed, g.parked_margin))
@@ -1064,11 +1168,22 @@ class Decider:
                     found = fit(blocks, here, slope, lo, hi, pass_at, side, shape, before)
                     if found is None:
                         continue
+                    if keep is not None and which(found[0]) != keep:
+                        other = other or found      # (the other way round it: only failing this one)
+                        continue
                     ahead = np.interp(sc.ego, np.arange(len(found[0])) * shape.step, found[0], right=0.0)
                     clear, _ = self._air(sc, meets, ahead)
-                    if (clear[others] >= sc.margin[others]).all() and \
-                            (clear[people] >= np.minimum(was[people], plenty) - 0.02).all():
+                    if (clear[others] >= np.minimum(sc.margin[others], was[others]) - 0.02).all() and \
+                            (clear[people] >= np.minimum(was[people], plenty) - 0.02).all() and \
+                            back_in_time(found, pass_at):
                         return found
+            if other is not None:
+                ahead = np.interp(sc.ego, np.arange(len(other[0])) * shape.step, other[0], right=0.0)
+                clear, _ = self._air(sc, meets, ahead)
+                if (clear[others] >= np.minimum(sc.margin[others], was[others]) - 0.02).all() and \
+                        (clear[people] >= np.minimum(was[people], plenty) - 0.02).all() and \
+                        back_in_time(other, other[2]):
+                    return other
             return None
 
         # What stands up in the road (junk, a parked vehicle) shapes the line.  A pothole only
@@ -1077,10 +1192,23 @@ class Decider:
         # where it would take more than that, it is rolled over, a little slower.
         firm, holes = rows[~sc.low[rows]], rows[sc.low[rows]]
         got = solve(firm, None) if firm.size else None
-        if firm.size and got is None:
+        # (No way round what stands in the road: waited behind, as the caller will have it.
+        # The potholes on the way there are still the wheels' to miss.)
+        blocked = bool(firm.size) and got is None
+        if blocked and isinstance(self.nudge, Weave) and not self._trim_only:
+            # Part way along a curve round it that still clears everything: seen through.
+            # (The car trails its line a little in a tight pull-out; fitted afresh from where
+            # the car was, no curve would do, and it stopped half way round.)
+            cur, _ = self._air(sc, meets, laid)
+            if (cur[others] >= sc.margin[others] - 0.02).all() and (cur[firm] >= sc.least[firm]).all():
+                self._why = self.reason = self._why or "going round something in the road"
+                return True
+        if blocked:
             self._way_clear = 0.0
-            return False
-        if got is not None and not isinstance(self.nudge, Weave) and v < 2.0 and (-side * got[0]).max() > within + 0.05:
+            if not holes.size:
+                return False
+        elif got is not None and (not isinstance(self.nudge, Weave) or self._trim_only) and v < 2.0 \
+                and (-side * got[0]).max() > within + 0.05:
             # Waiting behind it, and out over the middle is the way round: only once the way
             # has stayed clear for a moment.  A gap that opens and shuts had the line jumping
             # out and back.
@@ -1099,25 +1227,70 @@ class Decider:
                                   or ((at - g.track_inner > lo) & (at - g.car_half < hi)).any())
                 return count
 
+            def kept(curve: np.ndarray) -> bool:
+                """Whether ``curve`` is no nearer what the car is waiting behind than the line as it is."""
+                if not blocked:
+                    return True
+                ahead = np.interp(sc.ego, np.arange(len(curve)) * shape.step, curve, right=0.0)
+                new, _ = self._air(sc, meets, ahead)
+                return bool((new[firm] >= np.minimum(was[firm], sc.margin[firm]) - 0.02).all())
+
+            keepers = firm[:0] if blocked else firm
+            # (No slowing to make the turn: a move that needs it is not a small one.)
+            floor = (min(speed, got[2]) if got is not None else min(speed, max(v, 0.8 * pace))) - 0.3
             base = got[0] if got is not None else before if before is not None else np.full(2, here)
+
+            def attempt(band, wide: bool, among: np.ndarray):
+                """The curve inside ``band`` that misses all of ``among``; failing that, the one
+                that drops a wheel into the fewest, if that is fewer than the line as it is does."""
+                use = np.concatenate([keepers, among])
+                found = solve(use, band, wide)
+                if found is not None and not kept(found[0]):
+                    found = None
+                if found is None and among.size > 1:
+                    # Leaving out one; and failing that, the nearest first, each kept if the
+                    # curve still fits with it.  (One that cannot be missed at all, a strip of
+                    # tread across the lane, is no reason to drop into the others.)
+                    fewest = dropped(base)
+                    nearest = among[np.argsort(near_end[among])][:6]
+                    for leave in nearest[:4]:
+                        some = use[use != leave]
+                        other = solve(some, band, wide)
+                        if other is not None and other[2] >= floor and kept(other[0]) and dropped(other[0]) < fewest:
+                            found, use, fewest = other, some, dropped(other[0])
+                    if found is None:
+                        some, best = keepers, None
+                        for one in nearest:
+                            other = solve(np.concatenate([some, [one]]), band, wide)
+                            if other is not None and other[2] >= floor and kept(other[0]):
+                                some, best = np.concatenate([some, [one]]), other
+                        if best is not None and dropped(best[0]) < fewest:
+                            found, use = best, some
+                return found, use
+
             reach = np.concatenate(([0.0, here], got[0])) if got is not None else np.array([0.0, here])
-            band = (float(reach.min()) - g.low_shift, float(reach.max()) + g.low_shift)
-            trimmed, used = solve(rows, band), rows
-            if trimmed is None and holes.size > 1:
-                # No small move misses them all: the one that drops a wheel into the fewest,
-                # if that is fewer than the line as it is does.
-                fewest = dropped(base)
-                for leave in holes[np.argsort(near_end[holes])][:4]:
-                    some = rows[rows != leave]
-                    found = solve(some, band)
-                    if found is not None and dropped(found[0]) < fewest:
-                        trimmed, used, fewest = found, some, dropped(found[0])
+            outmost[0] = float((-side * reach).max())
+            # 1. A small correction, inside the car's own lane.
+            trimmed, used = attempt((float(reach.min()) - g.low_shift, float(reach.max()) + g.low_shift), False, holes)
             # (Never into one it was all but past, to miss another.)
-            if trimmed is not None and dropped(trimmed[0]) <= dropped(base) and \
-                    trimmed[2] >= (min(speed, got[2]) if got is not None else min(speed, max(v, 0.8 * pace))) - 0.3:
+            ok = trimmed is not None and dropped(trimmed[0]) <= dropped(base) and trimmed[2] >= floor
+            left_in = dropped(trimmed[0]) if ok else dropped(base)
+            # 2. A wider one, out over the middle a little, for a hole worth it: only with the
+            # road to itself (nothing coming the other way, nobody about), and still at speed.
+            dear = holes[sc.worth[holes]]
+            alone = not coming.size and not (people & (sc.a_hi[:, 0] > -g.car_len)).any()
+            if left_in > 0 and dear.size and alone:
+                wider, wused = attempt((float(reach.min()) - g.low_wide, float(reach.max()) + g.low_wide), True, dear)
+                if wider is not None and dropped(wider[0]) < left_in and wider[2] >= floor:
+                    trimmed, used, ok = wider, wused, True
+            # 3. Otherwise it is rolled over, a little slower (the caller's doing).
+            if ok:
                 got, rows = trimmed, used
+                if blocked:
+                    speed = pace
             else:
                 rows = firm
+        self._trim_only = blocked
         if got is None or not rows.size:
             return False
         tall = rows[~sc.low[rows] & ~sc.parked[rows]]

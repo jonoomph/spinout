@@ -24,6 +24,7 @@ def _inside(terrain, point) -> bool:
     return 1.0 < point[0] < terrain.width - 1.0 and 1.0 < point[1] < terrain.height - 1.0
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("seed", [0, 1, 3, 8])
 def test_road_sits_on_graded_ground(seed: int):
     """The deck is only its embankment above the ground beside it, with gentle side slopes."""
@@ -63,6 +64,7 @@ def test_road_sits_on_graded_ground(seed: int):
     assert np.percentile(steps, 95) < 0.6
 
 
+@pytest.mark.slow
 def test_road_class_sets_embankment_height():
     """Rural roads are level with the ground, highways are highest, raised roads are rare."""
     heights: dict[str, list[float]] = {}

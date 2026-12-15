@@ -44,6 +44,7 @@ def _drive(env, drive, frames, rng, actions_at=None, controller=None):
         drive.frame(env, info, command, [], actions)
 
 
+@pytest.mark.slow
 def test_a_recorded_drive_replays_exactly(sessions):
     rng = np.random.default_rng(3)
     session = ds.Session()

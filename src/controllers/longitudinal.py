@@ -94,6 +94,9 @@ class SpeedGains:
         for the plan
       stop_window: the car is held on the brake once it is at rest within
         this distance of its stop [m]
+      catch_up: the most the car accelerates to catch up with a plan it has fallen behind,
+        where the plan itself asks for less [m/s^2]
+      catch_up_rise: how fast that request may grow [m/s^3]
       max_accel / max_decel: clamp on the requested acceleration [m/s^2]
       throttle_rate / brake_rate: fastest the pedals may move [1/s]
       coast_band: requested drive deceleration smaller than this is left to
@@ -114,6 +117,8 @@ class SpeedGains:
     stop_takeover: float = 1.4
     stop_window: float = 0.6
     max_accel: float = 3.0
+    catch_up: float = 1.5
+    catch_up_rise: float = 2.0
     max_decel: float = 6.0
     throttle_rate: float = 1.6
     brake_rate: float = 2.5
@@ -210,6 +215,12 @@ class SpeedController:
         else:
             error = v_plan - v
             request = a_plan + g.kp * error
+            if error > 0.0:
+                # Behind the plan (held back to pass something, and now let go): caught up
+                # with at a relaxed rate, not at everything the engine has.
+                request = min(request, max(a_plan, g.catch_up))
+                # ...and come up to gently: let go at a crawl, the pedal model overshot.
+                request = min(request, max(self.last_request, 0.0) + g.catch_up_rise * dt)
             # Safety net for the last metres before a stop: never brake less
             # than stopping in the distance left takes.
             dist = telemetry.target.stop_distance

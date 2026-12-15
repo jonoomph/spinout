@@ -15,7 +15,7 @@ from src.sim.traffic.sim import VEHICLE
 
 @pytest.fixture(scope="module")
 def town():
-    return build_world(np.random.default_rng(4), template="town")
+    return build_world(np.random.default_rng(4), template="test_city")
 
 
 def _traffic(world, level, vehicles=0):

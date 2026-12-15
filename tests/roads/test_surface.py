@@ -44,6 +44,7 @@ def _straight_road(features=None, lanes: int = 2):
     return terrain, x
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("seed", [2, 3, 5])
 def test_wheel_tracks_have_no_kinks(seed: int):
     """Rolling along a wheel track, the road's slope never jumps (no plank edges)."""
@@ -62,6 +63,7 @@ def test_wheel_tracks_have_no_kinks(seed: int):
         assert math.degrees(float(kinks.max())) < 0.2
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("seed", [1, 2, 3, 5, 8])
 def test_grades_follow_the_road_class(seed: int):
     """Grades stay within the class limit, apart from an occasional steep hill."""
@@ -81,6 +83,7 @@ def test_grades_follow_the_road_class(seed: int):
     assert grade[~steep].max() <= spec["max_grade"] + 1e-6
 
 
+@pytest.mark.slow
 def test_steep_hills_are_the_exception():
     """Most roads have no steep section; some do."""
     counts = []

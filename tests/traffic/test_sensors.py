@@ -23,9 +23,9 @@ def env():
     pygame.init()
     try:
         pygame.display.set_mode((320, 200), pygame.OPENGL | pygame.DOUBLEBUF)
-        env = Environment({"seed": 6, "world": "crossroad", "weather": "dry", "dt": 1.0 / 60.0, "physics_hz": 300,
+        env = Environment({"seed": 6, "world": "test_stop", "weather": "dry", "dt": 1.0 / 60.0, "physics_hz": 300,
                            "realtime": False, "sun_time_hours": 12.0, "collisions": False,
-                           "traffic": {"vehicles": 14, "walkers": 0, "mix": "calm"}}, mode="eval")
+                           "traffic": {"vehicles": 6, "walkers": 0, "mix": "calm"}}, mode="eval")
         env.reset(seed=6)
         env.init_renderer()
     except Exception as error:  # no display or no OpenGL here

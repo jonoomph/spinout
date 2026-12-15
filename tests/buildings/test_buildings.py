@@ -59,6 +59,7 @@ def test_stood_buildings_reach_into_the_ground_and_up_to_their_top(models):
         assert reach < 0.5 * np.hypot(b.width, b.depth) + 5.0      # eaves, a porch, a lean-to
 
 
+@pytest.mark.slow
 def test_a_town_is_built_up_cheaply_and_the_country_has_farms():
     town = build_world(np.random.default_rng(5), "town").buildings
     kinds = [b.kind for b in town["instances"]]
@@ -90,6 +91,7 @@ def test_a_wide_building_is_not_stood_across_a_street():
     assert clear(block, (100.0, 50.0 - 0.5 * 29.0 - 3.8 - 3.5), 1.5708)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("seed", [911800, 3])
 def test_no_building_stands_on_a_town_street(seed):
     import math

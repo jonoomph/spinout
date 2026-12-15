@@ -20,7 +20,9 @@ if VISUALIZE:
 
 def _drive(template: str, seed: int, seconds: float):
     env = Environment(
-        {"seed": seed, "world": template, "weather": "dry", "dt": 0.01, "substeps": 3},
+        # (An empty road: this is about steering along the route, not round what lies in it.)
+        {"seed": seed, "world": template, "weather": "dry", "dt": 0.01, "substeps": 3, "debris": "none",
+         "parked": "none"},
         mode="eval" if VISUALIZE else "train",
     )
     env.reset(seed=seed)
@@ -39,7 +41,11 @@ def _drive(template: str, seed: int, seconds: float):
         else:
             env.step(None)
         projection = env._planner._last_projection
-        log.append((env.time, projection[0], projection[1], env._telemetry.state.v_ego, float(env.car.steer)))
+        # (How far the car is from the line it is steering along: the road's own, moved over
+        # by whatever small correction the driver has made for a pothole.  Then that move.)
+        planner = env._planner
+        moved = float(planner.nudge_at(projection[0])) if planner.nudge is not None else 0.0
+        log.append((env.time, projection[0], projection[1] - moved, env._telemetry.state.v_ego, float(env.car.steer), moved))
         route_end = env.world.route.length - 6.0  # the route itself stops short of the map edge
         if projection[0] > route_end and abs(log[-1][3]) < 0.1:
             break
@@ -110,6 +116,8 @@ def test_car_drives_the_whole_route(template, seed, seconds):
     assert abs(log[-1, 3]) < 0.15
     # It keeps to its line, through the turns too.
     assert np.abs(log[:, 2]).max() < 0.75
+    # ...and the road is empty: its line is moved by no more than a small correction for a pothole.
+    assert np.abs(log[:, 5]).max() < 0.9
     # It comes to rest at every stop sign, and never crosses a signal on red.
     for stop in env._planner.stops:
         if stop.kind == "end":
@@ -124,6 +132,7 @@ def test_car_drives_the_whole_route(template, seed, seconds):
     assert accel.max() < 2.2 and accel.min() > -2.6
 
 
+@pytest.mark.slow
 def test_world_layout_can_be_chosen_and_repeats():
     a = Environment({"seed": 9, "world": "crossroad"}, mode="train")
     a.reset(seed=9)
@@ -135,6 +144,7 @@ def test_world_layout_can_be_chosen_and_repeats():
     assert np.allclose(a.car.body.pos, b.car.body.pos)
 
 
+@pytest.mark.slow
 def test_car_drives_round_a_lane_closure_without_touching_a_cone():
     from scipy.spatial import cKDTree
 

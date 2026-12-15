@@ -256,6 +256,9 @@ def build_world(
     surface, drawn from the road type's usual range if left out.
     """
     terrain, network = generate_world(rng, template, convention, **terrain_kwargs)
+    plain = network.drive is not None            # made by hand for tests: a clean road, nothing drawn
+    if plain and wear is None:
+        wear = (0.0, 0.0)
     if wear is None:
         if road_type == "asphalt":
             wear = (float(rng.uniform(0.0, 0.02)), float(rng.uniform(0.0, 0.06)))
@@ -266,7 +269,7 @@ def build_world(
     _lay_sidewalks(network)
     built = build_network(terrain, network, road_friction=road_friction, road_type=road_type, wear=wear)
     terrain.hole_mask = tunnel_holes(terrain, built)
-    network.closures = plan_closures(network, convention)
+    network.closures = [] if plain else plan_closures(network, convention)
     route = build_route(built, rng, terrain, convention=convention)
     plan = route_plan(built, route)
     plan["road_color"] = list(road_color) if road_color is not None else list(cfg.ROAD_COL)
@@ -285,7 +288,7 @@ def build_world(
         world.plants = _plant(terrain, built, world.buildings, world.look_seed)
     # Walls keep clear of the buildings, so they come after them.
     homes = [b.center for b in (world.buildings or {}).get("instances", [])]
-    world.walls = plan_walls(built, convention, np.asarray(homes, dtype=float).reshape(-1, 2))
+    world.walls = list(getattr(network, "walls", ())) if plain else plan_walls(built, convention, np.asarray(homes, dtype=float).reshape(-1, 2))
     wall_mesh, world.wall_boxes = build_walls(built, world.walls)
     world.streetscape = np.concatenate([world.streetscape, wall_mesh])
     # Ponds go where nothing else is, after the buildings and before the trees.

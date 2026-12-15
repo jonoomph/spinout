@@ -10,6 +10,8 @@ kerb too.
 
 from __future__ import annotations
 
+import pytest
+
 import numpy as np
 
 from src.controllers.hazards import Decider, Path
@@ -36,6 +38,7 @@ def _corners(car, inset: float = 0.0) -> np.ndarray:
                      for sx in (-1.0, 1.0) for sz in (-1.0, 1.0)])
 
 
+@pytest.mark.slow
 def test_car_stays_on_the_carriageway_round_a_town_corner():
     env = Environment(dict(_TOWN), mode="train")
     env.reset(seed=_TOWN["seed"])
@@ -60,6 +63,7 @@ def test_car_stays_on_the_carriageway_round_a_town_corner():
     assert not off, f"a corner of the car off the carriageway at {off[0]}..{off[-1]} s ({len(off)} steps)"
 
 
+@pytest.mark.slow
 def test_town_routes_know_their_kerbs_and_turn_clear_of_them():
     env = Environment(dict(_TOWN, traffic={"vehicles": 0, "walkers": 0, "mix": "calm"}), mode="train")
     env.reset(seed=_TOWN["seed"])
@@ -120,6 +124,7 @@ def test_making_room_for_oncoming_traffic_stops_at_the_kerb():
     assert kerbed is None or -(2.0 - CAR_HALF) < kerbed.offset <= 0.0
 
 
+@pytest.mark.slow
 def test_a_road_with_no_kerb_still_ends_at_the_edge_of_its_paving():
     # An open highway: no kerb anywhere, and the room on the car's own side is what paving
     # there is, lane edge and shoulder, never without limit (beyond it: grass, a barrier).

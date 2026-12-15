@@ -515,6 +515,7 @@ def test_pid_centering_no_oscillation():
     assert max_lat_vel < 2.0, f"lateral velocity too high: {max_lat_vel:.2f} m/s (expected < 2.0)"
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("speed_mph", [10.0, 25.0, 40.0, 60.0])
 def test_pid_centering_at_speed_no_oscillation(speed_mph: float):
     """Engaging 2 m off the line while already at speed settles without ringing."""
@@ -630,6 +631,7 @@ def test_heading_correction_converges():
 # Test 8: S-curve hard fail
 # ---------------------------------------------------------------------------
 
+@pytest.mark.slow
 def test_s_curve_max_error_hard_fail():
     """Verify the S-curve trial hard-fails (not silently passes) when error > 1.5 m.
 

@@ -761,6 +761,7 @@ def _run_pid_centering_trial(offset_m: float, target_speed_mph: float = 25.0) ->
     )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("offset_m", [1.0, -1.0, 3.0, -3.0])  # ~3 ft and ~10 ft on both sides
 def test_pid_recenters_from_lateral_offsets(offset_m: float):
     """Ensure the PID controller can centre the car from both small and large offsets."""
@@ -1403,6 +1404,7 @@ def _write_s_curve_debug_csv(
             writer.writerow({name: trace[name][idx] for name in fieldnames})
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "direction,label,speed_mph,max_err",
     [
@@ -1427,6 +1429,7 @@ def test_pid_follows_s_curve(direction, label, speed_mph, max_err):
     assert ok, msg
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "label,speed_mph,max_err",
     [("road_roll_20mph", 20.0, 2.0), ("road_roll_40mph", 40.0, 2.5), ("road_roll_60mph", 60.0, 3.0)],

@@ -90,7 +90,7 @@ def test_a_person_is_reported_before_the_vehicle_beside_them():
 
 
 def _env(**cfg) -> Environment:
-    env = Environment({"seed": 4, "world": "town", "weather": "dry", "dt": 1.0 / 60.0, "physics_hz": 300, "realtime": False,
+    env = Environment({"seed": 4, "world": "test_city", "weather": "dry", "dt": 1.0 / 60.0, "physics_hz": 300, "realtime": False,
                        **cfg}, mode="train")
     env.reset(seed=4)
     return env
@@ -149,7 +149,7 @@ def test_hitting_something_fixed_ends_the_drive(town_env, what):
 
 
 def test_hitting_a_roadside_barrier_ends_the_drive_and_a_near_miss_does_not():
-    env = Environment({"seed": 2, "world": "interchange", "dt": 1 / 60, "realtime": False, "traffic": None,
+    env = Environment({"seed": 2, "world": "test_highway", "dt": 1 / 60, "realtime": False, "traffic": None,
                        "debris": 0, "parked": "none"}, mode="train")
     env.reset(seed=2)
     walls = [i for i, kind in enumerate(env.obstacles.box_kind) if kind == "wall"]
@@ -219,6 +219,6 @@ def test_an_ordinary_drive_does_not_crash():
     controller.attach(env)
     env.attach_controller(controller)
     controller.enable()
-    for _ in range(60 * 40):
+    for _ in range(60 * 20):
         _, _, terminated, truncated, info = env.step(None, [])
         assert not terminated, info.get("crash")

@@ -713,19 +713,31 @@ def build_route(
 
     ``start`` is ``(edge id, direction)``; left out, one of the network's
     entries is drawn.  The same ``rng`` state always gives the same route.
+
+    A network that says where its drive goes (``network.drive``: a mapping with
+    ``turns``, one of ``"straight"``, ``"left"``, ``"right"`` or ``"exit"`` for each
+    junction met, straight on once they run out; and optionally ``lane``, counted from
+    the middle of the road) is driven that way, with nothing drawn: the worlds made by
+    hand for tests (``testworlds.py``).
     """
     net = built.network
     out = _Builder(built, terrain, convention)
+    drive = getattr(net, "drive", None)
+    turns = list(drive.get("turns", ())) if drive is not None else None
+
+    def told() -> str:
+        return turns.pop(0) if turns else "straight"
+
     if start is None:
         entries = net.entries or [(next(iter(net.edges)), 1)]
         # The first entry is the template's main road: usually start there.
-        pick = 0 if float(rng.random()) < 0.6 else int(rng.integers(len(entries)))
+        pick = 0 if drive is not None or float(rng.random()) < 0.6 else int(rng.integers(len(entries)))
         start = entries[pick]
     edge = net.edges[start[0]]
     d = int(start[1])
     s = 0.0 if d > 0 else edge.length
     lanes = travel_lanes(edge.spec, d, convention)
-    off = lanes[int(rng.integers(len(lanes)))]
+    off = lanes[int(drive.get("lane", -1))] if drive is not None else lanes[int(rng.integers(len(lanes)))]
     visited: set = set()
     passed: set = set()
     kerb = -1  # index of the kerb lane in ``travel_lanes``
@@ -778,7 +790,7 @@ def build_route(
                 and out.total < max_length
             )
             passed.add(junction.id)
-            if not (can_exit and float(rng.random()) < 0.8):
+            if not can_exit or (told() != "exit" if drive is not None else float(rng.random()) >= 0.8):
                 continue
             visited.add(junction.id)
             lanes = travel_lanes(edge.spec, d, convention)
@@ -817,7 +829,12 @@ def build_route(
                         continue
                     options.append((weigh(0.55, target, d_leg, 0.0 if d_leg > 0 else target.length), leg))
             weights = np.array([w for w, _ in options])
-            choice = options[int(rng.choice(len(options), p=weights / weights.sum()))][1]
+            if drive is not None:
+                way = told()
+                choice = next((leg for _, leg in options[1:] if (leg.side * d > 0) == (way == "left")), None) \
+                    if way in ("left", "right") else None
+            else:
+                choice = options[int(rng.choice(len(options), p=weights / weights.sum()))][1]
             visited.add(junction.id)
             stop = _stop_for(approach, junction)
             lanes = travel_lanes(edge.spec, d, convention)
@@ -904,7 +921,13 @@ def build_route(
             out.road(b, d, s, tip - d * END_MARGIN, off, None, rng)
             break
         weights = np.array([w for w, _ in options])
-        choice = options[int(rng.choice(len(options), p=weights / weights.sum()))][1]
+        if drive is not None:
+            way = told()
+            fits = [c for _, c in options if (c[0] == "across") == (way == "straight")
+                    and (c[0] == "across" or c[2] == (way == "left"))]
+            choice = fits[0] if fits else options[0][1]
+        else:
+            choice = options[int(rng.choice(len(options), p=weights / weights.sum()))][1]
         visited.add(junction.id)
         stop = _stop_for(approach, junction)
         stop_s = approach.line_s if approach is not None else None

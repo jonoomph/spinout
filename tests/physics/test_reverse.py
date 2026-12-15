@@ -64,6 +64,7 @@ def test_the_gearbox_will_not_change_direction_while_rolling():
     assert not env.car.select_reverse(False) and env.car.in_reverse
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("car_index", [0, 3])
 def test_reverse_tops_out_where_the_engine_runs_out_of_revs(car_index):
     env = _env(car_index)
