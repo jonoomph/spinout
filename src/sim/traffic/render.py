@@ -36,7 +36,8 @@ INSTANCE_NAMES = ("i_pos", "i_rot", "i_paint", "i_second", "i_anim", "i_brake", 
 MAX_INSTANCES = 192      # of one mesh
 
 # Tags: how a vertex takes its colour.  A lamp to one side of the middle also blinks amber
-# when that side's turn signal is lit.
+# when that side's turn signal is lit.  A lamp's own colour is not a colour but what it gives
+# out (see :func:`_lamps`).
 PLAIN, FIRST, SECOND, GLASS, HEADLIGHT, TAILLIGHT = 0.0, 1.0, 2.0, 3.0, 4.0, 5.0
 HEAD_SIGNAL, TAIL_SIGNAL = 6.0, 7.0
 
@@ -87,6 +88,38 @@ def _tagged(model, first: Part, second: Optional[Part]) -> np.ndarray:
     return out
 
 
+def _lamps(out: np.ndarray, spec) -> np.ndarray:
+    """Write ``spec``'s lamps into the colours of ``out``'s lamp vertices.
+
+    A headlamp's colour is the light it gives (its tint times how bright it
+    is; black for one that does not work).  A tail lamp's is red: how bright
+    with the lights on, green: how bright under the brake (0 for a brake lamp
+    that does not work), blue: its shade of red.  Each lamp is a side's (the
+    vehicle's left is -x); lamps that all sit on the middle (a motorcycle's)
+    are one, the left.
+    """
+    tag = out[:, 10]
+    head = (np.abs(tag - HEADLIGHT) < 0.5) | (np.abs(tag - HEAD_SIGNAL) < 0.5)
+    tail = (np.abs(tag - TAILLIGHT) < 0.5) | (np.abs(tag - TAIL_SIGNAL) < 0.5)
+    whole = len(out) % 3 == 0
+    x = np.repeat(out[:, 0].reshape(-1, 3).mean(axis=1), 3) if whole else out[:, 0]
+    gone = set(getattr(spec, "lights_out", ()))
+
+    def side(chosen, kind):
+        middle = chosen.any() and np.abs(out[chosen, 0]).max() < 0.3
+        left = np.ones(len(out), bool) if middle else x < 0.0
+        return chosen & ((left & (f"{kind}_left" in gone)) | (~left & (f"{kind}_right" in gone)))
+
+    level = float(getattr(spec, "head_level", 0.8))
+    out[head, 6:9] = np.asarray(getattr(spec, "headlight", (1.0, 0.93, 0.75)), dtype="f4") * level
+    out[side(head, "head"), 6:9] = 0.0
+    out[tail, 6] = float(getattr(spec, "tail_level", 0.4))
+    out[tail, 7] = float(getattr(spec, "brake_level", 0.95))
+    out[tail, 8] = float(getattr(spec, "tail_hue", 0.3))
+    out[side(tail, "brake"), 7] = 0.0
+    return out
+
+
 def _rows(matrices: List[np.ndarray]) -> np.ndarray:
     return np.asarray(matrices, dtype="f4")[:, :, :3, :]
 
@@ -106,18 +139,19 @@ def mesh_of(model: Model) -> Tuple[ActorMesh, Optional[ActorMesh]]:
     if model.kind in ("bicycle", "cyclist"):
         rider = build_rider(vehicle, model.people[0])
         poses = [pose_rider(rider, turn * k / PEDAL_ROWS, PEDAL_GEARING * turn * k / PEDAL_ROWS) for k in range(PEDAL_ROWS)]
-        return ActorMesh(_tagged(rider, Part.PAINT, Part.TOP), _rows(poses), "pedal", radius), None
+        return ActorMesh(_lamps(_tagged(rider, Part.PAINT, Part.TOP), model.spec), _rows(poses), "pedal", radius), None
     if model.kind == "motorcycle":
         rider = build_rider(vehicle, *model.people)
         poses = [pose_rider(rider, turn * k / WHEEL_ROWS) for k in range(WHEEL_ROWS)]
-        return ActorMesh(_tagged(rider, Part.PAINT, Part.TOP), _rows(poses), "wheel", radius), None
+        return ActorMesh(_lamps(_tagged(rider, Part.PAINT, Part.TOP), model.spec), _rows(poses), "wheel", radius), None
     poses = [wheel_pose(vehicle, turn * k / WHEEL_ROWS) for k in range(WHEEL_ROWS)]
-    mesh = ActorMesh(_tagged(vehicle, Part.PAINT, Part.CARGO), _rows(poses), "wheel", radius)
+    mesh = ActorMesh(_lamps(_tagged(vehicle, Part.PAINT, Part.CARGO), model.spec), _rows(poses), "wheel", radius)
     trailer = None
     if vehicle.trailer is not None:
         t = vehicle.trailer
         poses = [wheel_pose(t, turn * k / WHEEL_ROWS) for k in range(WHEEL_ROWS)]
-        trailer = ActorMesh(_tagged(t, Part.PAINT, Part.CARGO), _rows(poses), "wheel", float(model.trailer.wheel_radius))
+        trailer = ActorMesh(_lamps(_tagged(t, Part.PAINT, Part.CARGO), model.trailer), _rows(poses), "wheel",
+                            float(model.trailer.wheel_radius))
     return mesh, trailer
 
 
@@ -207,9 +241,14 @@ void main() {
     N.y *= mirror_y;
     gl_Position = mvp * vec4(world, 1.0);
 
+    // Lamps: their lenses take the light like anything else; what they give out is in in_color.
+    bool head = (in_tag > 3.5 && in_tag < 4.5) || (in_tag > 5.5 && in_tag < 6.5);
+    bool tail = (in_tag > 4.5 && in_tag < 5.5) || in_tag > 6.5;
     vec3 base = in_color.rgb;
     if (in_tag > 0.5 && in_tag < 1.5) base = i_paint * in_color.r;
     else if (in_tag > 1.5 && in_tag < 2.5) base = i_second * in_color.r;
+    else if (head) base = vec3(0.78, 0.80, 0.80);
+    else if (tail) base = vec3(0.55, 0.05, 0.04);
 
     vec3 L = normalize(light_dir);
     float NdotL = max(dot(N, L), 0.0);
@@ -234,13 +273,17 @@ void main() {
     float spec = pow(max(dot(V, reflect(-L, N)), 0.0), 16.0) * (0.15 + 0.25 * w);
     vec3 col = lambert + spec * light_color;
     // Lamps give their own light, whatever lights them: headlights when lit, tail lights
-    // dimly, brake lights brightly.  An unlit lens is a dark red, so a lit one stands out by day.
+    // dimly, brake lights brightly, each vehicle's as bright as its own (and not at all for
+    // one that does not work).  An unlit lens is a dark red, so a lit one stands out by day.
     float brake = mod(i_brake, 2.0);
     float signal = in_vert.x < 0.0 ? mod(floor(i_brake * 0.5 + 0.01), 2.0) : floor(i_brake * 0.25 + 0.01);
-    if ((in_tag > 3.5 && in_tag < 4.5) || (in_tag > 5.5 && in_tag < 6.5)) col = max(col, base * lamps_on);
-    if ((in_tag > 4.5 && in_tag < 5.5) || in_tag > 6.5) {
-        float glow = max(0.55 * lamps_on, brake);
-        col = mix(col * 0.6, vec3(1.0, 0.04 + 0.04 * brake, 0.03 + 0.02 * brake), glow);
+    if (head) col = max(col, in_color.rgb * lamps_on);
+    if (tail) {
+        float stop = brake * in_color.g;
+        float glow = max(in_color.r * lamps_on, stop);
+        vec3 red = mix(vec3(1.0, 0.0, 0.02), vec3(1.0, 0.045, 0.02), in_color.b);
+        vec3 lit = red * (0.15 + 0.85 * glow) + vec3(0.0, 0.025, 0.015) * stop;
+        col = mix(col * 0.6, lit, min(glow * 1.6, 1.0));
     }
     if (in_tag > 5.5) col = mix(col, vec3(1.0, 0.62, 0.08), signal);
 

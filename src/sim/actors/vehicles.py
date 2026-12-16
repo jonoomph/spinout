@@ -56,6 +56,15 @@ BIKE_PAINTS = (
     ("yellow", (0.93, 0.80, 0.12), 0.05), ("silver", (0.70, 0.72, 0.75), 0.08),
 )
 HEADLIGHTS = {"halogen": (1.00, 0.93, 0.75), "led": (0.95, 0.97, 1.00), "hid": (0.84, 0.92, 1.00)}
+# Headlamps as they are on the road: tint, brightness [lo, hi] and share.  An old halogen behind a
+# yellowed lens is orange and dim; LEDs and HIDs are white to blue-white and the brightest.
+_HEAD_LAMPS = (
+    ((1.00, 0.78, 0.50), (0.45, 0.62), 0.05),     # yellowed lens
+    ((1.00, 0.86, 0.62), (0.55, 0.75), 0.13),     # old halogen
+    (HEADLIGHTS["halogen"], (0.68, 0.86), 0.32),
+    (HEADLIGHTS["hid"], (0.86, 1.00), 0.12),
+    (HEADLIGHTS["led"], (0.88, 1.00), 0.38),
+)
 RIMS = ((0.66, 0.67, 0.70), (0.80, 0.81, 0.83), (0.26, 0.27, 0.29), (0.09, 0.09, 0.10), (0.55, 0.52, 0.46))
 DUST = (0.42, 0.38, 0.33)
 DARK = (0.07, 0.07, 0.08)
@@ -95,7 +104,12 @@ class VehicleSpec:
     tractor; its trailer has its own spec in ``trailer``).  ``opts`` holds
     what only its kind has: a car's body style, a truck's cab and cargo box, a
     motorcycle's type.  ``lights_out`` names lamps that do not work
-    (``"head_left"``, ``"tail_right"``, ...).
+    (``"head_left"``, ``"brake_right"``, ...; left is the vehicle's own left, -x).
+
+    The lamps: ``headlight`` is the headlamps' tint and ``head_level`` how
+    bright they are (0 to 1); ``tail_level`` is how bright the tail lamps are
+    with the lights on, ``brake_level`` how bright they go under the brake,
+    and ``tail_hue`` their red, from deep (0) to orange-red (1).
     """
 
     seed: int
@@ -113,6 +127,10 @@ class VehicleSpec:
     rim: RGB = RIMS[0]
     glass: RGB = (0.10, 0.14, 0.18)
     headlight: RGB = HEADLIGHTS["halogen"]
+    head_level: float = 0.8
+    tail_level: float = 0.4
+    brake_level: float = 0.95
+    tail_hue: float = 0.3
     dirt: float = 0.0
     accessories: Tuple[str, ...] = ()
     lights_out: Tuple[str, ...] = ()
@@ -151,20 +169,52 @@ def _paint(rng, table) -> Tuple[str, RGB]:
     return name, tuple(float(np.clip(c * gain + t, 0.02, 0.97)) for c, t in zip(colour, tint))
 
 
+def random_lamps(rng, player: bool = False) -> Dict[str, object]:
+    """A vehicle's lamps: their tint, how bright each kind is, and which do not work.
+
+    One vehicle in twenty has a headlamp out and one in a hundred both; one in
+    twenty has a brake lamp out and one in seventy all of them.  The tail
+    lamps themselves always work.  ``player`` is the car being driven: it may
+    have one headlamp out (one in twenty), never both, and its brake lamps work.
+    """
+    tint, (lo, hi), _ = _HEAD_LAMPS[int(rng.choice(len(_HEAD_LAMPS), p=_lamp_shares()))]
+    shade = rng.normal(0.0, 0.015, 3)
+    out = []
+    side = "left" if rng.random() < 0.5 else "right"
+    roll = rng.random()
+    if roll < 0.05:
+        out.append(f"head_{side}")
+    elif roll < 0.06 and not player:
+        out += ["head_left", "head_right"]
+    roll = rng.random()
+    if not player and roll < 0.05:
+        out.append(f"brake_{side}" if rng.random() < 0.5 else f"brake_{'right' if side == 'left' else 'left'}")
+    elif not player and roll < 0.065:
+        out += ["brake_left", "brake_right"]
+    return {
+        "headlight": tuple(float(np.clip(c + t, 0.0, 1.0)) for c, t in zip(tint, shade)),
+        "head_level": _u(rng, lo, hi),
+        "tail_level": _u(rng, 0.22, 0.55),
+        "brake_level": _u(rng, 0.82, 1.0),
+        "tail_hue": _u(rng, 0.0, 1.0),
+        "lights_out": tuple(out),
+    }
+
+
+def _lamp_shares() -> np.ndarray:
+    weights = np.array([w for _, _, w in _HEAD_LAMPS], dtype=float)
+    return weights / weights.sum()
+
+
 def _common(rng, fleet: bool = False) -> Dict[str, object]:
     """The knobs every motor vehicle has."""
     dirt = float(np.clip(rng.beta(1.3, 5.0) * (1.4 if fleet else 1.0), 0.0, 1.0))
-    out = []
-    for lamp in ("head_left", "head_right", "tail_left", "tail_right"):
-        if rng.random() < 0.012:
-            out.append(lamp)
     tint = 0.35 if rng.random() < 0.25 else _u(rng, 0.8, 1.2)
     return {
         "rim": RIMS[int(rng.integers(len(RIMS)))],
         "glass": tuple(float(c * tint) for c in (0.10, 0.14, 0.18)),
-        "headlight": HEADLIGHTS[_pick(rng, (("halogen", 0.45), ("led", 0.4), ("hid", 0.15)))],
         "dirt": dirt,
-        "lights_out": tuple(out),
+        **random_lamps(rng),
     }
 
 
@@ -1224,5 +1274,5 @@ def pedal_positions(model: ActorModel, crank_angle: float = 0.0) -> Dict[str, np
 
 __all__ = [
     "CAR_KINDS", "TRUCK_KINDS", "VEHICLE_KINDS", "VEHICLE_MIX", "VehicleSpec", "assembled", "build_vehicle",
-    "pedal_pose", "pedal_positions", "random_vehicle_spec", "trailer_offset",
+    "pedal_pose", "pedal_positions", "random_lamps", "random_vehicle_spec", "trailer_offset",
 ]

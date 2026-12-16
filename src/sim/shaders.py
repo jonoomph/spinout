@@ -271,7 +271,7 @@ void main() {
 
     vec3 col = lambert + (spec + fresnel) * light_color;
     // A lamp that is lit shines by itself: its colour comes one over (see ``carmodel.SIGNAL_LIT``).
-    if (in_color.r > 1.5) col = in_color.rgb - 1.0;
+    if (in_color.r > 1.001) col = max(col, in_color.rgb - 1.0);
 
     color = vec4(min(col, vec3(1.0)), in_color.a);  // linear color out
     dist  = length(in_vert - cam_pos);

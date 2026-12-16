@@ -117,7 +117,8 @@ TRIM = (0.16, 0.16, 0.17, 1.0)
 HEADLIGHT = (0.95, 0.95, 0.85, 1.0)
 TAILLIGHT = (0.75, 0.05, 0.04, 1.0)
 # A turn signal's lamp, lit: amber, one over, which the car's shaders take for a lamp that
-# shines by itself (unshaded) rather than a colour lit by the sun.
+# shines by itself rather than a colour lit by the sun (any colour over one is such a lamp,
+# lit as brightly as it is over one: see ``light_lamps``).
 SIGNAL_LIT = (2.0, 1.58, 1.06)
 PLATE = (0.88, 0.88, 0.84, 1.0)
 TYRE = (0.06, 0.06, 0.065, 1.0)
@@ -508,6 +509,44 @@ def signal_lamps(model: CarModel) -> dict:
     return found[1]
 
 
+_LAMP_MASKS: dict = {}
+
+
+def lamp_masks(model: CarModel) -> dict:
+    """The body's lamps by vertex: ``{"head_left", "head_right", "tail": mask}`` (+x is the right)."""
+    found = _LAMP_MASKS.get(id(model))
+    if found is None or found[0] is not model:
+        tri = np.asarray(model.triangles)
+        colour = tri[:, 6:10]
+        head = np.all(np.isclose(colour, HEADLIGHT), axis=1)
+        x = np.repeat(tri[:, 0].reshape(-1, 3).mean(axis=1), 3) if len(tri) % 3 == 0 else tri[:, 0]
+        found = (model, {"head_left": head & (x < 0.0), "head_right": head & (x >= 0.0),
+                         "tail": np.all(np.isclose(colour, TAILLIGHT), axis=1)})
+        _LAMP_MASKS[id(model)] = found
+    return found[1]
+
+
+def light_lamps(body: np.ndarray, model: CarModel, lamps: dict, lights: float, braking: bool) -> np.ndarray:
+    """Light ``body``'s lamps (in place): headlamps and tail lamps by ``lights`` (0 to 1), brake
+    lamps when ``braking``, each as bright as ``lamps`` says (:func:`vehicles.random_lamps`).
+
+    A lit lamp's colour comes one over, as :data:`SIGNAL_LIT`'s does, scaled by how bright it is.
+    """
+    masks = lamp_masks(model)
+    gone = set(lamps.get("lights_out", ()))
+    if lights > 0.01:
+        glow = 1.0 + np.asarray(lamps["headlight"], dtype=float) * float(lamps["head_level"]) * lights
+        for side in ("head_left", "head_right"):
+            if side not in gone:
+                body[masks[side], 6:9] = glow
+    stop = float(lamps["brake_level"]) if braking else 0.0
+    glow = max(float(lamps["tail_level"]) * lights, stop)
+    if glow > 0.01:
+        red = (1.0 - lamps["tail_hue"]) * np.array([1.0, 0.0, 0.02]) + lamps["tail_hue"] * np.array([1.0, 0.045, 0.02])
+        body[masks["tail"], 6:9] = 1.0 + red * (0.15 + 0.85 * glow) + np.array([0.0, 0.025, 0.015]) * stop
+    return body
+
+
 def body_vertices(car, model: CarModel) -> np.ndarray:
     """The painted body in the world: ``(n, 10)`` x y z, normal, r g b a."""
     return _placed(model.triangles, rotation_matrix(car.body.rot), np.asarray(car.body.pos, dtype=float))
@@ -548,5 +587,6 @@ def mount_height(car, name: str) -> float:
 
 __all__ = [
     "BodyStyle", "CarModel", "STYLES", "SENSORS", "build_car_model", "car_model", "body_vertices",
-    "wheel_vertices", "wire_vertices", "signal_lamps", "SIGNAL_LIT", "mount_pose", "mount_height", "rotation_matrix",
+    "wheel_vertices", "wire_vertices", "signal_lamps", "lamp_masks", "light_lamps",
+    "SIGNAL_LIT", "mount_pose", "mount_height", "rotation_matrix",
 ]

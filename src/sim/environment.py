@@ -773,6 +773,12 @@ class Environment:
 
         if getattr(self.car, "paint", None) is None and not (isinstance(car_data, dict) and car_data.get("paint")):
             self.car.paint = random_paint(self.cfg.get("seed"))
+        # And its lamps: their tint and brightness, and now and then a headlamp out.
+        from .actors.vehicles import random_lamps
+
+        seed = self.cfg.get("seed")
+        self.car.lamps = random_lamps(np.random.default_rng(None if seed is None else [int(seed) & 0xFFFFFFFF, 5821]),
+                                      player=True)
 
     def _cast_shadows(self, cam_pos, forward, dt: float) -> None:
         """Draw what casts a shadow into the sun's depth map for this view (``shadows.py``)."""
@@ -1982,7 +1988,17 @@ class Environment:
         if lights == "auto":
             sun_up = float(getattr(self.render_ctx, "sun_intensity", 0.0))
             lights = float(np.clip((HEADLIGHTS_ON_BELOW - sun_up) / (0.6 * HEADLIGHTS_ON_BELOW), 0.0, 1.0))
-        self.render_ctx.set_headlights(left, right, beam_dir, intensity=1.6 * float(lights), range_m=HEADLIGHT_RANGE_M)
+        self._lights_on = float(lights)
+        # A headlamp that is out: the light of the other alone.
+        out = set((getattr(self.car, "lamps", None) or {}).get("lights_out", ()))
+        half = 1.0
+        if "head_left" in out:
+            left, half = right, 0.5
+        elif "head_right" in out:
+            right, half = left, 0.5
+        level = float((getattr(self.car, "lamps", None) or {}).get("head_level", 0.8)) / 0.8
+        self.render_ctx.set_headlights(left, right, beam_dir, intensity=1.6 * float(lights) * half * level,
+                                       range_m=HEADLIGHT_RANGE_M)
 
         scene = self.render_ctx
         ctx = scene.ctx
@@ -2075,6 +2091,10 @@ class Environment:
             if not wire:
                 model = car_model(self.car, sensors)
                 body = body_vertices(self.car, model)
+                if getattr(self.car, "lamps", None):
+                    from .carmodel import light_lamps
+                    light_lamps(body, model, self.car.lamps, getattr(self, "_lights_on", 0.0),
+                                float(getattr(self.car, "brake", 0.0)) > 0.05)
                 if self.turn_signal:
                     from .carmodel import SIGNAL_LIT, signal_lamps
                     from .indicators import lit
