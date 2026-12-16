@@ -548,7 +548,11 @@ class RoadSurface:
         self._centers = centers
         self._s_values = s_values
         def base_height(px: float, pz: float) -> float:
-            return float(self.terrain._height_from_grid(px, pz))
+            # A road near the edge of the map has a verge that reaches past it: the ground there
+            # is the edge's (off the map there is none, and the verge would come out infinitely low).
+            terrain, eps = self.terrain, 1e-6
+            return float(terrain._height_from_grid(min(max(px, 0.0), terrain.width - eps),
+                                                   min(max(pz, 0.0), terrain.height - eps)))
 
         for info in self.sample_info:
             heights: list[float] = []

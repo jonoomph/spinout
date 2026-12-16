@@ -55,3 +55,19 @@ def test_the_pavement_is_the_road_whatever_the_ground_says():
         x, z = (float(v) for v in env.scenario.point(150.0, left))
         assert terrain._height_from_grid(x, z) > 0.7
         assert abs(terrain.get_height(x, z) - terrain.get_height(*env.scenario.point(100.0, left))) < 0.1
+
+
+def test_a_road_by_the_edge_of_the_map_has_a_verge_of_finite_height():
+    """A road near the map's edge grades a verge that reaches past it: that ground is the edge's.
+
+    Off the map the ground was minus infinity, and the height beside such a road came out NaN.
+    """
+    import math
+
+    from src.sim.environment import Environment
+
+    env = Environment({"seed": 849819, "traffic": None, "realtime": False}, mode="train")
+    env.reset(seed=849819)
+    surface = env.terrain.road_surface
+    assert all(math.isfinite(h) for part in surface.parts for row in part._rel for h in row)
+    assert math.isfinite(env.terrain.get_height(559.0, 104.91379951553414))
