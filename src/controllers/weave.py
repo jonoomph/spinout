@@ -52,7 +52,8 @@ class Shape:
     track_inner: from the car's middle to the inside of a tyre [m]
     tail: least road taken to come back after the last thing passed [m], and the time [s]
     most: the most things (the nearest) one curve is fitted through
-    tries: how many of the ways round them, the likeliest, are fitted and compared
+    tries: how many of the ways round them, the likeliest first, are looked at for one that can be
+      driven: the first that can is fitted, and no other
     tyre: the width of a tyre: two low things closer than this (and their margins) are one [m]
     bend_most: the sharpest the curve may bend at all [1/m]: about the tightest the car turns
         at full lock.  A sharper one cannot be driven at any speed, and a car sent along one
@@ -131,18 +132,22 @@ def fit(blocks: Sequence[Block], here: float, slope: float, lo: float, hi: float
         if got is None:
             return None
         bend = np.abs(np.diff(got[0], 2)).max() / (g.step * g.step) if len(got[0]) > 2 else 0.0
-        if v * v * bend <= g.lat_most * 1.05 or v <= 3.0 + 1e-6:
-            if bend <= g.bend_most:
-                return got[0], got[1], v
+        if bend > g.bend_most:
+            # Tighter than the car can turn at all: only the gentlest shape might do (and slower
+            # never helps: judged at a lower speed the curve comes out sharper).  Failing that,
+            # given up at once: tried every way, a curve no car could drive cost a tenth of a
+            # second, again and again, as the car came up on potholes it could not get round.
             if stiff >= 16.0:
-                return None                  # tighter than the car can turn, however slowly
-            stiff *= 4.0
+                return None
+            stiff = 16.0
             continue
+        if v * v * bend <= g.lat_most * 1.05 or v <= 3.0 + 1e-6:
+            return got[0], got[1], v
         if stiff < 16.0:
             stiff *= 4.0                     # too sharp at that speed: gentler, begun sooner
         else:
             v = max(3.0, 0.95 * math.sqrt(g.lat_most / bend))       # and if it cannot be: slower
-    return (got[0], got[1], v) if bend <= g.bend_most else None
+    return got[0], got[1], v
 
 
 def _way(before: Optional[np.ndarray], k: np.ndarray, b: Block, g: Shape) -> Optional[str]:
@@ -189,9 +194,8 @@ def _fit(blocks: Sequence[Block], here: float, slope: float, lo: float, hi: floa
         options.append(ways)
     a = _rows(n, h, max(v, g.v_shape), slope, g, stiff)
     kept = [_way(before, sp[0], b, g) for b, sp in zip(blocks, spans)]
-    best: Optional[Tuple[np.ndarray, float]] = None
     # Every combination is looked at roughly (how far from the plan its room is, and how much
-    # it jumps about); only the likeliest few are fitted.
+    # it jumps about); only the likeliest that can be driven is fitted.
     rough = []
     for combo in itertools.product(*options):
         b_lo, b_hi = base_lo.copy(), base_hi.copy()
@@ -203,7 +207,7 @@ def _fit(blocks: Sequence[Block], here: float, slope: float, lo: float, hi: floa
             else:
                 b_lo[k] = np.maximum(b_lo[k], b.b_hi + b.margin - g.track_inner)
                 b_hi[k] = np.minimum(b_hi[k], b.b_lo - b.margin + g.track_inner)
-        if (b_lo > b_hi + 1e-6).any():
+        if (b_lo > b_hi + 1e-6).any() or not _drivable(blocks, spans, combo, lo, hi, g):
             continue
         near = np.clip(0.0, b_lo, b_hi)
         rough.append((float(near @ near) + 4.0 * float(np.abs(np.diff(near)).sum()) ** 2
@@ -236,12 +240,50 @@ def _fit(blocks: Sequence[Block], here: float, slope: float, lo: float, hi: floa
         if (b_lo > b_hi + 1e-6).any():
             continue
         b_hi = np.maximum(b_hi, b_lo + 1e-6)
+        # The likeliest that can be driven at all is the one: good enough, and the rest are not
+        # fitted to be compared with it.  (Fitting the likeliest six of every way round, each
+        # time the car looked, stuttered the picture among a few potholes.)
         got = _solve(a, b_lo, b_hi, side, g)
-        if got is not None:
-            got = (got[0], got[1] + g.switch * sum(1 for w, k in zip(combo, kept) if k is not None and w != k))
-        if got is not None and (best is None or got[1] < best[1]):
-            best = got
-    return best
+        return got[0], got[1] + g.switch * sum(1 for w, k in zip(combo, kept) if k is not None and w != k)
+    return None
+
+
+def _drivable(blocks, spans, combo, lo: float, hi: float, g: Shape) -> bool:
+    """Whether the car could get from passing each of ``blocks`` the way ``combo`` has it to
+    passing the next, with a curve no sharper than ``g.bend_most`` (c): a quick look, which
+    never turns away a curve that can be driven.
+
+    Kept within a band W wide for a stretch L, a curve can leave it heading across at most
+    min(sqrt(2cW), W/L + cL/2) (turned its hardest from one side of the band to the other);
+    over a gap G after it, it then moves over at most that times G, plus cG^2/2.  Where two
+    things passed on opposite sides need more than that, that way round them is no way at all,
+    and is not fitted.  (Fitted, such a curve came out too sharp to drive only after a solve or
+    two, each time the car looked: a car level with a few potholes it could not get round
+    stuttered.)
+    """
+    bands = []
+    for b, (k, right, left), way in zip(blocks, spans, combo):
+        at = np.flatnonzero(k)
+        if not at.size:
+            continue
+        if way == "r":
+            band = (lo, right)
+        elif way == "l":
+            band = (left, hi)
+        else:
+            band = (b.b_hi + b.margin - g.track_inner, b.b_lo - b.margin + g.track_inner)
+        bands.append((at[0] * g.step, at[-1] * g.step, band))
+    bands.sort(key=lambda x: x[0])
+    c = g.bend_most
+    for (s0, e0, (lo0, hi0)), (s1, e1, (lo1, hi1)) in zip(bands, bands[1:]):
+        move = max(lo1 - hi0, lo0 - hi1, 0.0)
+        if move <= 0.0:
+            continue
+        wide, run, gap = max(hi0 - lo0, 0.0), max(e0 - s0, g.step), max(s1 - e0, 0.0)
+        heading = math.sqrt(2.0 * c * wide) if math.sqrt(2.0 * wide / c) <= run else wide / run + 0.5 * c * run
+        if move > heading * gap + 0.5 * c * gap * gap + 0.05:
+            return False
+    return True
 
 
 def _rows(n: int, h: float, v: float, slope: float, g: Shape, stiff: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
@@ -294,11 +336,21 @@ def _box_qp(hess: np.ndarray, lin: np.ndarray, lo: np.ndarray, hi: np.ndarray, b
     """``min 1/2 d'Hd - lin'd`` with ``lo <= d <= hi``, H banded: by active sets, each solve a banded one.
 
     Solved for the offsets left free, those that go past a bound are held to it, those held
-    that would rather move back in are let go, until nothing changes.
+    that would rather move back in are let go, until nothing changes.  (H is only ever used by
+    its few diagonals: taken whole, slices of it made each step of a long curve slow.)
     """
     from scipy.linalg import solveh_banded
 
     n = len(lin)
+    diagonals = [np.diagonal(hess, k).copy() for k in range(band + 1)]
+
+    def times(x: np.ndarray) -> np.ndarray:
+        y = diagonals[0] * x
+        for k in range(1, band + 1):
+            y[:-k] += diagonals[k] * x[k:]
+            y[k:] += diagonals[k] * x[:-k]
+        return y
+
     at = np.zeros(n, dtype=np.int8)                  # -1 held at lo, +1 held at hi, 0 free
     d = np.clip(np.zeros(n), lo, hi)
     for _ in range(4 * n):
@@ -307,11 +359,12 @@ def _box_qp(hess: np.ndarray, lin: np.ndarray, lo: np.ndarray, hi: np.ndarray, b
         d = np.where(free, 0.0, held)
         if free.any():
             f = np.flatnonzero(free)
-            rhs = lin[f] - hess[np.ix_(f, ~free)] @ d[~free]
-            sub = hess[np.ix_(f, f)]
+            rhs = lin[f] - times(d)[f]
             ab = np.zeros((band + 1, len(f)))
-            for k in range(min(band, len(f) - 1) + 1):
-                ab[band - k, k:] = np.diagonal(sub, k)
+            ab[band] = diagonals[0][f]
+            for k in range(1, min(band, len(f) - 1) + 1):
+                # (Free offsets k apart among the free are coupled only if within the band.)
+                ab[band - k, k:] = np.where(f[k:] - f[:-k] <= band, hess[f[:-k], f[k:]], 0.0)
             d[f] = solveh_banded(ab, rhs)
         changed = False
         below, above = free & (d < lo - 1e-9), free & (d > hi + 1e-9)
@@ -321,7 +374,7 @@ def _box_qp(hess: np.ndarray, lin: np.ndarray, lo: np.ndarray, hi: np.ndarray, b
             i = int(np.argmax(over))
             at[i] = -1 if below[i] else 1
             continue
-        grad = hess @ d - lin
+        grad = times(d) - lin
         loose = ((at < 0) & (grad < -1e-9)) | ((at > 0) & (grad > 1e-9))
         if loose.any():
             i = int(np.argmax(np.abs(np.where(loose, grad, 0.0))))

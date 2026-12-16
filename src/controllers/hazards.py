@@ -47,6 +47,7 @@ a vehicle moving over into the path is followed from the moment it is seen to be
 from __future__ import annotations
 
 import math
+import dataclasses
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Set, Tuple
 
@@ -1239,6 +1240,13 @@ class Decider:
                 oncoming_edge = max(oncoming_edge, float(sc.bare_hi[i, 0]) + g.car_half + float(sc.margin[i]) + g.weave_spare)
 
         outmost = [0.0]                                      # how far towards the middle the firm curve goes
+        fitted = {}                                          # (the same curve asked for twice is fitted once)
+
+        def fit_once(blocks, lo, hi, pass_at):
+            key = (tuple(dataclasses.astuple(b) for b in blocks), lo, hi, pass_at)
+            if key not in fitted:
+                fitted[key] = fit(blocks, here, slope, lo, hi, pass_at, side, shape, before)
+            return fitted[key]
 
         def solve(use: np.ndarray, band: Optional[Tuple[float, float]], wide: bool = False):
             """A curve past ``use``, kept inside ``band`` if given (and inside the car's own lane,
@@ -1306,7 +1314,7 @@ class Decider:
                         lo, hi = max(lo, band[0]), min(hi, band[1])
                         if lo > hi:
                             continue
-                    found = fit(blocks, here, slope, lo, hi, pass_at, side, shape, before)
+                    found = fit_once(blocks, lo, hi, pass_at)
                     if found is None:
                         continue
                     if keep is not None and which(found[0]) != keep:

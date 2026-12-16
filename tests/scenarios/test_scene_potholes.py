@@ -193,3 +193,36 @@ def test_flat_junk_is_treated_as_a_pothole_is_and_tall_junk_as_a_huge_hole_is():
     assert not tread.struck and tread.widest < IN_LANE and tread.slowest > 12.0
     drum = play("test_flat", 8.0, start=AT_30, junk=[Junk("drum", 150.0, 0.79)])
     assert not drum.struck and drum.crash is None and drum.slowest < 12.5
+
+
+# -- the time it takes -------------------------------------------------------------------------
+
+
+def test_potholes_it_cannot_get_round_are_not_looked_at_every_way_again_and_again():
+    # Out round a big hole and straight on into a few more by the middle of the road, at 35 mph:
+    # each look at them tried every curve it could think of, most of them too sharp to drive,
+    # and the picture stuttered (one look took most of a second).  A curve that cannot be
+    # driven is now seen for what it is before it is fitted.
+    from unittest import mock
+
+    import src.controllers.hazards as hazards
+    import src.controllers.weave as weave
+
+    solves, most = [0], [0]
+    box_qp, look = weave._box_qp, hazards.Decider._weave
+
+    def counted(*a, **k):
+        solves[0] += 1
+        return box_qp(*a, **k)
+
+    def looked(self, *a, **k):
+        solves[0] = 0
+        out = look(self, *a, **k)
+        most[0] = max(most[0], solves[0])
+        return out
+
+    with mock.patch.object(weave, "_box_qp", counted), mock.patch.object(hazards.Decider, "_weave", looked):
+        run = play("test_flat", 6.0, start=Start(100.0, speed=15.5),
+                   holes=[Hole(135.0, 0.3, width=1.4, length=1.4), Hole(150.0, 2.9), Hole(153.3, 3.0), Hole(156.6, 2.4)])
+    assert run.crash is None and not run.struck
+    assert most[0] <= 70, f"{most[0]} solves in one look (it was 140)"
