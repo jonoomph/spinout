@@ -10,6 +10,7 @@ from tests.scenes import Driver, Hole, Junk, Parked, Start, Thing, Walker, make,
 DRIVES = {
     "test_flat": ([], []),
     "test_four_lane": ([], []),
+    "test_wide_shoulder": ([], []),
     "test_hill": ([], []),
     "test_bends": ([], []),
     "test_country": ([], []),

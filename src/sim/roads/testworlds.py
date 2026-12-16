@@ -94,10 +94,10 @@ def _curve(p0, d0, p1, d1) -> List[Tuple[float, float]]:
 
 
 def straight(name: str, lanes: int = 2, mph: int = 30, length: float = 400.0, height: Optional[Callable] = None,
-             **kwargs):
+             shoulder: float = 1.0, **kwargs):
     terrain = _ground(120.0, length + 40.0, height, **kwargs)
     network = _network("country", name)
-    road = network.add_edge(_line((60.0, 20.0), (60.0, length + 20.0)), _road(lanes, mph), name="road")
+    road = network.add_edge(_line((60.0, 20.0), (60.0, length + 20.0)), _road(lanes, mph, shoulder=shoulder), name="road")
     network.entries = [(road.id, 1)]
     return terrain, network
 
@@ -248,6 +248,7 @@ def highway(name: str, turns: Sequence[str] = (), **kwargs):
 
 WORLDS: Dict[str, Callable] = {
     "test_flat": lambda name, **kw: straight(name, **kw),
+    "test_wide_shoulder": lambda name, **kw: straight(name, mph=45, shoulder=2.6, **kw),
     "test_four_lane": lambda name, **kw: straight(name, lanes=4, mph=45, length=500.0, **kw),
     "test_hill": lambda name, **kw: straight(name, mph=35, length=460.0, height=_crest_and_dip, **kw),
     "test_bends": bends,

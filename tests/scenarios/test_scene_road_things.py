@@ -148,3 +148,15 @@ def test_hitting_a_roadside_barrier_ends_the_drive_and_passing_close_does_not():
     assert run.crash == "wall" and 60.0 < run.s[-1] < 120.0
     assert abs(run.cost - (run.t[-1] + CRASH_PENALTIES["wall"])) < 0.02
     assert run.env.termination_reason == "crash"
+
+
+def test_junk_across_the_lane_is_gone_round_on_a_paved_shoulder():
+    """A branch lying across the car's lane, traffic coming the other way: the wide paved
+    shoulder is the way round, not a wait behind it for good."""
+    run = play("test_wide_shoulder", 14.0, start=Start(100.0, speed=8.0), junk=[Junk("branch", 160.0, 0.5, turn=90.0)],
+               drivers=[Driver(260.0, 3.4, speed=9.0), Driver(300.0, 3.4, speed=9.0)])
+    t, s, left, v = run.arrays()
+    assert run.crash is None and not run.struck
+    assert s[-1] > 175.0                                  # by it, not stood behind it
+    past = run.between(158.0, 162.0)
+    assert left[past].min() < -1.8 and left.min() > -3.2  # out on the shoulder, still on the paving

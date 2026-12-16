@@ -163,7 +163,8 @@ class Gains:
       fore: how near in front of or behind something still counts as being where it is [m]
     Moving the line:
       max_own / max_cross: furthest it goes towards the car's own side of the road, and towards
-        the middle [m]
+        the middle [m]; round junk, towards its own side as far as the paving goes (a wide
+        shoulder), up to round_across
       round_cross: furthest towards the middle it goes round something standing still that leaves
         no way by in the lane (a mattress, a fallen ladder): a lane over, with that lane clear [m];
         or, where the far edge of the road is known, as far as that allows, up to round_across
@@ -537,7 +538,14 @@ class Decider:
         laid = self._laid(s, a[:, 0])
         # A parked vehicle is not traffic: not followed, not waited behind as one of a queue.
         parked = vehicle & (k.parked[idx] > 0) & (going < 0.5)
-        with_us = with_us & ~parked
+        # Nor is one standing still beside the path turned across the road (waiting to pull out
+        # of a side road, its nose or tail out past its line): it is kept clear of as a parked
+        # one is, with more air the faster.  (Taken for traffic on the car's road, it was left
+        # to be followed, and passed at 40 mph with its corner 60 cm off.)  One standing in
+        # the path is still followed.
+        poking = vehicle & ~parked & (going < 0.5) & (np.abs(np.sin(turned[:, 0])) >= g.same_road) \
+            & (np.abs(b[:, 0] - laid) - across[:, 0] >= g.car_half + 0.33)
+        with_us = with_us & ~parked & ~poking
         mine = with_us & (np.abs(b[:, 0] - laid) - across[:, 0] < g.car_half + 0.33)
         # Not just in front of something moving across, nor just behind it: where it will
         # be a moment later, and where it was a moment before, are its as well.
@@ -570,6 +578,7 @@ class Decider:
         margin = np.where(moving, g.margin, np.where(people, np.interp(passing, g.people_speed, g.people_margin),
                                                      np.interp(passing, g.slow, g.slow_margin)))
         margin = np.where(parked, np.interp(passing, g.parked_speed, g.parked_margin), margin)
+        margin = np.where(poking, np.maximum(margin, np.interp(passing, g.parked_speed, g.parked_margin)), margin)
         margin = np.where(animal, np.interp(passing, g.animal_speed, g.animal_margin), margin)
         least = np.where(moving, g.margin, np.where(people, g.people_margin[0], g.slow_margin[0]))
         least = np.where(animal, g.animal_margin[0], least)
@@ -1138,7 +1147,8 @@ class Decider:
         kinds = sc.kind[round_whom]
         self._why = ("swerving round " + ("someone" if np.isin(kinds, _PEOPLE).any() else
                                           "an animal" if (kinds == ANIMAL).any() else "something") if swerve else
-                     "making room for oncoming traffic" if (kinds == VEHICLE).any() else
+                     "making room for oncoming traffic" if ((kinds == VEHICLE) & (sc.speed[round_whom] < -1.0)).any() else
+                     "keeping clear of a vehicle" if (kinds == VEHICLE).any() else
                      "going round someone" if np.isin(kinds, _PEOPLE).any() else
                      "going round an animal" if (kinds == ANIMAL).any() else
                      "going round something in the road")
@@ -1298,7 +1308,12 @@ class Decider:
                                 bool(sc.low[i])) for i in use]
                 own = g.max_own
                 if kerb is not None:
-                    own = min(own, max(kerb(s, s + stretch) - g.car_half - (g.kerb_squeeze if crawl else g.kerb_margin), 0.0))
+                    # As far towards its own side as the paving goes, shoulder and all: round junk
+                    # the car may use a wide paved shoulder.  (Held to max_own, a branch across the
+                    # lane with a shoulder beside it to spare was waited behind for good.)
+                    paved = kerb(s, s + stretch)
+                    own = min(g.round_across if math.isfinite(paved) else g.max_own,
+                              max(paved - g.car_half - (g.kerb_squeeze if crawl else g.kerb_margin), 0.0))
                 # (Failing all else, no nearer the kerb than it is now: round the other way.)
                 for limit, kerbward in [(limit, own) for limit in limits] + [(limits[0], min(own, max(side * here, 0.0)))]:
                     lo, hi = sorted((side * kerbward, -side * limit))

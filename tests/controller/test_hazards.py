@@ -396,6 +396,31 @@ def test_a_vehicle_standing_in_the_road_is_followed_not_gone_round_or_stopped_fo
     assert left_alone(out)                    # the cruise control's to stop behind (follow.py)
 
 
+def _standing_turned(ahead, left_of_side, heading_deg, half_len=2.3, half_wid=0.95) -> Known:
+    """A vehicle standing still, turned ``heading_deg`` off the road, its nearest side
+    ``left_of_side`` m right of the car's side (negative: in its path)."""
+    h = math.radians(heading_deg)
+    across = half_len * abs(math.sin(h)) + half_wid * abs(math.cos(h))
+    beside = -(0.92 + left_of_side + across)
+    one = lambda x: np.array([float(x)])
+    return Known(uid=one(1).astype(int), kind=np.array([VEHICLE]), ahead=one(ahead), left=one(beside),
+                 centre_ahead=one(ahead), centre_left=one(beside), speed=one(0.0), cross=one(0.0),
+                 half_len=one(half_len), half_wid=one(half_wid), heading=one(h), accel=one(0.0))
+
+
+def test_a_vehicle_standing_turned_out_of_a_side_road_is_kept_clear_of_at_speed():
+    # Waiting to pull out, its tail out past its line, 60 cm from the car's side: at 40 mph
+    # the car slows (or eases over), as for a parked car; with room to spare it does nothing.
+    out, d = decide(_standing_turned(40.0, 0.6, 50.0), v=18.0, steps=10)
+    assert (out.cap is not None and out.cap < 0.0) or (out.nudge is not None and out.nudge.offset > 0.0)
+    assert d.reason and "oncoming" not in d.reason
+    out, _ = decide(_standing_turned(40.0, 1.8, 50.0), v=18.0, steps=10)
+    assert left_alone(out)
+    # Lined up with the road (a queue in the next lane), it is traffic, and left alone.
+    out, _ = decide(_standing_turned(40.0, 0.6, 0.0), v=18.0, steps=10)
+    assert left_alone(out)
+
+
 def test_someone_riding_or_walking_on_ahead_is_followed_not_stopped_for():
     out, _ = decide(users((CYCLIST, 30.0, 0.2, 5.0, 0.0)))
     assert not out.stops and out.nudge is None
