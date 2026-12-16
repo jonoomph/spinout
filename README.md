@@ -120,7 +120,7 @@ Spinout can hand the car to comma's [openpilot](https://github.com/commaai/openp
 python -m tools.openpilot_drive --world country --mode full --seconds 90
 ```
 
-openpilot runs in its own Python environment and needs [uv](https://docs.astral.sh/uv/). Tested against openpilot `4f3eb3f`; set `OPENPILOT_DIR` if your checkout is not at `~/apps/openpilot`.
+openpilot runs in its own Python environment and needs [uv](https://docs.astral.sh/uv/). Tested against openpilot 1.0 (`6c03e6e`); set `OPENPILOT_DIR` if your checkout is not at `~/apps/openpilot`.
 
 <details>
 <summary>Setup</summary>
@@ -146,7 +146,7 @@ git submodule update --init --depth 1
 .venv/bin/python lfs.py pull
 uv sync --frozen --inexact --all-extras
 uv pip install --python .venv/bin/python onnxruntime
-.venv/bin/scons -u -j8
+PATH="$PWD/.venv/bin:$PATH" scons -u -j8
 ```
 
 </details>
