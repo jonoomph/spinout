@@ -56,9 +56,9 @@ from src.controllers.weave import Block, Shape, fit
 from src.sim.lane_move import Nudge, Weave, nudge_length
 from src.sim.truth import Known
 
-VEHICLE, PERSON, CYCLIST, THING = 4, 5, 6, 7
+VEHICLE, PERSON, CYCLIST, THING, ANIMAL = 4, 5, 6, 7, 9
 _PEOPLE = (PERSON, CYCLIST)
-_WHAT = {VEHICLE: "a vehicle", THING: "something in the road"}
+_WHAT = {VEHICLE: "a vehicle", THING: "something in the road", ANIMAL: "an animal"}
 
 
 @dataclass
@@ -152,6 +152,13 @@ class Gains:
         speed (a door may open, someone may step out from behind it), and the car slowed to
         what the air it can find allows
       people_speed / people_margin: the same from people and cyclists, over their own speed
+      animal_speed / animal_margin: the same from animals and birds, which may bolt any way at
+        any moment: more air, or less speed, than for people
+      bird_approach / bird_creep / bird_near / bird_gap / bird_wait / bird_pass: a bird standing in
+        the way is not gone round at once: the car comes up to it at no more than bird_approach
+        [m/s], within bird_near [m] at no more than bird_creep, and stops bird_gap [m] short.  Most
+        birds fly off as it does.  One still there after bird_wait [s] that near is gone round,
+        at no more than bird_pass [m/s]
       fore: how near in front of or behind something still counts as being where it is [m]
     Moving the line:
       max_own / max_cross: furthest it goes towards the car's own side of the road, and towards
@@ -241,6 +248,14 @@ class Gains:
     parked_margin: Tuple[float, ...] = (0.15, 0.5, 0.9, 1.5)
     people_speed: Tuple[float, ...] = (2.5, 6.0, 10.0, 20.0)
     people_margin: Tuple[float, ...] = (0.4, 0.7, 1.0, 1.6)
+    animal_speed: Tuple[float, ...] = (2.5, 6.0, 11.0, 20.0)
+    animal_margin: Tuple[float, ...] = (0.45, 0.8, 1.15, 1.9)
+    bird_approach: float = 5.0
+    bird_creep: float = 2.5
+    bird_near: float = 12.0
+    bird_gap: float = 4.0
+    bird_wait: float = 2.5
+    bird_pass: float = 3.0
     fore: float = 1.0
     max_own: float = 1.8
     max_cross: float = 1.6
@@ -337,6 +352,7 @@ class _Scene:
     worth: np.ndarray          # ...and enough of one to be worth a wider move on an empty road
     parked: np.ndarray         # a vehicle left at the side of the road: gone round, never waited behind
     fixed: np.ndarray          # junk, a pothole or a parked vehicle: what one curve is fitted round
+    bird: np.ndarray           # a bird standing about (not crossing): given a chance to fly off first
 
 
 class Decider:
@@ -367,6 +383,8 @@ class Decider:
         self._dt = 0.1
         self._pace: Optional[Tuple[np.ndarray, np.ndarray]] = None   # the speed planned, by distance ahead
         self._passing: Optional[Tuple[float, float, float]] = None    # going round junk: (speed, from, to station)
+        self._bird_wait: Dict[int, float] = {}
+        self._bird_passing = False                            # going round a bird that had its chance                # how long the car has stood near each bird in its way [s]
 
     def _speed_at(self, v: float, ahead) -> np.ndarray:
         """The speed the car will be doing each distance ahead (its own now, with no plan to go by)."""
@@ -419,8 +437,9 @@ class Decider:
         # something is a question of who will have arrived by the time the car is back, and
         # one not yet counted had the car set out and think again a second later.)
         near = np.minimum(g.reach, (max(v, want) + going) * g.horizon + 15.0)
-        idx = np.flatnonzero(np.hypot(k.centre_ahead, k.centre_left) - k.half_len
-                             < np.where((k.kind == VEHICLE) & (going > 2.0), g.reach, near))
+        idx = np.flatnonzero((np.hypot(k.centre_ahead, k.centre_left) - k.half_len
+                              < np.where((k.kind == VEHICLE) & (going > 2.0), g.reach, near))
+                             & ~((k.kind == ANIMAL) & (k.flies > 1.5)))     # (a bird taking off: leaving)
         if idx.size == 0:
             return None
         # ...behind, or too far to the side to get near the widest the car could go.
@@ -546,10 +565,13 @@ class Decider:
         passing = np.maximum(pace_there - np.maximum(speed_along, 0.0), 0.0)
         # (A parked vehicle is passed as anything standing in the road is: with more air the faster.)
         moving = vehicle & ~parked
+        animal = kind == ANIMAL
         margin = np.where(moving, g.margin, np.where(people, np.interp(passing, g.people_speed, g.people_margin),
                                                      np.interp(passing, g.slow, g.slow_margin)))
         margin = np.where(parked, np.interp(passing, g.parked_speed, g.parked_margin), margin)
+        margin = np.where(animal, np.interp(passing, g.animal_speed, g.animal_margin), margin)
         least = np.where(moving, g.margin, np.where(people, g.people_margin[0], g.slow_margin[0]))
+        least = np.where(animal, g.animal_margin[0], least)
         # Something low (a strip of tread, a pothole) is for a tyre to miss, by a little.
         low = (kind == THING) & (k.height[idx] < g.clearance)
         # (Not a hole big enough to swallow a wheel, nor anything too wide to pass between
@@ -579,7 +601,8 @@ class Decider:
                       bare_hi=np.maximum(bare_hi[:, :-1], bare_hi[:, 1:]),
                       middle=a, half=along, with_us=with_us, mine=mine, crossing=crossing, margin=margin,
                       least=least, ego=ego, pace=pace_there, athwart=athwart, low=low, worth=worth, parked=parked,
-                      fixed=((kind == THING) | parked) & (np.abs(speed_along) < 0.5) & ~crossing)
+                      fixed=((kind == THING) | parked) & (np.abs(speed_along) < 0.5) & ~crossing,
+                      bird=(kind == ANIMAL) & (k.flies[idx] > 0) & ~crossing & (going < 1.5))
 
     def _meets(self, sc: _Scene, ego: np.ndarray, line: bool) -> np.ndarray:
         """When the car and each are level with one another (who, time step).
@@ -654,9 +677,15 @@ class Decider:
         air, first = self._air(sc, on_line, laid)
         joining = self._joining(sc, laid)
         clash = air < sc.margin
+        # A bird in the way: slowed for and given a chance to fly off before it is gone round.
+        bird_cap, bird_stops, waiting = self._birds(sc, on_line, clash, s, v, dt)
+        clash = clash & ~waiting
         if not clash.any():
             self._trouble = 0.0
-            return Decision(self.nudge, self._steady({}, set(), s), self._pass_cap(s, v), joining=joining)
+            cap = self._pass_cap(s, v)
+            if bird_cap is not None:
+                cap = bird_cap if cap is None else min(cap, bird_cap)
+            return Decision(self.nudge, self._steady(bird_stops, set(), s), cap, joining=joining)
         self._trouble += dt
         settled = self._trouble >= g.settle - 1e-9 or self.nudge is not None or bool(self._held)
         # 1. Move the line over, for what is not itself moving across the road.  How far goes
@@ -694,7 +723,9 @@ class Decider:
             in_the_way = (~sc.crossing & (bare < sc.least)).any()
             target = self._way_round(sc, sc.ego, float(laid[0]), side, s, v, kerb, room,
                                      within=None if in_the_way else g.in_lane)
-            still = clash & sc.fixed
+            # (Standing still: junk, and an animal stood in the road, which is gone round in the
+            # next lane like junk rather than waited behind until it pleases to move.)
+            still = clash & (sc.fixed | ((sc.kind == ANIMAL) & ~sc.crossing & (np.abs(sc.speed) < 1.0)))
             if (self._passing is not None and target is not None and self._side != 0.0
                     and np.sign(target) != self._side):
                 # Already going round junk on one side: kept to it, slower if it must be, rather
@@ -751,6 +782,7 @@ class Decider:
             if air[i] >= sc.least[i]:
                 # Room to go by, but not at this speed.
                 table = ((g.people_margin, g.people_speed) if kind in _PEOPLE else
+                         (g.animal_margin, g.animal_speed) if kind == ANIMAL else
                          (g.parked_margin, g.parked_speed) if sc.parked[i] else (g.slow_margin, g.slow))
                 by = float(np.interp(air[i], *table)) + max(float(sc.speed[i]), 0.0)
                 if max(v, float(sc.pace[i])) > by:
@@ -758,7 +790,7 @@ class Decider:
                     if cap is None or ask < cap:
                         cap = ask
                     if not self.reason:
-                        self.reason = "slowing to pass " + ("someone" if kind in _PEOPLE else
+                        self.reason = "slowing to pass " + ("someone" if kind in _PEOPLE else "an animal" if kind == ANIMAL else
                                                             "a parked vehicle" if sc.parked[i] else "something in the road")
                 continue
             if sc.low[i]:
@@ -791,15 +823,17 @@ class Decider:
             if sc.crossing[i] and needed > g.pass_decel and not self._touches(sc, i, on_line[i], laid):
                 # Only too close in time for manners, and too near to give way to gently: the
                 # car goes on ahead of it.  Hard braking is for what it would otherwise hit.
-                if kind in _PEOPLE:
+                if kind in _PEOPLE or kind == ANIMAL:
                     # ...but not at full speed across the front of someone walking into the
-                    # road: eased off, as for anyone it passes with less air than it likes.
-                    by = float(np.interp(max(float(air[i]), 0.0), g.people_margin, g.people_speed))
+                    # road (or an animal: it may turn back): eased off, as for anyone it passes
+                    # with less air than it likes.
+                    table = (g.people_margin, g.people_speed) if kind in _PEOPLE else (g.animal_margin, g.animal_speed)
+                    by = float(np.interp(max(float(air[i]), 0.0), *table))
                     if max(v, float(sc.pace[i])) > by:
                         ask = -min((v * v - by * by) / (2.0 * max(near - g.gap, 1.0)), g.ease_decel)
                         cap = ask if cap is None else min(cap, ask)
                         if not self.reason or self.reason.startswith("going round"):
-                            self.reason = "slowing for someone crossing"
+                            self.reason = "slowing for " + ("someone crossing" if kind in _PEOPLE else "an animal")
                 continue
             stops[who] = stop
             if needed > worst or not self.reason:
@@ -823,7 +857,62 @@ class Decider:
                 self._aim(sc, clash, s, v, target, here, room, swerve=True, side=side)
         if not settled and not urgent:
             stops, cap = {}, None
+        stops.update(bird_stops)
+        if bird_cap is not None:
+            cap = bird_cap if cap is None else min(cap, bird_cap)
+        if self._bird_passing and self.reason == "going round an animal":
+            self.reason = "going slowly round a bird"
+            if self._why == "going round an animal":
+                self._why = self.reason
         return Decision(self.nudge, self._steady(stops, urgent, s), cap, joining)
+
+    def _birds(self, sc: _Scene, on_line: np.ndarray, clash: np.ndarray, s: float, v: float,
+               dt: float) -> Tuple[Optional[float], Dict[int, float], np.ndarray]:
+        """Birds standing in the way.  Most fly off as a car comes up slowly; one that will not is
+        gone round, slowly, once it has had its chance.
+
+        Returns a cap on acceleration, where to stop for each still being waited on, and which
+        of the scene those are (to be left out of going round, for now)."""
+        g = self.gains
+        waiting = np.zeros(len(sc.uid), dtype=bool)
+        self._bird_passing = False
+        if not sc.bird.any():
+            self._bird_wait.clear()
+            return None, {}, waiting
+        # In the way on the road's own line: whatever the line has been moved to since.
+        bare, first = self._air(sc, on_line, np.zeros(len(sc.ego)))
+        cap: Optional[float] = None
+        stops: Dict[int, float] = {}
+        seen = set()
+        for i in np.flatnonzero(sc.bird & (bare < sc.margin)):
+            near = float(sc.a_lo[i, int(first[i])]) + g.fore
+            if near < -0.5:
+                continue
+            who = int(sc.uid[i])
+            seen.add(who)
+            close = near < g.bird_near
+            if close and v < g.bird_creep + 1.0:
+                self._bird_wait[who] = self._bird_wait.get(who, 0.0) + dt
+            had = self._bird_wait.get(who, 0.0) >= g.bird_wait
+            by = g.bird_pass if had else (g.bird_creep if close else g.bird_approach)
+            if v > by:
+                # Down to it by the time the car is near (or level, once it is going round).
+                to = max(near - (0.0 if had else g.bird_near), 1.0) if not close else max(near - g.bird_gap, 1.0)
+                ask = -min((v * v - by * by) / (2.0 * to), g.pass_decel)
+                cap = ask if cap is None else min(cap, ask)
+            if had:
+                self._bird_passing = True
+                if not self.reason:
+                    self.reason = "going slowly round a bird"
+                continue
+            waiting[i] = True
+            stops[who] = max(near - g.bird_gap, 0.0)
+            if not self.reason:
+                self.reason = "waiting for a bird to fly off" if close else "slowing for a bird"
+        for who in list(self._bird_wait):
+            if who not in seen:
+                del self._bird_wait[who]
+        return cap, stops, waiting
 
     def _release(self, sc: Optional[_Scene], on_line: Optional[np.ndarray], s: float, v: float, dt: float) -> None:
         """Bring the line back as soon as what it was moved for is no longer there to go round.
@@ -952,10 +1041,10 @@ class Decider:
             def spared(which: np.ndarray) -> np.ndarray:
                 return np.minimum(np.where(which[None, :], short, np.inf).min(axis=1), 0.0)
 
-            people, vehicles = np.isin(sc.kind, _PEOPLE), sc.kind == VEHICLE
+            people, vehicles, animals = np.isin(sc.kind, _PEOPLE), sc.kind == VEHICLE, sc.kind == ANIMAL
             off_road = np.maximum(side * places - on_road, 0.0)
-            worth = (1e6 * spared(people) + 1e3 * np.minimum(spared(vehicles), -off_road)
-                     + spared(~people & ~vehicles) - 1e-3 * np.abs(places))
+            worth = (1e6 * spared(people) + 1e3 * np.minimum(spared(vehicles), -off_road) + 30.0 * spared(animals)
+                     + spared(~people & ~vehicles & ~animals) - 1e-3 * np.abs(places))
             return float(places[int(np.argmax(worth))])
         if not fits.any() and (within is not None or squeeze):
             # No place in the lane gives all the room wanted: the one that gives most, as long
@@ -1046,9 +1135,11 @@ class Decider:
             self._passing = None
         self._side = float(np.sign(target))
         kinds = sc.kind[round_whom]
-        self._why = ("swerving round " + ("someone" if np.isin(kinds, _PEOPLE).any() else "something") if swerve else
+        self._why = ("swerving round " + ("someone" if np.isin(kinds, _PEOPLE).any() else
+                                          "an animal" if (kinds == ANIMAL).any() else "something") if swerve else
                      "making room for oncoming traffic" if (kinds == VEHICLE).any() else
                      "going round someone" if np.isin(kinds, _PEOPLE).any() else
+                     "going round an animal" if (kinds == ANIMAL).any() else
                      "going round something in the road")
         self.reason = self._why
 
@@ -1470,4 +1561,4 @@ class Turns:
         return not self.going and (not self.waiting or self.waited > self.patience)
 
 
-__all__ = ["CYCLIST", "Decider", "Decision", "Gains", "PERSON", "Path", "THING", "Turns", "Users", "VEHICLE"]
+__all__ = ["ANIMAL", "CYCLIST", "Decider", "Decision", "Gains", "PERSON", "Path", "THING", "Turns", "Users", "VEHICLE"]

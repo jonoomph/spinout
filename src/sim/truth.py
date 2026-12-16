@@ -33,8 +33,10 @@ from .traffic.sim import VEHICLE
 
 #: Kind of things standing in the road: cones, barrels, bins (see :mod:`src.sim.scenario`).
 THING = 7
-#: Kinds, as the radar reports them: vehicle, person, cyclist, and things standing in the road.
-ROAD_USERS = (4, 5, 6, THING)
+#: Kind of an animal or a bird (see :mod:`src.sim.wildlife`).
+ANIMAL = 9
+#: Kinds, as the radar reports them: vehicle, person, cyclist, things standing in the road, animals.
+ROAD_USERS = (4, 5, 6, THING, ANIMAL)
 
 
 @dataclass
@@ -90,6 +92,7 @@ class Known:
     signal: Optional[np.ndarray] = None       # the turn signal it shows: +1 left, -1 right, 0 none
     height: Optional[np.ndarray] = None       # how high it stands off the road [m]; a hole, how deep (negative)
     parked: Optional[np.ndarray] = None       # a vehicle left at the side of the road: 1 parked, 2 with its hazard lights on
+    flies: Optional[np.ndarray] = None        # 1: a bird (plain to see), which may well fly off as the car comes
 
     def __post_init__(self) -> None:
         if self.accel is None:
@@ -102,6 +105,8 @@ class Known:
             self.height = np.full(len(self.uid), TALL)
         if self.parked is None:
             self.parked = np.zeros(len(self.uid))
+        if self.flies is None:
+            self.flies = np.zeros(len(self.uid))
 
     def __len__(self) -> int:
         return len(self.uid)
@@ -134,6 +139,9 @@ def boxes_of(env) -> Optional[Dict[str, np.ndarray]]:
     holes = getattr(env, "holes", None)
     if holes is not None and len(holes):
         parts.append(holes.boxes())
+    wildlife = getattr(env, "wildlife", None)
+    if wildlife is not None and len(wildlife):
+        parts.append(wildlife.boxes())
     if not parts:
         return None
     for p in parts:
@@ -142,6 +150,7 @@ def boxes_of(env) -> Optional[Dict[str, np.ndarray]]:
         p.setdefault("signal", np.zeros(len(p["x"])))
         p.setdefault("height", np.full(len(p["x"]), TALL))         # (anyone, any vehicle: taller than a car's underside)
         p.setdefault("parked", np.zeros(len(p["x"])))
+        p.setdefault("flies", np.zeros(len(p["x"])))
     if len(parts) == 1:
         return parts[0]
     return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
@@ -231,7 +240,7 @@ class TruthView:
                                       boxes["half_len"][cars], boxes["half_wid"][cars], own)
                 near = near[~hidden]
         return {k: np.asarray(boxes[k])[near] for k in
-                ("uid", "x", "z", "vx", "vz", "yaw", "half_len", "half_wid", "klass", "turn", "signal", "height", "parked")}
+                ("uid", "x", "z", "vx", "vz", "yaw", "half_len", "half_wid", "klass", "turn", "signal", "height", "parked", "flies")}
 
     def look(self, env) -> Known:
         """Update and return :attr:`known`: road users as the driver knows them now."""
@@ -294,7 +303,7 @@ class TruthView:
                 x, z = x + went * vx * age, z + went * vz * age
                 vx, vz = keeps * vx, keeps * vz
             rows.append((uid, x, z, vx, vz, yaw, snap["half_len"][j], snap["half_wid"][j], snap["klass"][j], accel, turn,
-                         snap["signal"][j], snap["height"][j], snap["parked"][j]))
+                         snap["signal"][j], snap["height"][j], snap["parked"][j], snap["flies"][j]))
         a = np.array(rows, dtype=float)
         self.known = self._in_car_frame(env, a)
         return self.known
@@ -323,7 +332,7 @@ class TruthView:
                      half_len=hl, half_wid=hw, heading=heading,
                      accel=a[:, 9] if a.shape[1] > 9 else None, turn=a[:, 10] if a.shape[1] > 10 else None,
                      signal=a[:, 11] if a.shape[1] > 11 else None, height=a[:, 12] if a.shape[1] > 12 else None,
-                     parked=a[:, 13] if a.shape[1] > 13 else None)
+                     parked=a[:, 13] if a.shape[1] > 13 else None, flies=a[:, 14] if a.shape[1] > 14 else None)
 
 
-__all__ = ["FairPlay", "Known", "ROAD_USERS", "THING", "TruthView", "boxes_of"]
+__all__ = ["ANIMAL", "FairPlay", "Known", "ROAD_USERS", "THING", "TruthView", "boxes_of"]

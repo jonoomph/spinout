@@ -54,6 +54,8 @@ class World:
     # ``x z yaw half_len half_wid y0 y1``.
     walls: List = field(default_factory=list)
     wall_boxes: np.ndarray = field(default_factory=lambda: np.zeros((0, 7)))
+    # Power lines down the roads (see powerlines.py): their poles are in ``sites`` too.
+    powerlines: Optional[object] = None
     _meshes: Optional[Dict[str, np.ndarray]] = field(default=None, repr=False)
 
     def road_vertices(self) -> Dict[str, np.ndarray]:
@@ -299,6 +301,12 @@ def build_world(
         [world.streetscape,
          build_trees(terrain, built, world.buildings, world.look_seed, sites_out=world.sites, ponds=world.ponds)]
     )
+    if not plain:
+        # Power lines last: their poles keep clear of everything else.
+        from .powerlines import build_powerlines
+
+        world.powerlines = build_powerlines(terrain, built, world.look_seed, world.sites, world.buildings, world.ponds)
+        world.streetscape = np.concatenate([world.streetscape, world.powerlines.mesh.astype(world.streetscape.dtype)])
     return world
 
 

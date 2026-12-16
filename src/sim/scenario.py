@@ -129,6 +129,30 @@ class Driver:
 
 
 @dataclass
+class Animal:
+    """An animal or bird (a ``species`` of ``actors/animals.py``) at ``s``, ``left``, facing
+    ``turn`` degrees left of the way the road goes.
+
+    ``act``: ``"idle"`` (left to itself), ``"cross"`` (walks to ``to``, a place left of the
+    line, at ``speed``, once the car is ``go`` metres from it), ``"perch"`` (``height`` metres
+    up) or ``"soar"``.  ``temper`` sets any of its temperament (``animals.Temperament``):
+    ``{"calm": True}``, ``{"stubborn": True}``, ``{"freeze": 1.0}``...
+    """
+
+    species: str
+    s: float
+    left: float
+    turn: float = 0.0
+    act: str = "idle"
+    to: Optional[float] = None
+    speed: Optional[float] = None
+    go: float = 1e9
+    height: Optional[float] = None
+    seed: int = 0
+    temper: Optional[dict] = None
+
+
+@dataclass
 class Level:
     name: str
     things: List[Thing] = field(default_factory=list)
@@ -145,6 +169,7 @@ class Level:
     holes: List[Hole] = field(default_factory=list)
     parked: List[Parked] = field(default_factory=list)
     drivers: List[Driver] = field(default_factory=list)
+    animals: List[Animal] = field(default_factory=list)
 
 
 def _cones() -> Level:
@@ -390,6 +415,23 @@ class Scenario:
             xz = self.point([d.s for d in level.drivers], [d.left for d in level.drivers]).reshape(-1, 2)
             traffic.put_drivers(xz[:, 0], xz[:, 1], [d.speed for d in level.drivers], [d.cap for d in level.drivers])
 
+    def wildlife(self, world):
+        """The level's animals, put where it says (``None`` when it has none)."""
+        animals = self.level.animals
+        if not animals:
+            return None
+        from .wildlife import Placement, Wildlife
+
+        out = []
+        for a in animals:
+            x, z = self.point(a.s, a.left)
+            ahead, _ = self.ahead(a.s)
+            yaw = math.atan2(float(ahead[0]), float(ahead[1])) - math.radians(a.turn)
+            to = tuple(float(v) for v in self.point(a.s, a.to)) if a.to is not None else None
+            y = self._ground(x, z) + a.height if a.height is not None else None
+            out.append(Placement(a.species, float(x), float(z), yaw, a.act, to, a.speed, a.go, y, a.seed, a.temper))
+        return Wildlife.of(world, self.seed, animals=out)
+
     def boxes(self) -> Dict[str, np.ndarray]:
         """The things standing on the track, as boxes on the ground (see ``Traffic.boxes``)."""
         things = self.level.things
@@ -424,6 +466,13 @@ class Scenario:
         if self._things is not None:
             gap = self._gap(self._things, car, heading, 0.5 * length, 0.5 * width) - self._thing_size
             self.closest = min(self.closest, float(np.min(gap)))
+        wildlife = getattr(env, "wildlife", None)
+        if wildlife is not None and len(wildlife):
+            low = wildlife.alt < 2.2
+            if low.any():
+                xz = np.column_stack([wildlife.x[low], wildlife.z[low]])
+                gap = self._gap(xz, car, heading, 0.5 * length, 0.5 * width) - wildlife.half_wid[low]
+                self.closest = min(self.closest, float(np.min(gap)))
 
     def _walk(self, nose: float, car: np.ndarray, heading: np.ndarray, length: float, width: float, dt: float) -> None:
         """Each person on a step towards where they are going, unless they hold back."""

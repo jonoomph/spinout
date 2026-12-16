@@ -457,7 +457,7 @@ class Environment:
             # A scenario level, like any world made by hand for tests, is driven in the dry,
             # at noon, with nothing in it that was not put there.
             for key, value in (("weather", "dry"), ("precipitation", "none"), ("sun_time_hours", 12.0),
-                               ("debris", "none"), ("parked", "none"), ("traffic", None)):
+                               ("debris", "none"), ("parked", "none"), ("traffic", None), ("animals", "none")):
                 self.cfg.setdefault(key, value)
 
         self._set_status(0.2, "Generating terrain...")
@@ -655,6 +655,7 @@ class Environment:
         self.struck: List[dict] = []                     # what lying in the road has been hit, and its cost
         self.traffic = None
         self.props = None
+        self.wildlife = None
         self.crash_penalties = {**CRASH_PENALTIES, **(self.cfg.get("crash_penalties") or {})}
         world = getattr(self, "world", None)
         self.obstacles = Obstacles.of(world, self.buildings) if self.cfg.get("collisions", True) else None
@@ -671,6 +672,7 @@ class Environment:
                                                          {"vehicles": vehicles, "walkers": 0}, None), seed=seed)
             scenario.attach(self.traffic)
             self.props = scenario
+            self.wildlife = scenario.wildlife(world)
             return
         config = traffic_config(self.cfg.get("traffic"), np.random.default_rng([seed, 811]))
         # Vehicles left at the side of the road: most drives have none, a few a great many
@@ -681,6 +683,10 @@ class Environment:
             config = traffic_config({"vehicles": 0, "walkers": 0}, None)
         if config is not None:
             self.traffic = Traffic(world, config, seed=seed, parked=parked)
+        # Animals and birds: ``animals`` is a level of ``wildlife.LEVELS``, "random" or "none".
+        from .wildlife import Wildlife
+
+        self.wildlife = Wildlife.of(world, seed, self.cfg.get("animals", "random"))
 
     def _sign_image(self, key):
         """The face of a sign, ``key`` = (kind, look seed, text); each is drawn once per world."""
@@ -707,12 +713,12 @@ class Environment:
         world.road_vertices()
         for sign in world.furniture.signs:
             self._sign_image((sign.kind, world.look_seed + sign.seed % 8, sign.text))
-        if self.traffic is not None:
+        if self.traffic is not None or getattr(self, "wildlife", None) is not None:
             from .traffic.render import TrafficView
 
             view = self.__dict__.get("_traffic_view")
-            if view is None or view.traffic is not self.traffic:
-                self._traffic_view = TrafficView(self.traffic)
+            if view is None or view.traffic is not self.traffic or view.wildlife is not self.wildlife:
+                self._traffic_view = TrafficView(self.traffic, self.wildlife)
 
     def _sync_traffic(self):
         """Traffic's renderer with this step's instances in it, or None when there is none to draw.
@@ -720,7 +726,8 @@ class Environment:
         The meshes are made the first time; after that a step costs one small
         buffer per mesh, however many views are then drawn of it.
         """
-        if self.traffic is None or getattr(self, "render_ctx", None) is None:
+        wildlife = getattr(self, "wildlife", None)
+        if (self.traffic is None and wildlife is None) or getattr(self, "render_ctx", None) is None:
             return None
         from .paint import ACTOR_FRAGMENT
         from .shaders import fragment_shader_lit
@@ -733,8 +740,8 @@ class Environment:
                 ctx, {"lit": fragment_shader_lit, "range": RANGE_FRAGMENT, "gloss": ACTOR_FRAGMENT})
             self._traffic_drawn = None
         view = self.__dict__.get("_traffic_view")
-        if view is None or view.traffic is not self.traffic:
-            view = self._traffic_view = TrafficView(self.traffic)
+        if view is None or view.traffic is not self.traffic or view.wildlife is not wildlife:
+            view = self._traffic_view = TrafficView(self.traffic, wildlife)
             self._traffic_drawn = None
         if self._traffic_drawn is None or self._traffic_drawn[0] is not view:
             actors.load(view.meshes)
@@ -832,12 +839,15 @@ class Environment:
 
     def _step_traffic(self):
         """Move traffic on one step; the :class:`~src.sim.traffic.collide.Hit` if the car has struck something."""
-        if self.traffic is None and self.obstacles is None:
+        wildlife = getattr(self, "wildlife", None)
+        if self.traffic is None and self.obstacles is None and wildlife is None:
             return None
         from .traffic import Ego
         from .traffic.collide import find_hit
 
         position, velocity, yaw, length, width, height = self._ego_box()
+        if wildlife is not None:
+            wildlife.step(self.dt, self.time, Ego(position, velocity, yaw, length, width))
         if self.traffic is not None:
             # Catching up after a slow frame, the car takes each of its steps but
             # traffic takes them as one: it costs as much as the car to move, and
@@ -850,8 +860,35 @@ class Environment:
                 self._traffic_owed = 0.0
         if not self.cfg.get("collisions", True):
             return None
-        return find_hit(position, velocity, yaw, 0.5 * length, 0.5 * width, position[1] - self.car.cg_height_m,
-                        height, self.obstacles, self.traffic)
+        bottom = position[1] - self.car.cg_height_m
+        hit = find_hit(position, velocity, yaw, 0.5 * length, 0.5 * width, bottom, height, self.obstacles, self.traffic)
+        return hit
+
+    def _strike_animals(self) -> List[dict]:
+        """An animal the car has just hit, or run over: it costs, and the drive goes on (the animal
+        is gone from the world)."""
+        wildlife = getattr(self, "wildlife", None)
+        if wildlife is None or not len(wildlife) or not self.cfg.get("collisions", True):
+            return []
+        position, velocity, yaw, length, width, height = self._ego_box()
+        bottom = float(position[1]) - self.car.cg_height_m
+        # (The car's underside clears the road by ~14 cm: a frog fits beneath it.)
+        i = wildlife.struck(float(position[0]), float(position[2]), yaw, 0.5 * length, 0.5 * width, bottom + 0.14,
+                            bottom + height, self._wheel_points())
+        if i is None:
+            return []
+        if not hasattr(self, "struck"):
+            self.struck = []
+        closing = float(math.hypot(velocity[0] - wildlife.vx[i], velocity[2] - wildlife.vz[i]))
+        what = wildlife.what(i)
+        # Between property and junk; more the faster it was hit.
+        most = float(self.crash_penalties.get("animal", 200.0))
+        strike = {"kind": "animal", "what": what, "penalty": round(most * float(np.clip(0.3 + closing / 15.0, 0.3, 1.0)), 1),
+                  "speed": closing, "position": (float(wildlife.x[i]), float(wildlife.z[i])), "uid": int(wildlife.uid[i])}
+        wildlife.knock_out(i)
+        self.struck.append(strike)
+        self.hud_note(f"Hit a {what}", f"+{strike['penalty']:.0f}")
+        return [strike]
 
     def _strike_debris(self) -> List[dict]:
         """What lying in the road the car has just run into: each costs once, and the drive goes on."""
@@ -2154,7 +2191,7 @@ class Environment:
             rows.append(("Junk hit", f"{len(struck)} ({sum(float(s['penalty']) for s in struck):,.0f})"))
         crash = getattr(self, "crash", None)
         if crash:
-            rows.append(("Crash", f"hit a {crash['kind']} at {crash['speed'] * 2.23694:.0f} mph"))
+            rows.append(("Crash", f"hit a {crash.get('what') or crash['kind']} at {crash['speed'] * 2.23694:.0f} mph"))
         if self.cfg.get("seed") is not None:
             # Read off to drive the same world again (game.py --seed).
             rows.append(("Seed", str(int(self.cfg["seed"]))))
@@ -2559,11 +2596,12 @@ class Environment:
         self.distance_m += speed_now * self.dt
         self.top_speed = max(self.top_speed, speed_now)
         hit = self._step_traffic()
-        struck = self._strike_debris() + self._strike_holes()
+        struck = self._strike_debris() + self._strike_holes() + self._strike_animals()
         for strike in struck:
             step_cost += strike["penalty"]
         if hit is not None:
             self.crash = {"kind": hit.kind, "penalty": float(self.crash_penalties.get(hit.kind, 0.0)),
+                          "what": hit.what or hit.kind,
                           "speed": hit.speed, "position": hit.position, "uid": hit.uid}
             step_cost += self.crash["penalty"]
         self.episode_cost += step_cost
@@ -2610,6 +2648,8 @@ class Environment:
             info["struck"] = struck
         if self.traffic is not None:
             info["traffic"] = self.traffic.summary()
+        if getattr(self, "wildlife", None) is not None:
+            info["wildlife"] = self.wildlife.summary()
         if terminated:
             info["reason"] = self.termination_reason
         elif truncated:

@@ -3,8 +3,9 @@
 A car picked at random rolls slowly towards the camera out of the dark, stops
 and settles on its springs, mirrored in a black floor.  In front of it people
 walk, run and cycle across the screen from left to right, as if a crossing
-just out of frame had opened.  The car, the people and when they come are
-different every time.
+just out of frame had opened, and now and then an animal trots, scampers or
+waddles across with them, or a bird flies through.  The car, the people, the
+animals and when they come are different every time.
 
 The world is generated on a background thread while this is drawn.
 """
@@ -39,6 +40,8 @@ class SplashConfig:
       wait_for_key: once the world is ready, stay until a key or button is pressed
       people, cyclists: how many different figures are made to draw the crowd from
       busy: people entering per second, on average
+      animals: how many different animals are made to draw from
+      animal_every: seconds between animals, on average (the first comes early)
       seed: fixes the car and the crowd (None: different every time)
     """
 
@@ -48,6 +51,8 @@ class SplashConfig:
     people: int = 14
     cyclists: int = 5
     busy: float = 0.9
+    animals: int = 5
+    animal_every: float = 3.5
     seed: Optional[int] = None
 
 
@@ -302,6 +307,99 @@ class Crowd:
         return {mesh: np.asarray(rows) for mesh, rows in out.items()}
 
 
+# Who may come by, and how: on foot (walking or at a run) or, for a bird, flying through.
+CRITTERS = {"dog": 3.0, "cat": 2.0, "squirrel": 2.0, "sheep": 1.0, "cow": 0.6, "duck": 1.5, "frog": 0.8,
+            "iguana": 0.6, "bearded_dragon": 0.6, "crow": 1.2, "dove": 1.2, "robin": 0.8, "hawk": 0.4}
+
+
+@dataclass
+class Critter:
+    """An animal crossing in front of the car."""
+
+    mesh: int                   # which of the animal meshes
+    x: float
+    y: float
+    z: float
+    speed: float
+    gait: int                   # its loop, an index into GAITS
+    rate: float                 # loops a second
+    phase: float
+    coat: tuple
+    marking: tuple
+    bob: float
+
+
+class Critters:
+    """Now and then an animal crosses with the people, left to right, at its own pace: a dog at a
+    trot, a squirrel in a dash, a duck waddling; or a bird flies through, over their heads."""
+
+    def __init__(self, specs, rng, every: float, edge: float) -> None:
+        from src.sim.actors.animals import GAITS, loop_rate
+
+        self.specs, self.rng, self.every, self.edge = specs, rng, every, edge
+        self._gaits, self._rate = GAITS, loop_rate
+        self.critters: List[Critter] = []
+        self.wait = float(rng.uniform(1.2, 2.5))             # one early, while the world is still being made
+        self.time = 0.0
+
+    def _enter(self) -> None:
+        rng = self.rng
+        busy = {c.mesh for c in self.critters}
+        free = [k for k in range(len(self.specs)) if k not in busy]
+        if not free:
+            return
+        k = free[int(rng.integers(len(free)))]
+        spec = self.specs[k]
+        kind = spec.kind
+        z = float(rng.uniform(WALK_Z[0] + 0.3, WALK_Z[1] - 0.2))
+        y = 0.0
+        if spec.family == "bird" and rng.random() < 0.7:
+            gait = "fly" if rng.random() < 0.7 or kind.glides < 0.3 else "glide"
+            speed = kind.fly * float(rng.uniform(0.45, 0.65))
+            y = float(rng.uniform(1.3, 2.6))
+            z = float(rng.uniform(WALK_Z[0] - 1.0, WALK_Z[1] + 1.5))
+        elif rng.random() < 0.35 and spec.family != "turtle":
+            gait = "run"
+            speed = min(kind.run * float(rng.uniform(0.35, 0.6)), 5.5)
+        else:
+            gait = "walk"
+            speed = kind.walk * float(rng.uniform(0.9, 1.2))
+        # (Slow ones are hurried along a little: a frog or an iguana at its own pace takes a minute.)
+        speed = max(speed, 0.9)
+        x = -self.edge - 1.5 - spec.length
+        for other in self.critters:
+            if abs(other.z - z) < 1.0 and other.x - x < 2.5:
+                return
+        rate = kind.flap_hz if gait == "fly" else self._rate(spec, gait, speed)
+        self.critters.append(Critter(k, x, y, z, speed, self._gaits.index(gait), rate, float(rng.random()),
+                                     tuple(spec.coat), tuple(spec.marking), float(rng.uniform(0.0, 6.28))))
+
+    def step(self, dt: float) -> None:
+        self.time += dt
+        self.wait -= dt
+        if self.wait <= 0.0:
+            self._enter()
+            self.wait = float(self.rng.exponential(self.every) + 1.5)
+        for c in self.critters:
+            c.x += c.speed * dt
+            c.phase = (c.phase + c.rate * dt) % 1.0
+        self.critters = [c for c in self.critters if c.x < self.edge + 3.0 + self.specs[c.mesh].length]
+
+    def instances(self, meshes: List[ActorMesh], offset: int) -> Dict[int, np.ndarray]:
+        out: Dict[int, List[np.ndarray]] = {}
+        for c in self.critters:
+            mesh = meshes[offset + c.mesh]
+            row = np.zeros(INSTANCE_FLOATS, dtype="f4")
+            flying = c.y > 0.0
+            row[0:3] = (c.x, c.y + (0.12 * math.sin(1.3 * self.time + c.bob) if flying else 0.0), c.z)
+            row[3] = 0.5 * math.pi
+            row[6:9], row[9:12] = c.coat, c.marking
+            row[12:15] = pose_rows(mesh, np.array([c.phase]), np.array([c.gait]))[0]
+            row[16] = 1.0
+            out.setdefault(offset + c.mesh, []).append(row)
+        return {mesh: np.asarray(rows) for mesh, rows in out.items()}
+
+
 class Showroom:
     """The GPU side of the loading screen."""
 
@@ -350,6 +448,12 @@ class Showroom:
         for model in self.crowd_models[config.people:]:
             model.klass = CYCLIST
         self.crowd = Crowd(self.crowd_models, rng, config.busy, self.edge)
+        from src.sim.actors.animals import random_animal_spec
+
+        names, weights = list(CRITTERS), np.array(list(CRITTERS.values()))
+        picks = rng.choice(len(names), size=min(config.animals, len(names)), replace=False, p=weights / weights.sum())
+        self.animal_specs = [random_animal_spec(int(rng.integers(1 << 30)), names[int(i)]) for i in picks]
+        self.critters = Critters(self.animal_specs, rng, config.animal_every, self.edge)
         self.meshes: List[ActorMesh] = []
         self.gain = 1.0
         self.prompt = None                  # "press any key", made when first wanted
@@ -374,7 +478,10 @@ class Showroom:
     def build(self) -> None:
         """Make the meshes (a few tenths of a second; the title is already up)."""
         spec = self.car_model.spec
+        from src.sim.traffic.render import animal_mesh
+
         self.meshes = [car_mesh(self.car_model)] + [mesh_of(model)[0] for model in self.crowd_models]
+        self.meshes += [animal_mesh(spec) for spec in self.animal_specs]
         self.actors = ActorRenderer(self.ctx, {"showroom": SHOWROOM_FRAGMENT})
         self.actors.load(self.meshes)
         self.car_paint = tuple(spec.paint)
@@ -385,6 +492,7 @@ class Showroom:
             return
         self.car.step(dt)
         self.crowd.step(dt)
+        self.critters.step(dt)
 
     def _rect(self, left: float, top: float, width: float, height: float, tint, texture=None) -> None:
         """A rectangle in pixels from the top left."""
@@ -409,6 +517,7 @@ class Showroom:
         if self.actors is not None:
             rows = {0: self.car.instance(self.meshes[0], self.car_paint, self.car_second)}
             rows.update(self.crowd.instances(self.meshes, 1))
+            rows.update(self.critters.instances(self.meshes, 1 + len(self.crowd_models)))
             for mesh in range(len(self.meshes)):
                 self.actors.set_instances(mesh, rows.get(mesh, ()))
             light = {

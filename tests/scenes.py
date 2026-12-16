@@ -31,7 +31,7 @@ VISUALIZE = os.environ.get("VISUALIZE", "0") not in ("", "0")
 if not VISUALIZE:
     os.environ.setdefault("SDL_VIDEODRIVER", "offscreen")
 
-from src.sim.scenario import Driver, Hole, Junk, Level, Parked, Start, Thing, Walker  # noqa: E402  (re-exported)
+from src.sim.scenario import Animal, Driver, Hole, Junk, Level, Parked, Start, Thing, Walker  # noqa: E402  (re-exported)
 
 DT = 0.01
 
@@ -93,7 +93,7 @@ class Run:
 
 def make(world: str = "test_flat", *, start: Optional[Start] = None, drive: bool = True, seed: int = 0, **what):
     """The environment of a scene, ready to step: ``what`` is any of a :class:`Level`'s lists
-    (``things``, ``junk``, ``holes``, ``parked``, ``drivers``, ``walkers``) and ``cfg`` for anything else."""
+    (``things``, ``junk``, ``holes``, ``parked``, ``drivers``, ``walkers``, ``animals``) and ``cfg`` for anything else."""
     from src.controllers.pid import PIDDriveController
     from src.sim.environment import Environment
 
@@ -138,4 +138,4 @@ def play(world: str = "test_flat", seconds: float = 6.0, *, until: Optional[floa
     return run
 
 
-__all__ = ["DT", "Driver", "Hole", "Junk", "Level", "Parked", "Run", "Start", "Thing", "Walker", "make", "play"]
+__all__ = ["Animal", "DT", "Driver", "Hole", "Junk", "Level", "Parked", "Run", "Start", "Thing", "Walker", "make", "play"]

@@ -40,7 +40,7 @@ RING_SECONDS = 10.0           # how much recent history a mark keeps
 RING_HZ = 10.0
 NEARBY_M = 80.0
 
-KIND_NAMES = {4: "vehicle", 5: "person", 6: "cyclist", 7: "thing"}
+KIND_NAMES = {4: "vehicle", 5: "person", 6: "cyclist", 7: "thing", 9: "animal"}
 
 
 def replay_keys() -> Dict[int, str]:

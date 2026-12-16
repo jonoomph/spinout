@@ -45,11 +45,13 @@ Every drive is also recorded, exactly, in `debug/sessions/`. When you quit, the 
 
 ## Features
 
-**Endless worlds.** Country roads, hills, crossroads, highway interchanges and town grids, with stop signs, traffic lights, speed limits, overhead freeway signs, lane closures, concrete walls, buildings, trees and ponds. Roads show their age: patches, sealed cracks, old lane lines, and sign posts that lean. Weather, wind and time of day change from drive to drive.
+**Endless worlds.** Country roads, hills, crossroads, highway interchanges and town grids, with stop signs, traffic lights, speed limits, overhead freeway signs, lane closures, concrete walls, buildings, trees, ponds and power lines. Roads show their age: patches, sealed cracks, old lane lines, and sign posts that lean. Weather, wind and time of day change from drive to drive.
 
 **Real car physics.** Six real cars, from a Corolla to a Mustang GT and an F-150, built from their published specs and checked against their real 0–60 and braking times. Speed into a bend, braking downhill, and a heavy pickup versus a sedan all feel different.
 
 **Traffic and people.** From empty roads to busy towns: cars, trucks, motorcycles, cyclists, and people walking, crossing and riding. Most behave. Some speed, tailgate, run lights, or step out without looking. Hit anything and the drive is over.
+
+**Animals and birds.** Dogs, cats, cows, sheep, moose, buffalo, squirrels, turtles, frogs, alligators and lizards wander about with no sense of traffic, and may bolt any way when a car comes, even towards it. Crows, doves, robins, songbirds, ducks, hawks and vultures peck about in the road, sit on wires, poles, signs and roofs, and are slow to fly off; some will not fly at all. Hitting one costs you, though the drive goes on.
 
 **An expert driver.** The built-in driver plans a path and a speed and follows them with a tuned controller. It stops at signs and lights, gives way, steers round obstacles, and changes lanes to turn, exit, or pass a slow car. It only reacts to what a camera could see, so a model can fairly learn from it.
 

@@ -29,6 +29,8 @@ CRASH_PENALTIES: Dict[str, float] = {
     "pole": 200.0,
     "sign": 100.0,
     "furniture": 60.0,
+    # Any animal: the drive ends.  (Below property, above junk: see ``controllers/hazards.py``.)
+    "animal": 200.0,
 }
 
 # kind, radius [m], height [m] of what stands by the road
@@ -39,6 +41,7 @@ _SITES = {
     "bin": ("furniture", 0.30, 1.0),
     "cone": ("furniture", 0.20, 0.72),
     "barrel": ("furniture", 0.27, 1.0),
+    "power_pole": ("pole", 0.15, 11.0),
 }
 _ACTOR_KIND = {VEHICLE: "vehicle", PERSON: "person", CYCLIST: "cyclist"}
 _ACTOR_HEIGHT = {VEHICLE: 1.4, PERSON: 1.6, CYCLIST: 1.7}
@@ -52,6 +55,7 @@ class Hit:
     position: tuple                 # x, z of it
     speed: float                    # closing speed [m/s]
     uid: Optional[int] = None       # which vehicle or person, for traffic
+    what: Optional[str] = None      # what it was, in words, when the kind does not say (an animal: "cow")
 
 
 @dataclass

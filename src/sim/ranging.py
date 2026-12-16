@@ -39,8 +39,8 @@ from .carmodel import mount_pose
 # What a return came off.
 # Things lying in the road: those that give the radar a return (metal, stone), and the litter
 # that gives it nothing (lidar sees both).
-GROUND, STRUCTURE, BUILDING, SIGN, VEHICLE, PERSON, CYCLIST, THING, LITTER = 0, 1, 2, 3, 4, 5, 6, 7, 8
-KIND_NAMES = ("ground", "structure", "building", "sign", "vehicle", "person", "cyclist", "thing", "litter")
+GROUND, STRUCTURE, BUILDING, SIGN, VEHICLE, PERSON, CYCLIST, THING, LITTER, ANIMAL = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9
+KIND_NAMES = ("ground", "structure", "building", "sign", "vehicle", "person", "cyclist", "thing", "litter", "animal")
 
 _VERTEX = """
 #version 330
@@ -638,6 +638,6 @@ class Radar:
 
 
 __all__ = [
-    "GROUND", "STRUCTURE", "BUILDING", "SIGN", "VEHICLE", "PERSON", "CYCLIST", "THING", "LITTER", "KIND_NAMES", "Lidar", "LidarConfig", "LidarScan", "Radar",
+    "ANIMAL", "GROUND", "STRUCTURE", "BUILDING", "SIGN", "VEHICLE", "PERSON", "CYCLIST", "THING", "LITTER", "KIND_NAMES", "Lidar", "LidarConfig", "LidarScan", "Radar",
     "RadarConfig", "RadarScan", "RadarTrack", "RangeRenderer",
 ]

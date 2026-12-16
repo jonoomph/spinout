@@ -21,11 +21,13 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from ..actors.mesh import Part, wheel_pose
+from ..actors.animals import CYCLE_ROWS, FUR, GAITS, MARKING, build_animal, pose_animal
 from ..actors.people import build_person, build_rider, pose_person, pose_rider
 from ..actors.vehicles import build_vehicle
 from .sim import CYCLIST, VEHICLE, Model, Traffic
 
 MAX_BONES = 48
+_ANIMAL = 9              # the kind radar and lidar report an animal as (``wildlife.ANIMAL``)
 WHEEL_ROWS = 32          # poses in one turn of a wheel
 STRIDE_ROWS = 24         # poses in one walking or running stride
 PEDAL_ROWS = 48          # poses in one turn of the cranks
@@ -155,12 +157,25 @@ def mesh_of(model: Model) -> Tuple[ActorMesh, Optional[ActorMesh]]:
     return mesh, trailer
 
 
+def animal_mesh(spec) -> ActorMesh:
+    """An animal's mesh, with every loop of :data:`~src.sim.actors.animals.GAITS` baked in, one after another."""
+    model = build_animal(spec)
+    poses = [pose_animal(model, gait, k / CYCLE_ROWS) for gait in GAITS for k in range(CYCLE_ROWS)]
+    return ActorMesh(_tagged(model, FUR, MARKING), _rows(poses), "loops")
+
+
 def pose_rows(mesh: ActorMesh, travelled: np.ndarray, gait: Optional[np.ndarray] = None) -> np.ndarray:
     """``(n, 3)`` first row, second row and blend for instances of ``mesh``.
 
     ``travelled`` is metres rolled for wheels and pedals, and strides walked
-    for people, whose ``gait`` is 0 standing, 1 walking, 2 running.
+    for people, whose ``gait`` is 0 standing, 1 walking, 2 running.  For an
+    animal it is how far through its loop it is, and ``gait`` which loop.
     """
+    if mesh.cycle == "loops":
+        at = (travelled % 1.0) * CYCLE_ROWS
+        whole = np.floor(at)
+        base = np.asarray(gait, dtype=float) * CYCLE_ROWS
+        return np.column_stack([base + whole % CYCLE_ROWS, base + (whole + 1) % CYCLE_ROWS, at - whole])
     if mesh.cycle == "stride":
         at = (travelled % 1.0) * STRIDE_ROWS
         whole = np.floor(at)
@@ -430,14 +445,19 @@ def _present(program, content):
 
 
 class TrafficView:
-    """The meshes of a :class:`Traffic` and, each step, the instances near the car."""
+    """The meshes of a :class:`Traffic` (and of a drive's animals) and, each step, the instances near the car."""
 
-    def __init__(self, traffic: Traffic) -> None:
+    def __init__(self, traffic: Optional[Traffic], wildlife=None) -> None:
         self.traffic = traffic
+        self.wildlife = wildlife
         self.meshes: List[ActorMesh] = []
         self.mesh_index: List[int] = []           # of each of traffic's models
         self.trailer_index: Dict[int, int] = {}
-        for k, model in enumerate(traffic.models):
+        self.animal_index: List[int] = []         # of each of the animals' models
+        for spec in (wildlife.specs if wildlife is not None else ()):
+            self.animal_index.append(len(self.meshes))
+            self.meshes.append(animal_mesh(spec))
+        for k, model in enumerate(traffic.models if traffic is not None else ()):
             mesh, trailer = mesh_of(model)
             self.mesh_index.append(len(self.meshes))
             self.meshes.append(mesh)
@@ -479,6 +499,16 @@ class TrafficView:
                 rows[chosen, 12:15] = pose_rows(self.meshes[mesh_id], travelled[chosen], None if gait is None else gait[chosen])
                 out.setdefault(int(mesh_id), []).append(rows[chosen])
 
+        w = self.wildlife
+        if w is not None and w.n:
+            near = np.where((np.abs(w.x - cx) < radius) & (np.abs(w.z - cz) < radius))[0]
+            add(np.asarray(self.animal_index)[w.model[near]], w.x[near], w.y[near] + w.alt[near], w.z[near], w.yaw[near],
+                w.pitch[near], w.roll[near], w.coat[near], w.marking[near], w.phase[near], w.gait[near],
+                np.zeros(len(near)), np.full(len(near), _ANIMAL), w.vx[near], w.vz[near])
+        if t is None:
+            self.velocity = np.concatenate(velocity)
+            self.kinds = np.concatenate(kinds)
+            return {mesh_id: np.concatenate(rows) for mesh_id, rows in out.items()}
         if t.n:
             near = np.where(t.active & (np.abs(t.x - cx) < radius) & (np.abs(t.z - cz) < radius))[0]
             mesh_ids = np.asarray(self.mesh_index)[t.model[near]]
@@ -515,4 +545,4 @@ class TrafficView:
         return {mesh_id: np.concatenate(rows) for mesh_id, rows in out.items()}
 
 
-__all__ = ["ActorMesh", "ActorRenderer", "RANGE_FRAGMENT", "TrafficView", "VERTEX", "mesh_of", "pose_rows"]
+__all__ = ["ActorMesh", "ActorRenderer", "RANGE_FRAGMENT", "TrafficView", "VERTEX", "animal_mesh", "mesh_of", "pose_rows"]
