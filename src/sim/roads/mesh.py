@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from . import paint
 from . import plan as cfg
 from .assemble import RAMP_NOSE, DECK_DEPTH, BuiltEdge, BuiltNetwork
 from .build import _relief_cell_vertices, _relief_cells
@@ -320,8 +321,11 @@ def _trim_verge(terrain, b: BuiltEdge, grid: _EdgeGrid, pos: np.ndarray, keep: n
         # The cell between the shoulder and the first verge column stays.
 
 
-def _pavement(terrain, built: BuiltNetwork, b: BuiltEdge, grid: _EdgeGrid, road_col, skirt_col, part_index: int):
+def _pavement(terrain, built: BuiltNetwork, b: BuiltEdge, grid: _EdgeGrid, road_col, skirt_col, part_index: int,
+              shoulder_col=None):
     """Deck, shoulder and verge triangles of one road, plus its pothole cells."""
+    if shoulder_col is None:
+        shoulder_col = _shoulder_colour(road_col, skirt_col)
     spec = b.edge.spec
     half = spec.half_road
     deck_limit = spec.half_width + 1e-6
@@ -345,7 +349,6 @@ def _pavement(terrain, built: BuiltNetwork, b: BuiltEdge, grid: _EdgeGrid, road_
     # Shoulder and verge stop exactly where a junction's corners take over:
     # a cross-section there is cut part-way along rather than dropped whole.
     trimmed = {"deck": [], "skirt": []}
-    shoulder_col = _shoulder_colour(road_col, skirt_col)
     col_mid = 0.5 * (grid.offsets[:-1] + grid.offsets[1:])
     for side, intervals in _edge_cuts(built, b).items():
         cols = np.where(~lane & (col_mid * side > 0.0))[0]
@@ -387,7 +390,6 @@ def _pavement(terrain, built: BuiltNetwork, b: BuiltEdge, grid: _EdgeGrid, road_
 
     relief_parts: List[np.ndarray] = []
     if b.features:
-        shoulder_col = _shoulder_colour(road_col, skirt_col)
         cells = _relief_cells(b.surface, b.features, grid.s, grid.offsets)
         for (i, j), spacing in cells.items():
             if not keep[i, j]:
@@ -449,38 +451,6 @@ def edge_lines(spec) -> List[Tuple[float, Sequence[float], bool, str]]:
     return lines
 
 
-def _lines(b: BuiltEdge, grid: _EdgeGrid) -> np.ndarray:
-    spec = b.edge.spec
-    period = cfg.DASH_LENGTH + cfg.GAP_LENGTH
-    half_line = 0.5 * cfg.LINE_WIDTH
-    parts = []
-    for off, colour, dashed, gap_key in edge_lines(spec):
-        emit = np.ones(len(grid.s), dtype=bool)
-        if dashed:
-            emit &= (grid.s % period) < cfg.DASH_LENGTH
-        for lo, hi, style in b.line_gaps.get(gap_key, ()):
-            inside = (grid.s >= lo) & (grid.s <= hi)
-            if style == "dotted":
-                emit = np.where(inside, (grid.s % 4.0) < 1.2, emit)
-            else:
-                emit &= ~inside
-        pair = emit[:-1] & emit[1:]
-        if not pair.any():
-            continue
-        left = grid.line(off - half_line, cfg.LINE_EPS)
-        right = grid.line(off + half_line, cfg.LINE_EPS)
-        if b.features:
-            both = np.array([off - half_line, off + half_line])
-            lift, _ = b.surface.feature_heights(
-                np.repeat(grid.s[:, None], 2, axis=1), np.repeat(both[None, :], len(grid.s), axis=0)
-            )
-            left[:, 1] += lift[:, 0]
-            right[:, 1] += lift[:, 1]
-        i = np.where(pair)[0]
-        parts.append(_quads(left[i], right[i], left[i + 1], right[i + 1], colour))
-    return np.vstack(parts) if parts else np.zeros((0, 7))
-
-
 def _patch(b: BuiltEdge, s0: float, s1: float, o0: float, o1: float, colour, lift: float = PAINT_LIFT) -> np.ndarray:
     """A painted rectangle on a road between two stations and two offsets."""
     pts = []
@@ -498,13 +468,18 @@ def _band(b: BuiltEdge, s0: float, s1: float, o0: float, o1: float, colour) -> L
     return [_patch(b, s0, s1, a, c, colour) for a, c in zip(cuts[:-1], cuts[1:])]
 
 
-def junction_paint(built: BuiltNetwork, convention: Convention = US) -> np.ndarray:
-    """Stop lines and crosswalks of every junction."""
+def junction_paint(built: BuiltNetwork, convention: Convention = US, worn: bool = False) -> np.ndarray:
+    """Stop lines and crosswalks of every junction; with ``worn``, each junction's paint as old as it is."""
+    from .roadworks import network_seed
+
     network = built.network
     parts: List[np.ndarray] = []
+    seed = network_seed(network) if worn else 0
     for junction in network.junctions.values():
         if junction.kind != "cross":
             continue
+        condition = paint.junction_condition(junction.id, seed) if worn else 1.0
+        white = [*paint.paint_colour(False, np.array([condition]))[0], condition]
         for approach in approaches(network, junction):
             b = built.edges[approach.edge]
             spec = b.edge.spec
@@ -513,7 +488,7 @@ def junction_paint(built: BuiltNetwork, convention: Convention = US) -> np.ndarr
                 lanes = travel_lanes(spec, d, convention)
                 lo = (min(lanes) - 0.5 * spec.lane_width) * d
                 hi = (max(lanes) + 0.5 * spec.lane_width) * d
-                parts += _band(b, approach.line_s, approach.line_s + d * STOP_LINE_WIDTH, lo, hi, cfg.WHITE_COL)
+                parts += _band(b, approach.line_s, approach.line_s + d * STOP_LINE_WIDTH, lo, hi, white)
             if has_crosswalk(junction):
                 near = approach.corner_s - d * CROSSWALK_GAP
                 far = near - d * CROSSWALK_WIDTH
@@ -522,7 +497,7 @@ def junction_paint(built: BuiltNetwork, convention: Convention = US) -> np.ndarr
                 pitch = 2.0 * half / count
                 for k in range(count):
                     centre = -half + (k + 0.5) * pitch
-                    parts.append(_patch(b, far, near, centre - 0.3, centre + 0.3, cfg.WHITE_COL))
+                    parts.append(_patch(b, far, near, centre - 0.3, centre + 0.3, white))
     return np.vstack(parts) if parts else np.zeros((0, 7))
 
 
@@ -593,7 +568,7 @@ def corner_rings(terrain, built: BuiltNetwork, b: BuiltEdge, grids: Dict[int, _E
     )
 
 
-def _corners(terrain, built: BuiltNetwork, b: BuiltEdge, grids: Dict[int, _EdgeGrid], road_col, skirt_col):
+def _corners(terrain, built: BuiltNetwork, b: BuiltEdge, grids: Dict[int, _EdgeGrid], road_col, skirt_col, shoulder_col=None):
     """Paved corners where a side road meets a through road.
 
     Round each corner run three bands: the pavement itself, then the shoulder
@@ -604,7 +579,8 @@ def _corners(terrain, built: BuiltNetwork, b: BuiltEdge, grids: Dict[int, _EdgeG
     deck, skirt = [], []
     edge = b.edge
     half = edge.spec.half_road
-    shoulder_col = _shoulder_colour(road_col, skirt_col)
+    if shoulder_col is None:
+        shoulder_col = _shoulder_colour(road_col, skirt_col)
     for arc in _corner_arcs(built, b):
         i3, o3, k3, f3 = corner_rings(terrain, built, b, grids, arc)
         deck.append(_quads(i3[:-1], o3[:-1], i3[1:], o3[1:], road_col))
@@ -657,7 +633,8 @@ def _nose_zones(built: BuiltNetwork, major: BuiltEdge) -> List[dict]:
     return zones
 
 
-def _ramp_noses(terrain, built: BuiltNetwork, major: BuiltEdge, grids: Dict[int, _EdgeGrid], road_col, skirt_col):
+def _ramp_noses(terrain, built: BuiltNetwork, major: BuiltEdge, grids: Dict[int, _EdgeGrid], road_col, skirt_col,
+                shoulder_col=None, look=None):
     """The pointed ends of the ramps that join or leave ``major``.
 
     A ramp itself ends square; this carries its lane on along the through
@@ -669,7 +646,12 @@ def _ramp_noses(terrain, built: BuiltNetwork, major: BuiltEdge, grids: Dict[int,
     deck, skirt, lines = [], [], []
     spec = major.edge.spec
     grid = grids[major.edge.id]
-    shoulder_col = _shoulder_colour(road_col, skirt_col)
+    if shoulder_col is None:
+        shoulder_col = _shoulder_colour(road_col, skirt_col)
+    # The edge line is painted (and worn) as the through road's own are.
+    edge_line = look is None or look.layout in ("full", "edges")
+    condition = 1.0 if look is None else look.condition
+    line_col = [*paint.paint_colour(False, np.array([condition]))[0], condition]
     for zone in _nose_zones(built, major):
         side = zone["side"]
         count = max(6, int(zone["length"] / 2.0))
@@ -706,12 +688,14 @@ def _ramp_noses(terrain, built: BuiltNetwork, major: BuiltEdge, grids: Dict[int,
         deck.append(_quads(l3[:-1], k3[:-1], l3[1:], k3[1:], shoulder_col))
         skirt.append(_quads(k3[:-1], f3[:-1], k3[1:], f3[1:], skirt_col))
         # The edge line runs on unbroken from the through road onto the ramp.
-        half_line = 0.5 * cfg.LINE_WIDTH
+        if not edge_line:
+            continue
+        half_line = 0.5 * (cfg.LINE_WIDTH if look is None else look.width)
         a, b = ring(lane_o - half_line), ring(lane_o + half_line)
         lift = cfg.LINE_EPS - cfg.ROAD_EPS
         a3 = np.column_stack([a[:, 0], y_lane + lift, a[:, 1]])
         b3 = np.column_stack([b[:, 0], y_lane + lift, b[:, 1]])
-        lines.append(_quads(a3[:-1], b3[:-1], a3[1:], b3[1:], cfg.WHITE_COL))
+        lines.append(_quads(a3[:-1], b3[:-1], a3[1:], b3[1:], line_col))
     stack = lambda parts: np.vstack(parts) if parts else np.zeros((0, 7))
     return stack(deck), stack(skirt), stack(lines)
 
@@ -884,14 +868,20 @@ def build_network_vertices(
     skirt_color=None,
     convention: Convention = US,
     marks: bool = True,
+    painted: bool = True,
 ) -> Dict[str, np.ndarray]:
     """All road meshes of a network.
 
     Returns flat ``float32`` arrays: ``deck``, ``skirt``, ``marks`` (patches,
-    sealed cracks and old lines, unless ``marks`` is off) and ``lines`` as
-    ``x y z r g b a``; ``relief`` (potholes and bumps) as ``x y z r g b a nx ny
-    nz``; ``structures`` (bridges, tunnels) as ``x y z nx ny nz r g b a``.
+    sealed cracks and old lines, unless ``marks`` is off), ``edging`` (the
+    ragged edges of pavement and shoulder) and ``lines`` (none at all unless
+    ``painted``) as ``x y z r g b a``; ``relief`` (potholes and bumps) as ``x y
+    z r g b a nx ny nz``; ``structures`` (bridges, tunnels) as ``x y z nx ny nz
+    r g b a``.  In ``lines`` and ``marks`` alpha is how worn the paint is, in
+    ``edging`` how much of the ground is covered (see :mod:`.paint`).
     """
+    from .roadworks import network_seed
+
     if skirt_color is None:
         skirt_color = road_color
     road_col = list(road_color)[:4]
@@ -900,26 +890,35 @@ def build_network_vertices(
     if town:
         # Streets run kerb to kerb: no grass shoulder or verge, just gutter.
         skirt_col = [0.80 * c for c in road_col[:3]] + [1.0]
-    decks, skirts, lines, reliefs, structures = [], [], [], [], []
+    decks, skirts, lines, reliefs, structures, edging = [], [], [], [], [], []
     index = {id(part): i for i, part in enumerate(built.surface.parts)}
     grids = {b.edge.id: _EdgeGrid(b) for b in built.edges.values()}
+    seed = network_seed(built.network)
+    looks = paint.looks(built, seed, unpainted=not painted)
     for b in built.edges.values():
         grid = grids[b.edge.id]
-        deck, skirt, relief = _pavement(terrain, built, b, grid, road_col, skirt_col, index[id(b.surface)])
-        corner_deck, corner_skirt = _corners(terrain, built, b, grids, road_col, skirt_col)
+        look = looks[b.edge.id]
+        shoulder_col = paint.shoulder_colour(look, road_col, skirt_col)
+        deck, skirt, relief = _pavement(terrain, built, b, grid, road_col, skirt_col, index[id(b.surface)], shoulder_col)
+        corner_deck, corner_skirt = _corners(terrain, built, b, grids, road_col, skirt_col, shoulder_col)
         if town:
             corner_skirt = np.zeros((0, 7))  # the sidewalk takes its place
-        nose_deck, nose_skirt, nose_lines = _ramp_noses(terrain, built, b, grids, road_col, skirt_col)
+        nose_deck, nose_skirt, nose_lines = _ramp_noses(terrain, built, b, grids, road_col, skirt_col, shoulder_col, look)
         lines.append(nose_lines)
         decks += [deck, corner_deck, nose_deck]
         skirts += [skirt, corner_skirt, nose_skirt]
         reliefs.append(relief)
-        lines.append(_lines(b, grid))
+        lines.append(paint.line_mesh(b, grid, look, seed))
+        if not town:
+            edging.append(paint.edge_mesh(built, b, grid, look, road_col, skirt_col, seed, terrain,
+                                          cuts=_edge_cuts(built, b), limits=_gore_limits(built, b, grid)))
         for i0, i1 in _runs(grid.span == 1):
             structures += _bridge(terrain, built, b, grid, i0, i1)
         for i0, i1 in _runs(grid.span == 2):
             structures += _tunnel(terrain, b, grid, i0, i1)
-    lines.append(junction_paint(built, convention))
+    if painted:
+        plain = all(look.plain for look in looks.values())
+        lines.append(junction_paint(built, convention, worn=not plain))
     worn = []
     if marks:
         from .surface_marks import build_surface_marks
@@ -936,6 +935,7 @@ def build_network_vertices(
         "deck": flat(decks, 7),
         "skirt": flat(skirts, 7),
         "marks": flat(worn, 7),
+        "edging": flat(edging, 7),
         "lines": flat(lines, 7),
         "relief": flat(reliefs, 10),
         "structures": flat(structures, 10),

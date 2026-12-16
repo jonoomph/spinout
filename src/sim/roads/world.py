@@ -68,6 +68,7 @@ class World:
                 skirt_color=self.plan.get("skirt_color"),
                 convention=self.convention,
                 marks=self.road_type != "gravel",
+                painted=self.road_type != "gravel",   # nobody paints lines on gravel
             )
             if self.streetscape is not None and len(self.streetscape):
                 self._meshes["structures"] = np.concatenate(

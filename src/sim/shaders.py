@@ -73,6 +73,10 @@ uniform float headlight_intensity;
 uniform float headlight_range;
 uniform float grade_min_y;
 uniform float grade_max_y;
+// 0: alpha is alpha.  1: paint (lines and marks), alpha its condition, 1 whole
+// to 0 gone.  2: the ragged edges of a road, alpha how much of the ground is
+// covered; 2 or more (less 2) for the second noise pattern.  See roads/paint.py.
+uniform int paint_mode;
 
 out vec4 fragColor;
 
@@ -102,8 +106,43 @@ float fogFactor(float d, float density, float y){
     return clamp(f, 0.0, 1.0);
 }
 
+// A noise octave at ``freq`` cycles a metre that settles to its average once
+// it is finer than the pixels (``px`` metres a pixel), so it never shimmers.
+float octave(vec2 p, float freq, float px) {
+    return mix(valueNoise(p * freq), 0.5, clamp(px * freq * 1.5 - 0.35, 0.0, 1.0));
+}
+
 void main() {
     vec3 base = decoded(color.rgb);
+    float alpha = color.a;
+    if (paint_mode != 0) {
+        float px = max(length(fwidth(v_pos.xz)), 1e-4);
+        float c = color.a;
+        vec2 P = v_pos.xz;
+        if (paint_mode == 1) {
+            // Paint wears thin, then through: chips and scuffs a hand across,
+            // patches where tyres cross it, the asphalt showing in specks.
+            c = clamp(c, 0.0, 1.0);
+            float n = 0.45 * octave(P, 1.1, px) + 0.33 * octave(P, 5.5, px) + 0.22 * octave(P, 29.0, px);
+            float soft = 0.025 + px * 0.6;
+            float cover = max(smoothstep(n - soft, n + soft, 0.19 + 0.755 * c), smoothstep(0.93, 0.97, c));
+            alpha = cover * mix(0.35, 1.0, smoothstep(0.15, 1.0, c));
+        } else {
+            // The ground's edge: wavy over metres, ragged over a hand, mixed in grains.
+            float second = step(1.5, c);
+            c -= 2.0 * second;
+            P += second * vec2(41.3, -17.9);
+            float n = 0.36 * valueNoise(P * 0.38) + 0.30 * octave(P, 1.7, px)
+                    + 0.20 * octave(P, 7.5, px) + 0.14 * octave(P, 31.0, px);
+            float soft = 0.02 + px * 0.5;
+            alpha = smoothstep(n - soft, n + soft, c * 1.08 - 0.02);
+            // Stones and clods in gravel and earth (not grass, on the second pattern), broken up
+            // finely close to; turned off the noise's own grid, which would show as tiles.
+            vec2 R = mat2(0.80, -0.60, 0.60, 0.80) * P;
+            base *= mix(0.84 + 0.32 * octave(R, 17.0, px), 1.0, second);
+        }
+        if (alpha < 0.01) discard;
+    }
 
     // subtle terrain texturing
     vec2 texP = v_pos.xz * 0.1;
@@ -229,7 +268,7 @@ void main() {
 
     // gamma out
     vec3 outCol = pow(max(out_linear, 0.0), vec3(1.0/2.2));
-    fragColor = vec4(outCol, color.a);
+    fragColor = vec4(outCol, alpha);
 }
 '''
 

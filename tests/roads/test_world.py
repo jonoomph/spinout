@@ -198,7 +198,7 @@ def test_junction_paint_matches_the_controls():
     assert stop_lines > 10
     # Every stop line is at least one quad; crosswalk bars add many more.
     assert len(paint) > stop_lines
-    assert np.allclose(paint[..., 3:6], 1.0)
+    assert (paint[..., 3:6] > 0.9).all() and np.allclose(paint[..., 6], 1.0)   # new white paint
 
 
 def test_signs_and_signals_follow_the_junction_controls():

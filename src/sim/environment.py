@@ -84,6 +84,9 @@ HEADLIGHTS_ON_BELOW = 0.12
 HEADLIGHT_RANGE_M = 42.0
 # How far towards the eye each layer on the road is drawn, so that they never fight (deck: 2).
 MARKS_RANK, LINES_RANK = 2.5, 3
+EDGING_RANK = 2.2       # the ragged edges of pavement and shoulder: over the verge and shoulder, under any mark
+# What each road layer's alpha means to the shader (see roads/paint.py): 1 paint's wear, 2 ground covered.
+PAINT_MODES = {"marks": 1, "lines": 1, "edging": 2}
 SKY_URBAN = {"town": 0.9, "interchange": 0.4, "crossroad": 0.15, "country": 0.03}
 CAMERA_NAMES = ("Follow far", "Follow near", "Windscreen", "Free camera")
 
@@ -1706,7 +1709,9 @@ class Environment:
             self.road_layers["relief"] = (vao, vbo, self.render_ctx.road_noise)
         # Patches and sealed cracks are asphalt too, and take its grain.
         _store_layer("marks", road_layers.get("marks", np.zeros(0, dtype="f4")), self.render_ctx.road_noise)
-        _store_layer("lines", road_layers.get("lines", np.zeros(0, dtype="f4")), 0.0)
+        _store_layer("edging", road_layers.get("edging", np.zeros(0, dtype="f4")), 0.0)
+        # Paint takes the grain of the asphalt it lies on.
+        _store_layer("lines", road_layers.get("lines", np.zeros(0, dtype="f4")), abs(self.render_ctx.road_noise))
         _store_layer("driveline", road_layers.get("driveline", np.zeros(0, dtype="f4")), 0.0)
         structures = road_layers.get("structures", np.zeros(0, dtype="f4"))
         if structures.size:
@@ -2072,11 +2077,11 @@ class Environment:
                 # Marks lie on one another at one height (a sealed crack across a relaid lane):
                 # they are painted in the order they were built, each over the last, and leave no
                 # depth of their own to fight over.  The road under them has; so has what stands on it.
-                painted = name == "marks" and scene.mode != 0
+                painted = name in ("marks", "edging") and scene.mode != 0
                 target = ctx.fbo
                 if painted:
                     target.depth_mask = False
-                scene.render_terrain(vao, mvp, noise)
+                scene.render_terrain(vao, mvp, noise, paint_mode=PAINT_MODES.get(name, 0) if scene.mode != 0 else 0)
                 if painted:
                     target.depth_mask = True
 
@@ -2094,11 +2099,13 @@ class Environment:
                 draw_layer(name, depth_rank)
             ctx.polygon_offset = (0.0, 0.0)
             scene.render_terrain(self.t_vao, mvp, scene.road_noise)
+            draw_layer("edging", EDGING_RANK)
             draw_layer("marks", MARKS_RANK)
             draw_layer("lines", LINES_RANK)
         else:
             scene.render_terrain(self.t_vao, mvp, scene.road_noise)
-            for name, depth_rank in (("skirt", 1), ("deck", 2), ("relief", 2), ("marks", MARKS_RANK), ("lines", LINES_RANK)):
+            for name, depth_rank in (("skirt", 1), ("deck", 2), ("relief", 2), ("edging", EDGING_RANK),
+                                     ("marks", MARKS_RANK), ("lines", LINES_RANK)):
                 draw_layer(name, depth_rank)
         # The green guide is the live driving line: it starts under the car and
         # blends back onto the road line.

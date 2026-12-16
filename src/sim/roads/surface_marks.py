@@ -82,7 +82,9 @@ def _tris(a, b, c, d, colour) -> np.ndarray:
     if not len(a):
         return np.zeros((0, 7))
     pos = np.stack([a, b, c, c, b, d], axis=1).reshape(-1, 3)
-    return np.hstack([pos, np.tile([*colour[:3], 1.0], (len(pos), 1))])
+    # Alpha, if given, is how worn a mark is (see ``paint``): sealant and old paint wear through too.
+    alpha = float(colour[3]) if len(colour) > 3 else 1.0
+    return np.hstack([pos, np.tile([*colour[:3], alpha], (len(pos), 1))])
 
 
 def rectangle(surface: _Surface, s0: float, s1: float, o0: float, o1: float, colour) -> np.ndarray:
@@ -208,7 +210,7 @@ def _tar(surface, spec, rng, lo, hi, density) -> List[np.ndarray]:
         length = float(rng.uniform(12.0, 70.0))
         s0 = float(rng.uniform(lo, max(lo + 1.0, hi - length)))
         s1 = min(s0 + length, hi)
-        colour = tuple(np.asarray(TAR) * float(rng.uniform(0.8, 1.5)))
+        colour = (*(np.asarray(TAR) * float(rng.uniform(0.8, 1.5))), float(rng.uniform(0.75, 1.0)))
         o_lo, o_hi = edges[0] + 0.2, edges[-1] - 0.2
         if spec.lanes > 1 and rng.random() < 0.55:
             lane = int(rng.integers(spec.lanes))            # one lane's worth
@@ -258,9 +260,10 @@ def _ghost_lines(surface, spec, rng, road_col, lo, hi, density) -> List[np.ndarr
         for off, colour, dashed, _ in chosen:
             if blacked:
                 tone, width = _shade(road_col, float(rng.uniform(0.30, 0.48)), 0.3), cfg.LINE_WIDTH + float(rng.uniform(0.04, 0.10))
+                tone = (*tone, float(rng.uniform(0.7, 1.0)))
             else:
                 keep = float(rng.uniform(0.08, 0.24))
-                tone = tuple(np.asarray(road_col[:3]) * (1.0 - keep) + np.asarray(colour[:3]) * keep)
+                tone = (*(np.asarray(road_col[:3]) * (1.0 - keep) + np.asarray(colour[:3]) * keep), float(rng.uniform(0.35, 0.65)))
                 width = cfg.LINE_WIDTH * float(rng.uniform(0.75, 1.0))
             stations = np.arange(s0, s0 + length, 0.7)
             offsets = off + shift + (end_shift - shift) * (stations - s0) / max(length, 1e-6)
