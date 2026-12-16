@@ -1,4 +1,29 @@
 # shaders.py
+
+# What every shader that lights the world includes (after its ``#version`` line).
+#
+# Colours are given as they look on screen (sRGB) and light is worked in linear
+# light, so a colour is ``decoded`` before it is lit; the shader's last step
+# encodes the result again.  The light is the sun's (``light_color`` along
+# ``light_dir``) and the sky's: ``sky_light`` on a face looking straight up,
+# ``ground_light`` (what the ground throws back) on one looking straight down,
+# and a share of each between (``render.regenerate_sky_for_sun``).
+LIGHT_GLSL = """
+uniform vec3 sky_light;
+uniform vec3 ground_light;
+vec3 sky_lit(vec3 n) { return mix(ground_light, sky_light, 0.5 + 0.5 * n.y); }
+vec3 decoded(vec3 c) { return pow(max(c, 0.0), vec3(2.2)); }
+// Headlamps were set by eye on colours that were not decoded: on decoded ones the same
+// look takes this much more light.  (Buildings and plants decoded theirs all along.)
+const float HEADLAMPS = 2.5;
+"""
+
+
+def with_light(source: str) -> str:
+    """``source`` with ``LIGHT_GLSL`` after its ``#version`` line."""
+    assert source.count("#version 330\n") == 1
+    return source.replace("#version 330\n", "#version 330\n" + LIGHT_GLSL, 1)
+
 vertex_shader = '''
 #version 330
 in vec3  in_vert;
@@ -78,7 +103,7 @@ float fogFactor(float d, float density, float y){
 }
 
 void main() {
-    vec3 base = color.rgb;
+    vec3 base = decoded(color.rgb);
 
     // subtle terrain texturing
     vec2 texP = v_pos.xz * 0.1;
@@ -152,9 +177,8 @@ void main() {
         ndotl = clamp(flat_l + (dot(geo_n, L) - L.y) * 1.4, 0.0, 1.3);
     }
 
-    // simple lighting: assume up-facing normal
     float sun_seen = sun_visible(v_pos, geo_n);
-    vec3 lit = base * (ambient_k + ndotl * sun_seen) * light_color + specular * sun_seen + env_reflect;
+    vec3 lit = base * (sky_lit(geo_n) + ndotl * sun_seen * light_color) + specular * sun_seen + env_reflect;
 
     // add twin headlights
     vec3 Hdir = normalize(headlight_dir);
@@ -181,7 +205,7 @@ void main() {
             hl += spot * att * face;
         }
     }
-    lit += base * (headlight_intensity * hl);
+    lit += base * (HEADLAMPS * headlight_intensity * hl);
 
     // height grade (subtle)
     float gmin = (grade_min_y == 0.0 && grade_max_y == 0.0) ? -10.0 : grade_min_y;
@@ -240,10 +264,8 @@ void main() {
 
     // slightly darker diffuse when wet
     float w = clamp(wetness, 0.0, 1.0);
-    vec3 albedo = in_color.rgb * mix(1.0, 0.85, w);
-
-    float ambient = ambient_k;
-    vec3 lambert = albedo * (ambient + 0.75 * NdotL) * light_color;
+    vec3 albedo = decoded(in_color.rgb) * mix(1.0, 0.85, w);
+    vec3 lambert = albedo * (sky_lit(N) + 0.75 * NdotL * light_color);
 
     // headlights
     vec3 Hdir = normalize(headlight_dir);
@@ -262,7 +284,7 @@ void main() {
             hl += spot * att * face;
         }
     }
-    lambert += albedo * (headlight_intensity * hl);
+    lambert += albedo * (HEADLAMPS * headlight_intensity * hl);
 
     vec3 V = normalize(cam_pos - in_vert);
     vec3 R = reflect(-L, N);
@@ -340,8 +362,10 @@ void main() {
         vec3 n = normalize(cross(dFdx(v_pos), dFdy(v_pos)));
         if (dot(n, cam_pos - v_pos) < 0.0) n = -n;
         float direct = 0.75 * max(dot(n, normalize(light_dir)), 0.0);
-        if (direct > 0.001 && shadow_on > 0.0)
-            col *= (ambient_k + direct * sun_visible(v_pos, n)) / (ambient_k + direct);
+        if (direct > 0.001 && shadow_on > 0.0) {
+            vec3 sky = sky_lit(n), sun = direct * light_color;
+            col *= (sky + sun * sun_visible(v_pos, n)) / max(sky + sun, vec3(1e-4));
+        }
     }
 
     // terrain texturing
@@ -494,7 +518,7 @@ void main() {
         float streak = fract(sin(floor(v_tex.x * 40.0) * 12.9898) * 43758.5453);
         s.rgb = vec3(0.56, 0.57, 0.58) * (0.94 + 0.08 * streak) * (0.9 + 0.1 * v_tex.y);
     }
-    vec3 base = s.rgb * mix(1.0, 0.88, w);
+    vec3 base = decoded(s.rgb) * mix(1.0, 0.88, w);
 
     // The sign's own face, turned towards whoever is looking at it.
     vec3 N = normalize(cross(dFdx(v_pos), dFdy(v_pos)));
@@ -505,7 +529,7 @@ void main() {
     // Sheeting is made to be read: it throws back a good share of the sky's
     // light even with the sun behind it.
     float daylight = ambient_k * 1.5 + 0.06 + 0.85 * ndotl;
-    vec3 lit = base * daylight * light_color;
+    vec3 lit = base * (1.5 * sky_lit(N) + (0.06 + 0.85 * ndotl) * light_color);
 
     // Headlights.  A sign's face sends light straight back where it came
     // from, so it shows from several times further off than the road does,
@@ -526,7 +550,7 @@ void main() {
     }
     // Headlights fill in what daylight leaves dark; they never bleach a sign already in the sun.
     float room = clamp(1.05 - daylight * dot(light_color, vec3(0.333)), 0.0, 1.0);
-    lit += base * min(headlight_intensity * hl, 1.0) * room;
+    lit += base * HEADLAMPS * min(headlight_intensity * hl, 1.0) * room;
 
     // mild height grade
     float gmin = (grade_min_y == 0.0 && grade_max_y == 0.0) ? -10.0 : grade_min_y;
@@ -1109,9 +1133,13 @@ def create_shaders(ctx):
         print(f"Shader compilation error: {e}")
 
 
+fragment_shader, vertex_shader_lit, fragment_shader_lit, fragment_shader_tex = (
+    with_light(fragment_shader), with_light(vertex_shader_lit), with_light(fragment_shader_lit), with_light(fragment_shader_tex))
+
 # Both the ground's shader and the lit one receive the sun's shadows (``shadows.py``).
 from .shadows import GLSL as _SHADOW_GLSL  # noqa: E402
 
 fragment_shader = fragment_shader.replace("out vec4 fragColor;\n", "out vec4 fragColor;\n" + _SHADOW_GLSL, 1)
 fragment_shader_lit = fragment_shader_lit.replace(
-    "out vec4 fragColor;\n", "out vec4 fragColor;\nuniform vec3 light_dir;\nuniform vec3 cam_pos;\n" + _SHADOW_GLSL, 1)
+    "out vec4 fragColor;\n", "out vec4 fragColor;\nuniform vec3 light_dir;\nuniform vec3 light_color;\nuniform vec3 cam_pos;\n"
+    + _SHADOW_GLSL, 1)

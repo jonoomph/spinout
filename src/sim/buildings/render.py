@@ -12,6 +12,8 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
+from ..shaders import with_light
+from ..shadows import GLSL as SHADOW_GLSL
 from .models import BLANK, Building, BuildingModel, FLAT, ROOF, VERTEX_FLOATS
 
 VERTEX_FORMAT = "3f 3f 4f 4f 2f"
@@ -359,7 +361,8 @@ void main() {
     vec3 L = normalize(light_dir);
     float w = clamp(wetness, 0.0, 1.0);
     albedo *= mix(1.0, 0.85, w);
-    vec3 col = albedo * (ambient_k + 0.75 * max(dot(N, L), 0.0)) * light_color;
+    float sun = 0.75 * max(dot(N, L), 0.0) * sun_visible(v_world, N);
+    vec3 col = albedo * (sky_lit(N) + sun * light_color);
     if (headlight_intensity > 0.0 && dist < headlight_range * 1.2) {
         vec3 Hd = normalize(headlight_dir);
         float hl = 0.0;
@@ -374,7 +377,7 @@ void main() {
         }
         col += albedo * headlight_intensity * hl;
     }
-    col += shine * pow(max(dot(V, reflect(-L, N)), 0.0), 24.0) * light_color;
+    col += shine * pow(max(dot(V, reflect(-L, N)), 0.0), 24.0) * step(0.001, sun) * light_color;
     col += glow;
 
     float dens = max(fog_density, 0.0);
@@ -396,7 +399,9 @@ class BuildingRenderer:
 
     def __init__(self, ctx, models: Sequence[BuildingModel], buildings: Sequence[Building]) -> None:
         self.ctx = ctx
-        self.program = ctx.program(vertex_shader=VERTEX, fragment_shader=FRAGMENT)
+        self.program = ctx.program(
+            vertex_shader=VERTEX,
+            fragment_shader=with_light(FRAGMENT.replace("out vec4 fragColor;\n", "out vec4 fragColor;\n" + SHADOW_GLSL, 1)))
         self._items: list = []
         self._draws: List[tuple] = []
         rows = instance_rows(buildings)

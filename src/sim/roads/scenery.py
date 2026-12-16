@@ -23,7 +23,7 @@ EDGE_CLEAR = 4.0           # m from the edge of the map
 # Leaves that have turned: yellows, golds, oranges, reds and a brown.
 FALL = ((0.62, 0.50, 0.08), (0.70, 0.52, 0.10), (0.66, 0.34, 0.07), (0.60, 0.24, 0.06), (0.50, 0.12, 0.07),
         (0.56, 0.42, 0.10), (0.42, 0.24, 0.10), (0.68, 0.44, 0.06))
-CONIFER = ((0.10, 0.30, 0.17), (0.08, 0.26, 0.16), (0.13, 0.33, 0.15))
+CONIFER = ((0.17, 0.37, 0.23), (0.14, 0.33, 0.21), (0.20, 0.40, 0.21))
 
 
 def _templates() -> List[Tuple[np.ndarray, bool]]:

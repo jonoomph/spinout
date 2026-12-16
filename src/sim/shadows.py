@@ -66,12 +66,12 @@ float hero_visible(vec3 p, vec3 n) {
     return seen * 0.0625;
 }
 
-float sun_visible(vec3 p, vec3 n) {
+// What hides the sun but the car: the player's car itself, which is in a map of its own.
+float world_visible(vec3 p, vec3 n) {
     if (shadow_on <= 0.0) return 1.0;
-    float hero = mix(1.0, hero_visible(p, n), shadow_on);
     vec4 c = shadow_vp * vec4(p + n * 0.06, 1.0);
     vec3 q = c.xyz * 0.5 + 0.5;
-    if (q.x <= 0.0 || q.y <= 0.0 || q.x >= 1.0 || q.y >= 1.0 || q.z >= 1.0) return hero;
+    if (q.x <= 0.0 || q.y <= 0.0 || q.x >= 1.0 || q.y >= 1.0 || q.z >= 1.0) return 1.0;
     float border = min(min(q.x, q.y), min(1.0 - q.x, 1.0 - q.y));
     float z = q.z - 0.00025;
     vec2 t = vec2(0.5 / 2048.0);
@@ -79,7 +79,12 @@ float sun_visible(vec3 p, vec3 n) {
                        + texture(shadow_map, vec3(q.xy + vec2( t.x, -t.y), z))
                        + texture(shadow_map, vec3(q.xy + vec2(-t.x,  t.y), z))
                        + texture(shadow_map, vec3(q.xy + vec2( t.x,  t.y), z)));
-    return min(hero, mix(1.0, seen, shadow_on * smoothstep(0.0, 0.06, border)));
+    return mix(1.0, seen, shadow_on * smoothstep(0.0, 0.06, border));
+}
+
+float sun_visible(vec3 p, vec3 n) {
+    if (shadow_on <= 0.0) return 1.0;
+    return min(mix(1.0, hero_visible(p, n), shadow_on), world_visible(p, n));
 }
 """
 

@@ -268,8 +268,8 @@ void main() {
     vec3 L = normalize(light_dir);
     float NdotL = max(dot(N, L), 0.0);
     float w = clamp(wetness, 0.0, 1.0);
-    vec3 albedo = base * mix(1.0, 0.85, w);
-    vec3 lambert = albedo * (ambient_k + 0.75 * NdotL) * light_color;
+    vec3 albedo = decoded(base) * mix(1.0, 0.85, w);
+    vec3 lambert = albedo * (sky_lit(N) + 0.75 * NdotL * light_color);
 
     vec3 Hdir = normalize(headlight_dir);
     float hl = 0.0;
@@ -282,7 +282,7 @@ void main() {
             hl += spot * att * max(abs(dot(N, Hdir)), 0.25);
         }
     }
-    lambert += albedo * (headlight_intensity * hl);
+    lambert += albedo * (HEADLAMPS * headlight_intensity * hl);
 
     vec3 V = normalize(cam_pos - world);
     float spec = pow(max(dot(V, reflect(-L, N)), 0.0), 16.0) * (0.15 + 0.25 * w);
@@ -341,7 +341,9 @@ class ActorRenderer:
 
     def __init__(self, ctx, fragments: Dict[str, str]) -> None:
         self.ctx = ctx
-        self.programs = {name: ctx.program(vertex_shader=VERTEX, fragment_shader=source)
+        from ..shaders import with_light
+
+        self.programs = {name: ctx.program(vertex_shader=with_light(VERTEX), fragment_shader=source)
                          for name, source in fragments.items()}
         self.meshes: List[ActorMesh] = []
         self._vbos: list = []

@@ -69,10 +69,28 @@ def test_light_is_sane_at_every_hour():
     for look in LOOKS[:20]:
         for hour in HOURS:
             scene = Scene(look, hour)
-            assert np.all(scene.light_color >= 0.0) and np.all(scene.light_color <= 1.0)
+            for light in (scene.light_color, scene.sky_light, scene.ground_light):
+                assert np.all(light >= 0.0) and np.all(light <= render.LIGHT_SCALE), (hour, light)
             # The ground's own share of light: something to see by at night, never blown out by day.
-            ground = float(scene.light_color.mean()) * (scene.ambient_k + max(float(scene.light_dir[1]), 0.0))
-            assert 0.005 < ground < 1.1, (hour, ground)
+            ground = float((scene.sky_light + scene.light_color * max(float(scene.light_dir[1]), 0.0)).mean())
+            assert 0.005 < ground < 1.3, (hour, ground)
+            # The ground throws back less than the sky gives.
+            assert float(scene.ground_light @ render.LUMA) < float(scene.sky_light @ render.LUMA), hour
+
+
+def test_the_sky_lights_shade_blue_by_day():
+    """In shade the light is the sky's, bluer than the sun's; at night the moon's, blue too."""
+    for look in LOOKS[:20]:
+        noon = Scene(look, 12.0)
+        sky, sun = noon.sky_light / noon.sky_light[1], noon.light_color / noon.light_color[1]
+        assert sky[2] > sun[2] and sky[0] < sun[0], look
+
+
+def test_cloud_softens_shadows():
+    """A clear noon's shadows are deep; under cloud more of the light is the sky's and they are soft."""
+    clear, cloudy = (Scene(SkyLook(cover=c), 12.0) for c in (0.0, 0.9))
+    share = [float(s.sky_light @ render.LUMA) / float((s.sky_light + s.light_color) @ render.LUMA) for s in (clear, cloudy)]
+    assert share[0] < 0.2 and share[1] > 2.0 * share[0]
 
 
 def test_a_moonless_night_is_darker_than_a_moonlit_one():

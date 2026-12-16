@@ -521,7 +521,8 @@ class Showroom:
             for mesh in range(len(self.meshes)):
                 self.actors.set_instances(mesh, rows.get(mesh, ()))
             light = {
-                "light_dir": (-0.45, 0.8, -0.55), "light_color": (1.0, 0.98, 0.95), "ambient_k": 0.26,
+                "light_dir": (-0.45, 0.8, -0.55), "light_color": (1.3, 1.27, 1.23), "ambient_k": 0.26,
+                "sky_light": (0.72, 0.76, 0.84), "ground_light": (0.30, 0.30, 0.28),
                 "cam_pos": tuple(CAMERA), "wetness": 0.6, "headlight_range": 0.0, "headlight_intensity": 0.0,
                 "headlight_dir": (0.0, 0.0, 1.0), "lamps_on": 1.0, "gain": self.gain,
             }

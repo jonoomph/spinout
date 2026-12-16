@@ -89,6 +89,8 @@ class Studio:
             "cam_pos": tuple(eye), "light_dir": (-0.45, 0.8, 0.55), "light_color": (sun * 1.25,) * 3 if not night else (0.25, 0.28, 0.4),
             "ambient_k": 0.002 + 0.2 * (0.3 if night else 1.0), "fog_density": 0.0, "fog_color": sky, "wetness": 0.0,
             "lamps_on": 1.0 if night else 0.0, "headlight_intensity": 0.0, "headlight_range": 1.0,
+            "sky_light": (0.005, 0.006, 0.01) if night else (0.21, 0.24, 0.30),
+            "ground_light": (0.002, 0.002, 0.002) if night else (0.08, 0.08, 0.06),
         })
         renderer.release()
         self.ctx.copy_framebuffer(self.resolve, self.target)

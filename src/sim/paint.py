@@ -26,6 +26,9 @@ from typing import Dict, Tuple
 
 import numpy as np
 
+from .shaders import with_light
+from .shadows import GLSL as SHADOW_GLSL
+
 VERTEX = """
 #version 330
 in vec3 in_vert;
@@ -71,7 +74,7 @@ vec3 glossy(vec3 col, vec3 pos, vec3 N, float shine, float is_glass) {
     float day = smoothstep(-0.1, 0.15, L.y);
     vec3 zenith = mix(vec3(0.0, 0.0, 0.03), vec3(0.42, 0.56, 0.85) * light_color, day);
     vec3 sky = mix(fog_color, zenith, pow(clamp(R.y, 0.0, 1.0), 0.8));
-    vec3 ground = vec3(0.42) * (ambient_k + 0.75 * max(L.y, 0.0)) * light_color;
+    vec3 ground = vec3(0.42) * (sky_light + 0.75 * max(L.y, 0.0) * light_color);
     float soft = mix(0.25, 0.03, shine);              // dull paint blurs the horizon
     vec3 env = mix(ground, sky, smoothstep(-soft, soft, R.y));
     // The stand-in is flat, and a flat reflection only washes the paint out: it counts for less.
@@ -125,15 +128,16 @@ uniform vec3  headlight_dir;
 uniform float headlight_intensity;
 uniform float headlight_range;
 out vec4 fragColor;
-""" + REFLECT + """
+""" + SHADOW_GLSL + REFLECT + """
 void main() {
     vec3 N = normalize(v_normal);
     vec3 L = normalize(light_dir);
     float w = clamp(wetness, 0.0, 1.0);
 
     // The same light as the plain shader, worked per pixel.
-    vec3 albedo = v_color.rgb * mix(1.0, 0.85, w);
-    vec3 col = albedo * (ambient_k + 0.75 * max(dot(N, L), 0.0)) * light_color;
+    vec3 albedo = decoded(v_color.rgb) * mix(1.0, 0.85, w);
+    // The car's own shadow on itself is left out: its map is for the ground round it.
+    vec3 col = albedo * (sky_lit(N) + 0.75 * max(dot(N, L), 0.0) * world_visible(v_pos, N) * light_color);
     vec3 Hdir = normalize(headlight_dir);
     float hl = 0.0;
     for (int i = 0; i < 2; ++i) {
@@ -145,7 +149,7 @@ void main() {
             hl += spot * att * max(abs(dot(N, Hdir)), 0.25);
         }
     }
-    col += albedo * (headlight_intensity * hl);
+    col += albedo * (HEADLAMPS * headlight_intensity * hl);
 
     // Only paint and glass shine; tyres, trim and lamps stay as they were.
     float is_paint = step(distance(v_color.rgb, paint), 0.01);
@@ -167,9 +171,16 @@ in vec3 v_pos;
 in vec3 v_normal;
 in float v_shine;
 out vec4 fragColor;
-""" + REFLECT + """
+""" + SHADOW_GLSL + REFLECT + """
 void main() {
     vec3 col = color.rgb;
+    // Lit in the vertex shader; the sun's share is taken away where it is hidden.
+    vec3 n = normalize(v_normal);
+    float direct = 0.75 * max(dot(n, normalize(light_dir)), 0.0);
+    if (direct > 0.001 && shadow_on > 0.0) {
+        vec3 sky = sky_lit(n), sun = direct * light_color;
+        col *= (sky + sun * sun_visible(v_pos, n)) / max(sky + sun, vec3(1e-4));
+    }
     if (v_shine != 0.0) {
         float is_glass = step(v_shine, 0.0);          // glass comes as a negative shine
         col = glossy(col, v_pos, normalize(v_normal), abs(v_shine), is_glass);
@@ -258,5 +269,7 @@ class CarPaint:
         self._release_copies()
         self.program.release()
 
+
+FRAGMENT, ACTOR_FRAGMENT = with_light(FRAGMENT), with_light(ACTOR_FRAGMENT)
 
 __all__ = ["ACTOR_FRAGMENT", "CarPaint", "enabled", "gloss", "traffic_enabled"]

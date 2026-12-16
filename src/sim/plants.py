@@ -139,8 +139,9 @@ void main() {
     if (dot(N, V) < 0.0) N = -N;
     vec3 L = normalize(light_dir);
     albedo *= mix(1.0, 0.85, clamp(wetness, 0.0, 1.0));
-    // Leaves let light through: a softer fall-off than a wall's.
-    vec3 col = albedo * (ambient_k + 0.3 + 0.5 * max(dot(N, L), 0.0)) * light_color;
+    // Leaves let light through: a softer fall-off than a wall's, but a crown still has a dark side.
+    float sun = 0.8 * max((dot(N, L) + 0.35) / 1.35, 0.0) * sun_visible(v_world, N);
+    vec3 col = albedo * (sky_lit(N) + sun * light_color);
     if (headlight_intensity > 0.0 && dist < headlight_range * 1.2) {
         vec3 Hd = normalize(headlight_dir);
         float hl = 0.0;
@@ -282,7 +283,12 @@ class PlantRenderer:
 
     def __init__(self, ctx, plants: Dict[str, np.ndarray]) -> None:
         self.ctx = ctx
-        self.program = ctx.program(vertex_shader=VERTEX, fragment_shader=FRAGMENT)
+        from .shaders import with_light
+        from .shadows import GLSL as SHADOW_GLSL
+
+        self.program = ctx.program(
+            vertex_shader=VERTEX,
+            fragment_shader=with_light(FRAGMENT.replace("out vec4 fragColor;\n", "out vec4 fragColor;\n" + SHADOW_GLSL, 1)))
         self._items: list = []
         self._draws: list = []
         self.count = self.triangles = 0

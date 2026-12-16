@@ -804,11 +804,14 @@ class Environment:
             structures = self.road_layers.get("structures")
             if structures:
                 scene.render_lit_mesh(structures[0], matrix)
+            # Buildings and plants receive shadows too: not from the map being drawn.
             buildings = getattr(self, "building_renderer", None)
             if buildings is not None:
-                buildings.draw(matrix, {"lamps_on": 0.0})
+                buildings.draw(matrix, {"lamps_on": 0.0, "shadow_on": 0.0})
             plants = getattr(self, "plant_renderer", None)
             if plants is not None:
+                if "shadow_on" in plants.program:
+                    plants.program["shadow_on"].value = 0.0
                 plants.draw(matrix)
             actors = self._sync_traffic()
             if actors is not None:
@@ -1605,8 +1608,9 @@ class Environment:
         # A guide laid over the picture, not paint on the road: it takes no shadow and none
         # of the hour's light, and reads the same under a tree, in the car's shadow, at night.
         keep = {name: rc.__dict__.get(name) for name in ("shadow_on", "ambient_k", "light_color", "wetness",
-                                                           "headlight_intensity", "light_dir")}
+                                                           "headlight_intensity", "light_dir", "sky_light", "ground_light")}
         rc.shadow_on, rc.ambient_k, rc.light_color, rc.wetness, rc.headlight_intensity = 0.0, 1.0, (1.0, 1.0, 1.0), 0.0, 0.0
+        rc.sky_light = rc.ground_light = (1.0, 1.0, 1.0)
         rc.light_dir = np.array([0.0, -1.0, 0.0], dtype="f4")
         try:
             rc.render_terrain(rc.driving_line_vao, mvp, 0.0, vertices=len(data) // (7 * 4))

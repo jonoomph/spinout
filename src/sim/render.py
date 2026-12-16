@@ -7,10 +7,15 @@ import numpy as np
 from .sky import SkyLook, linear, sample_look, smoothstep
 
 # How the world is lit (see ``regenerate_sky_for_sun``), as shares of full sunlight.
-DAY_SKY_LIGHT = 0.30      # light from the whole sky by day
+TWILIGHT_SKY_LIGHT = 0.30 # light from the whole sky with the sun low, when it is most of the light
+DAY_SKY_LIGHT = 0.18      # ...and from a clear sky with the sun high
+CLOUD_SKY = 1.1           # ...and how much more a sky full of cloud gives, the sun's light spread across it
+CLOUD_SUN = 0.5           # how much of the sun's own light a sky full of cloud holds back
 NIGHT_SKY_LIGHT = 0.03    # ...and at night: enough to tell a road from a field
 SUN_FLOOR = 0.04          # the sun's strength never falls below this (the moon takes over)
-LIGHT_SCALE = 0.82        # so that level ground at noon comes out as its own colour
+LIGHT_SCALE = 1.1         # level ground at noon comes out as its own colour, or a little brighter
+# What the ground throws back up, as a share of the light falling on it: grass and road, or snow.
+GROUND_ALBEDO = {"default": (0.15, 0.15, 0.11), "snow": (0.60, 0.62, 0.66), "sand": (0.30, 0.26, 0.18)}
 LUMA = np.array([0.2126, 0.7152, 0.0722], dtype="f4")
 # Haze: a thing d metres off is all but gone at 1.7 / density metres (see ``_update_fog``).
 CLEAR_AIR_FOG = 0.0012    # a clear day: hills fade at about 1.4 km
@@ -51,6 +56,8 @@ class RenderContext:
         self.mode = 1  # 0=wireframe,1=textured
         self.light_dir = np.array([0.5, 1.0, 0.3], dtype='f4')
         self.light_color = np.array(SUN_LIGHT_COLOR, dtype='f4')
+        self.sky_light = np.full(3, DAY_SKY_LIGHT, dtype='f4')
+        self.ground_light = np.full(3, 0.05, dtype='f4')
         self.camera_pos = np.zeros(3, dtype='f4')
         self.camera_forward = np.array([0.0, 0.0, -1.0], dtype='f4')
         self.camera_right = np.array([1.0, 0.0, 0.0], dtype='f4')
@@ -341,30 +348,53 @@ class RenderContext:
         look = self.sky_look
         self.sun_intensity = max(0.0, sun_elev) ** 1.4
         self.base_fog_color, day_fac, tw_fac, night_fac = look.horizon(sun_elev)
-        clear = 0.70 + 0.30 * (1.0 - self._sky_overcast)
+        cover = float(self._sky_overcast)
         # What the world is lit with: the sun, and the light of the whole sky.
         #
         # The sun's own strength falls only as its light passes through more
         # air, so it is near full a hand's breadth above the horizon (how
         # little of it level ground catches then is the shader's business).
-        # The sky lights everything from all round: about a quarter of the
-        # light at noon, most of it at dawn, all of it after sunset, and at
-        # night what the moon and any town give.  Shaders compute
-        # ``(ambient_k + n.l) * light_color``, so the sky's share is given
-        # as a fraction of the sun's.
+        # The sky lights everything from all round: under a fifth of the
+        # light at noon on a clear day, most of it at dawn, all of it after
+        # sunset, and at night what the moon and any town give.  Cloud takes
+        # from the sun and gives to the sky, so a cloudy day's shadows are
+        # soft and a clear day's deep.
+        #
+        # The sky's light is the sky's colour, blue by day, and it comes from
+        # above: shaders light a face looking up with ``sky_light``, one
+        # looking down with ``ground_light`` (what the ground throws back),
+        # and anything between with a share of each.  ``ambient_k`` is the
+        # sky's share as a fraction of the sun's, for what wants one number.
         sun = max(1.0 - math.exp(-7.0 * max(sun_elev, 0.0)), SUN_FLOOR)
         night_sky = NIGHT_SKY_LIGHT * (0.55 + 0.75 * look.moon + 0.4 * self.sky_urban)
-        sky = night_sky + (DAY_SKY_LIGHT - night_sky) * smoothstep(-0.18, 0.20, sun_elev)
+        sky = night_sky + (TWILIGHT_SKY_LIGHT - night_sky) * smoothstep(-0.18, 0.20, sun_elev)
+        sky += (DAY_SKY_LIGHT - TWILIGHT_SKY_LIGHT) * smoothstep(0.15, 0.55, sun_elev)
+        by_night = 0.70 + 0.30 * (1.0 - cover)
+        sky *= by_night + (1.0 + CLOUD_SKY * cover - by_night) * day_fac
+        sun *= by_night + (1.0 - CLOUD_SUN * cover - by_night) * day_fac
         low_sun = 0.5 * np.array([1.0, 0.82, 0.66], dtype="f4") + 0.5 * linear(look.warm) ** 0.45
-        tint = (np.array([0.95, 0.95, 0.92], dtype="f4") * day_fac + low_sun * tw_fac
-                + np.array([0.42, 0.48, 0.70], dtype="f4") * night_fac)
+        night_tint = np.array([0.42, 0.48, 0.70], dtype="f4")
+        tint = np.array([0.95, 0.95, 0.92], dtype="f4") * day_fac + low_sun * tw_fac + night_tint * night_fac
+        # The colour of the day's sky as a light: its zenith and horizon together, of the
+        # sun's own brightness, paler the hazier it is and grey under cloud.
+        blue = 0.5 * (np.asarray(look.day_zenith, dtype="f4") + np.asarray(look.day_horizon, dtype="f4"))
+        blue = 0.5 + 0.5 * blue / float(np.dot(blue, LUMA))
+        blue = 1.0 + (blue - 1.0) * (1.0 - 0.8 * cover)
+        sky_tint = (blue * float(np.dot(tint, LUMA)) * day_fac + low_sun * tw_fac + night_tint * night_fac).astype("f4")
         # Rain and mist: less of the sun gets through, and what does has lost its colour.
         raining = self.precipitation == "rain" and self.rain_intensity > 0.0
         gloom = (0.45 + 0.35 * self.rain_intensity) if raining else (0.2 if self.wetness > 0.0 else 0.0)
-        grey = float(np.dot(tint, LUMA)) * np.array([0.97, 0.99, 1.03], dtype="f4")
-        tint = (1.0 - 0.8 * gloom) * tint + 0.8 * gloom * grey
+
+        def grey(colour):
+            flat = float(np.dot(colour, LUMA)) * np.array([0.97, 0.99, 1.03], dtype="f4")
+            return (1.0 - 0.8 * gloom) * colour + 0.8 * gloom * flat
+
         sun *= 1.0 - 0.55 * gloom
-        self.light_color = (tint * clear * sun * LIGHT_SCALE).astype("f4")
+        self.light_color = (grey(tint) * sun * LIGHT_SCALE).astype("f4")
+        self.sky_light = (grey(sky_tint) * sky * LIGHT_SCALE).astype("f4")
+        albedo = GROUND_ALBEDO.get(getattr(self, "_fog_terrain", None), GROUND_ALBEDO["default"])
+        self.ground_light = (np.asarray(albedo, dtype="f4")
+                             * (self.light_color * max(sun_elev, 0.0) + self.sky_light)).astype("f4")
         self.ambient_k = float(sky / sun)
 
         self.sky_brightness = float(np.dot(self.base_fog_color, LUMA))
@@ -1118,7 +1148,8 @@ class RenderContext:
         self.render_skybox()
 
     _COMMON_UNIFORMS = (
-        'cam_pos', 'fog_density', 'fog_color', 'wetness', 'light_dir', 'light_color', 'ambient_k', 'sky_brightness',
+        'cam_pos', 'fog_density', 'fog_color', 'wetness', 'light_dir', 'light_color', 'ambient_k', 'sky_light',
+        'ground_light', 'sky_brightness',
         'rain_strength', 'rain_time', 'headlight_dir', 'headlight_pos0', 'headlight_pos1', 'headlight_intensity',
         'headlight_range', 'shadow_map', 'shadow_vp', 'shadow_on', 'hero_map', 'hero_vp', 'hero_on',
     )
@@ -1145,6 +1176,10 @@ class RenderContext:
             has['light_color'].value = tuple(self.light_color)
         if 'ambient_k' in has:
             has['ambient_k'].value = float(getattr(self, "ambient_k", 0.3))
+        if 'sky_light' in has:
+            has['sky_light'].value = tuple(self.sky_light)
+        if 'ground_light' in has:
+            has['ground_light'].value = tuple(self.ground_light)
         if 'sky_brightness' in has:
             has['sky_brightness'].value = float(getattr(self, 'sky_brightness', 1.0))
         if 'rain_strength' in has:
@@ -1178,6 +1213,14 @@ class RenderContext:
                 has['hero_on'].value = 1.0 if hero is not None else 0.0
             if hero is not None and 'hero_vp' in has:
                 has['hero_vp'].write(np.asarray(hero, dtype="f4").T.tobytes())
+
+    @staticmethod
+    def _unlit(prog):
+        """Light ``prog`` so that what it draws comes out bright, whatever the hour."""
+        for name, value in (("ambient_k", 1.0), ("light_color", (1.0, 1.0, 1.0)), ("light_dir", (0.0, 1.0, 0.0)),
+                            ("sky_light", (1.0, 1.0, 1.0)), ("ground_light", (1.0, 1.0, 1.0))):
+            if name in prog:
+                prog[name].value = value
 
     def set_headlights(self, pos_left, pos_right, direction, intensity=1.8, range_m=30.0):
         self.headlight_pos[0] = np.array(pos_left, dtype="f4")
@@ -1285,12 +1328,7 @@ class RenderContext:
         self.prog['mvp'].write(mvp.T.tobytes())
         self._apply_common_uniforms(self.prog)
         # Force wireframe to render bright white regardless of sun lighting
-        if 'ambient_k' in self.prog:
-            self.prog['ambient_k'].value = 1.0
-        if 'light_color' in self.prog:
-            self.prog['light_color'].value = (1.0, 1.0, 1.0)
-        if 'light_dir' in self.prog:
-            self.prog['light_dir'].value = (0.0, 1.0, 0.0)
+        self._unlit(self.prog)
         if main_vertices:
             main_array = np.array(main_vertices, dtype='f4')
             main_array = main_array.reshape(-1, 7)
@@ -1390,12 +1428,7 @@ class RenderContext:
             self.debug_vbo.write(data)
         self.prog['mvp'].write(mvp.T.tobytes())
         # Force unlit bright lines
-        if 'ambient_k' in self.prog:
-            self.prog['ambient_k'].value = 1.0
-        if 'light_color' in self.prog:
-            self.prog['light_color'].value = (1.0, 1.0, 1.0)
-        if 'light_dir' in self.prog:
-            self.prog['light_dir'].value = (0.0, 1.0, 0.0)
+        self._unlit(self.prog)
         self.ctx.line_width = 2.0
         count = int(arr.size // 7)
         self.debug_vao.render(moderngl.LINES, vertices=count)
