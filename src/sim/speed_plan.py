@@ -156,12 +156,20 @@ def curve_speed_cap(curvature: np.ndarray, lat_accel: float, v_max: float = 80.0
     return np.minimum(np.sqrt(lat_accel / kappa), v_max)
 
 
-def _trapezoid(s: np.ndarray, cap: np.ndarray, v_start: float, limits: ComfortLimits) -> np.ndarray:
+# Where the road is too slippery to speed up on (``coast``): the car holds its speed, and from
+# a standstill creeps up to this much, gently.
+CREEP_SPEED = 4.0      # m/s
+CREEP_ACCEL = 0.4      # m/s^2
+
+
+def _trapezoid(s: np.ndarray, cap: np.ndarray, v_start: float, limits: ComfortLimits,
+               coast: Optional[np.ndarray] = None) -> np.ndarray:
     """Fastest speeds under ``cap`` reachable with the acceleration limits.
 
     Braking is comfortable whenever that is enough.  If the car starts too
     fast for what is ahead, the whole approach brakes harder instead: the
-    gentlest braking that still makes it, up to ``hard_decel``.
+    gentlest braking that still makes it, up to ``hard_decel``.  Over ``coast``
+    (a flag per station) it does not speed up, but for a creep from a stop.
     """
     n = len(s)
     ds = np.diff(s).tolist()
@@ -183,7 +191,9 @@ def _trapezoid(s: np.ndarray, cap: np.ndarray, v_start: float, limits: ComfortLi
         if vb[0] >= min(v_start, capl[0]) - 0.05 or decel >= limits.hard_decel:
             break
     two_acc = 2.0 * limits.accel
+    two_creep = 2.0 * CREEP_ACCEL
     two_hard = 2.0 * limits.hard_decel
+    held = coast.tolist() if coast is not None else None
     # Forward: accelerate no harder than allowed.  If even the hardest braking
     # was not enough, shed the excess as fast as it will go.
     v = vb[:]
@@ -193,6 +203,9 @@ def _trapezoid(s: np.ndarray, cap: np.ndarray, v_start: float, limits: ComfortLi
         if prev > vb[i - 1] + 1e-9:
             slowed = math.sqrt(max(prev * prev - two_hard * ds[i - 1], 0.0))
             v[i] = max(vb[i], slowed)
+        elif held is not None and held[i - 1]:
+            reach = prev if prev >= CREEP_SPEED else min(math.sqrt(prev * prev + two_creep * ds[i - 1]), CREEP_SPEED)
+            v[i] = reach if reach < vb[i] else vb[i]
         else:
             reach = math.sqrt(prev * prev + two_acc * ds[i - 1])
             v[i] = reach if reach < vb[i] else vb[i]
@@ -238,6 +251,7 @@ def solve_profile(
     limits: Optional[ComfortLimits] = None,
     dt: float = 0.05,
     tail_seconds: float = 6.0,
+    coast: Optional[Sequence[bool]] = None,
 ) -> SpeedProfile:
     """Plan a comfortable drive from ``s[0]`` under the speed cap.
 
@@ -306,12 +320,17 @@ def solve_profile(
         out[stop_at] = 0.0
         return out
 
-    v = _trapezoid(grid, with_stops(gcap), v_start, limits)
+    if coast is not None:
+        # On the plan's own grid, which starts a little behind the car.
+        gcoast = np.interp(grid, s, np.asarray(coast, dtype=float), left=float(coast[0])) > 0.5
+    else:
+        gcoast = None
+    v = _trapezoid(grid, with_stops(gcap), v_start, limits, gcoast)
     # Smoothing averages over a stretch of road, so lower the cap near every
     # dip by the distance the window covers; the smoothed plan then stays
     # under the real cap.  Stops need no such margin: the car is held there.
     reach = 0.55 * v * window + 0.5
-    v = _trapezoid(grid, with_stops(_erode(grid, gcap, reach)), v_start, limits)
+    v = _trapezoid(grid, with_stops(_erode(grid, gcap, reach)), v_start, limits, gcoast)
 
     # To the time domain: when is the unsmoothed plan at each station?
     ds = np.diff(grid)
@@ -406,6 +425,7 @@ class SpeedPlanner:
         self.limits = limits or ComfortLimits()
         self.s = np.zeros(0, dtype=float)
         self.cap = np.zeros(0, dtype=float)
+        self.coast: Optional[np.ndarray] = None
         self.stops: List[StopPoint] = []
         self.profile = SpeedProfile(np.zeros(0), np.zeros(0), np.zeros(0), np.zeros(0))
         self.status = PlanStatus()
@@ -444,9 +464,12 @@ class SpeedPlanner:
         s: Sequence[float],
         cap: Sequence[float],
         stops: Sequence[StopPoint] = (),
+        coast: Optional[Sequence[bool]] = None,
     ) -> None:
+        """The route: stations ``s``, the speed cap at each, its stops, and where not to speed up."""
         self.s = np.asarray(s, dtype=float)
         self.cap = np.asarray(cap, dtype=float)
+        self.coast = None if coast is None or not np.any(coast) else np.asarray(coast, dtype=bool)
         self.stops = sorted(stops, key=lambda p: p.s)
         for p in self.stops:
             p.cleared = p.committed = p.ran = False
@@ -601,7 +624,11 @@ class SpeedPlanner:
         if len(grid) < 2:
             grid = np.array([s_now, s_now + 1.0])
         cap = np.interp(grid, self.s, self.cap)
-        self.profile = solve_profile(grid, cap, v0=v0, a0=a0, stops=active, limits=self.limits)
+        coast = None
+        if getattr(self, "coast", None) is not None:
+            coast = np.interp(grid, self.s, self.coast.astype(float)) > 0.5
+            coast = coast if coast.any() else None
+        self.profile = solve_profile(grid, cap, v0=v0, a0=a0, stops=active, limits=self.limits, coast=coast)
         self.replans += 1
 
     def _update_status(self, s_now: float, v_now: float, time: float, active: List[StopPoint]) -> None:

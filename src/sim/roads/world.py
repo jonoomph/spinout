@@ -26,6 +26,7 @@ from .mesh import build_network_vertices, tunnel_holes
 from .network import RoadNetwork
 from .route import Route, build_route, route_plan
 from .templates import generate_world
+from .trails import is_trail, lay_out as lay_out_trails, wear as trail_wear, TRAIL_TEMPLATES
 
 
 @dataclass
@@ -56,6 +57,8 @@ class World:
     wall_boxes: np.ndarray = field(default_factory=lambda: np.zeros((0, 7)))
     # Power lines down the roads (see powerlines.py): their poles are in ``sites`` too.
     powerlines: Optional[object] = None
+    # Snow on the roads of a snowy world, by edge id (see snow.py); None where there is none.
+    snow: Optional[Dict] = None
     _meshes: Optional[Dict[str, np.ndarray]] = field(default=None, repr=False)
 
     def road_vertices(self) -> Dict[str, np.ndarray]:
@@ -67,8 +70,10 @@ class World:
                 road_color=self.plan.get("road_color", cfg.ROAD_COL),
                 skirt_color=self.plan.get("skirt_color"),
                 convention=self.convention,
-                marks=self.road_type != "gravel",
-                painted=self.road_type != "gravel",   # nobody paints lines on gravel
+                marks=self.road_type in ("asphalt", "concrete"),
+                painted=self.road_type in ("asphalt", "concrete"),   # nobody paints lines on gravel or a trail
+                trail=self.road_type if is_trail(self.road_type) else None,
+                snow=self.snow,
             )
             if self.streetscape is not None and len(self.streetscape):
                 self._meshes["structures"] = np.concatenate(
@@ -250,6 +255,7 @@ def build_world(
     skirt_color=None,
     wear: Optional[Tuple[float, float]] = None,
     buildings: bool = True,
+    frozen: Optional[bool] = None,
     **terrain_kwargs,
 ) -> World:
     """Generate, build and furnish a world.
@@ -257,22 +263,46 @@ def build_world(
     ``template`` is one of :data:`src.sim.roads.templates.TEMPLATES` (drawn at
     random if left out); ``wear`` is ``(bump_amp, hole_amp)`` for the road
     surface, drawn from the road type's usual range if left out.
+
+    A trail (``road_type`` one of :data:`.trails.TRAIL_TYPES`) is a country road
+    or a crossroad, drawn at random if no template is given; every road of it is
+    a trail, with no sidewalks, roadworks or walls.
+
+    On snowy ground (``terrain_type="snow"``) the roads have snow on them, and
+    some worlds are frozen as well (see ``snow.py``); ``frozen`` decides, left
+    out it is drawn.
     """
+    trail = is_trail(road_type)
+    if trail and template is None:
+        names, weights = zip(*TRAIL_TEMPLATES)
+        template = str(rng.choice(names, p=np.asarray(weights) / np.sum(weights)))
     terrain, network = generate_world(rng, template, convention, **terrain_kwargs)
     plain = network.drive is not None            # made by hand for tests: a clean road, nothing drawn
     if plain and wear is None:
         wear = (0.0, 0.0)
     if wear is None:
-        if road_type == "asphalt":
+        if trail:
+            wear = trail_wear(road_type, rng)
+        elif road_type == "asphalt":
             wear = (float(rng.uniform(0.0, 0.02)), float(rng.uniform(0.0, 0.06)))
         elif road_type == "gravel":
             wear = (float(rng.uniform(0.05, 0.15)), float(rng.uniform(0.02, 0.08)))
         else:
             wear = (float(rng.uniform(0.05, 0.20)), float(rng.uniform(0.02, 0.08)))
-    _lay_sidewalks(network)
+    if trail and not plain:
+        lay_out_trails(network, road_type)
+    else:
+        _lay_sidewalks(network)
     built = build_network(terrain, network, road_friction=road_friction, road_type=road_type, wear=wear)
     terrain.hole_mask = tunnel_holes(terrain, built)
-    network.closures = [] if plain else plan_closures(network, convention)
+    snow = None
+    if terrain_kwargs.get("terrain_type") == "snow" and not plain:
+        from .roadworks import network_seed
+        from .snow import plan_snow, stamp_grip
+
+        snow = plan_snow(built, network_seed(network), frozen)
+        stamp_grip(terrain, built, snow, road_friction)
+    network.closures = [] if plain or trail else plan_closures(network, convention)
     route = build_route(built, rng, terrain, convention=convention)
     plan = route_plan(built, route)
     plan["road_color"] = list(road_color) if road_color is not None else list(cfg.ROAD_COL)
@@ -280,6 +310,7 @@ def build_world(
     plan["bump_amp"], plan["hole_amp"] = wear
     furniture = place_furniture(terrain, built, convention)
     world = World(terrain, network, built, route, plan, furniture, convention)
+    world.snow = snow
     world.road_type = road_type
     world.look_seed = int(rng.integers(0, 2**30))
     world.streetscape, furniture.glow = build_streetscape(terrain, built, world.look_seed, world.sites, furniture.signs)
@@ -291,7 +322,7 @@ def build_world(
         world.plants = _plant(terrain, built, world.buildings, world.look_seed)
     # Walls keep clear of the buildings, so they come after them.
     homes = [b.center for b in (world.buildings or {}).get("instances", [])]
-    world.walls = list(getattr(network, "walls", ())) if plain else plan_walls(built, convention, np.asarray(homes, dtype=float).reshape(-1, 2))
+    world.walls = list(getattr(network, "walls", ())) if plain else [] if trail else plan_walls(built, convention, np.asarray(homes, dtype=float).reshape(-1, 2))
     wall_mesh, world.wall_boxes = build_walls(built, world.walls)
     # Room beside the line to go round things in ends at a wall, wherever it stands.
     route.narrow_for_walls(world.wall_boxes, convention)

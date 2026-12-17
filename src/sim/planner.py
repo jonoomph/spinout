@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any, Iterable, List, Sequence, Tuple
+from typing import Any, Callable, Iterable, List, Sequence, Tuple
 
 import numpy as np
 
@@ -70,6 +70,10 @@ class PlannerPreviewer:
         self.nudge: Nudge | None = None
         self.comfort = ComfortLimits()
         self.speed = SpeedPlanner(self.comfort)
+        #: Grip at a point of the ground ``(x, z)``, a share of dry asphalt's, where it changes
+        #: along the road (snow, ice, trails); None where it is the road's everywhere.
+        self.grip_at: Callable[[float, float], float] | None = None
+        self.speed_coast: np.ndarray | None = None
         self.stops: List[StopPoint] = []
         self._time: float = 0.0
         self._following_speed: bool = False
@@ -122,6 +126,38 @@ class PlannerPreviewer:
     # ------------------------------------------------------------------
     # Speed plan
 
+    SLICK_GRIP = 0.3        # grip (of dry asphalt's) under which the car does not speed up
+    SLICK_AHEAD = 12.0      # m before a slick stretch from which it no longer does
+    SLICK_SLOWER = 0.8      # and its share of the cap there
+
+    def _cap_for_grip(self, grid: np.ndarray, cap: np.ndarray, kappa: np.ndarray):
+        """The cap, kept to the grip where it changes along the road; and where not to speed up.
+
+        Bends are taken within under half of the grip where they are.  On ice, or anything as
+        slippery (a frozen bridge, a sheet of it across the road), the car comes in slower and
+        holds its speed through: no speeding up on it, nor in the last metres before it.
+        """
+        grip_at = self.grip_at
+        if grip_at is None or len(grid) < 2 or len(self.positions) < 2:
+            return cap, None
+        xs = np.interp(grid, self.s, self.positions[:, 0])
+        zs = np.interp(grid, self.s, self.positions[:, 1])
+        mu = np.array([grip_at(float(x), float(z)) for x, z in zip(xs, zs)], dtype=float)
+        tyres = 9.81 * 0.85 * mu
+        lat = np.minimum(float(self.comfort.lat_accel), 0.45 * tyres)
+        cap = np.minimum(cap, curve_speed_cap(kappa, np.maximum(lat, 0.2)))
+        slick = mu < self.SLICK_GRIP
+        if not slick.any():
+            return cap, None
+        cap = np.where(slick, cap * self.SLICK_SLOWER, cap)
+        # Ease off before it, not on it.
+        idx = np.where(slick)[0]
+        starts = idx[np.concatenate(([True], np.diff(idx) > 1))]
+        coast = slick.copy()
+        for i in starts:
+            coast[(grid >= grid[i] - self.SLICK_AHEAD) & (grid < grid[i])] = True
+        return cap, coast
+
     def _build_speed_route(self) -> None:
         """Speed cap and stop points along the driving line."""
         total = float(self.s[-1])
@@ -159,6 +195,9 @@ class PlannerPreviewer:
             turn = (h_out - h_in + np.pi) % (2.0 * np.pi) - np.pi
             kappa = turn / np.maximum(ahead - behind, 1e-6)
             cap = np.minimum(cap, curve_speed_cap(kappa, self.comfort.lat_accel))
+        else:
+            kappa = np.zeros_like(grid)
+        cap, self.speed_coast = self._cap_for_grip(grid, cap, kappa)
         self.speed_grid = grid
         self.speed_cap = cap
         self.stops = []
@@ -177,7 +216,7 @@ class PlannerPreviewer:
                 )
             )
         self.speed = SpeedPlanner(self.comfort)
-        self.speed.set_route(grid, cap, self.stops)
+        self.speed.set_route(grid, cap, self.stops, coast=self.speed_coast)
 
     def update_speed_plan(
         self,

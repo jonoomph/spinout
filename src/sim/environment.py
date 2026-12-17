@@ -39,6 +39,8 @@ from .colors import (
     ROAD_ASPHALT_COLOR,
     ROAD_CONCRETE_COLOR,
     ROAD_GRAVEL_COLOR,
+    ROAD_DIRT_TRAIL_COLOR,
+    ROAD_GRAVEL_TRAIL_COLOR,
     TERRAIN_GRASS_COLOR,
     TERRAIN_SAND_COLOR,
     TERRAIN_SNOW_COLOR,
@@ -65,11 +67,20 @@ HEIGHT = 0
 
 WEATHER_MODIFIERS = {"dry": 1.0, "wet": 0.7}
 
+# Grip is a share of dry asphalt's (a peak tyre friction of about 0.85).  Wet, a road keeps
+# ``WEATHER_MODIFIERS["wet"]`` of it unless it says otherwise.  Trails (see roads/trails.py), from
+# published tyre-road friction tables: loose gravel peaks at about 0.55-0.6 dry and much the same
+# wet (the tyre slides on stones rolling over stones, water or not); dry earth at about 0.65-0.68,
+# falling to 0.40-0.55 wet, as it turns to mud.
 ROAD_TYPES = {
     "asphalt": {"color": ROAD_ASPHALT_COLOR, "friction": 1.0},
     "concrete": {"color": ROAD_CONCRETE_COLOR, "friction": 0.95},
     "gravel": {"color": ROAD_GRAVEL_COLOR, "friction": 0.8},
+    "dirt_trail": {"color": ROAD_DIRT_TRAIL_COLOR, "friction": 0.78, "wet_friction": 0.52},
+    "gravel_trail": {"color": ROAD_GRAVEL_TRAIL_COLOR, "friction": 0.68, "wet_friction": 0.62},
 }
+PAVED = ("asphalt", "concrete", "gravel")       # drawn at random as they always were, trails or not
+TRAIL_SHARE = 0.12                              # of the drives where a trail could be: a country road
 
 TERRAIN_TYPES = {
     "grass": {"color": TERRAIN_GRASS_COLOR, "friction": 0.7},
@@ -79,6 +90,19 @@ TERRAIN_TYPES = {
 }
 
 SURFACES = list(product(WEATHER_MODIFIERS, TERRAIN_TYPES))
+
+
+def road_grip(road_type: str, weather: str) -> float:
+    """A road's grip in some weather, as a share of dry asphalt's."""
+    kind = ROAD_TYPES[road_type]
+    if weather == "wet":
+        return float(kind.get("wet_friction", kind["friction"] * WEATHER_MODIFIERS["wet"]))
+    return float(kind["friction"]) * WEATHER_MODIFIERS[weather]
+
+
+def road_name(road_type: str) -> str:
+    """``dirt_trail`` as "Dirt Trail"."""
+    return road_type.replace("_", " ").title()
 # The car's headlights come on by themselves once the sun is this weak (about 13 degrees up).
 HEADLIGHTS_ON_BELOW = 0.12
 # The drive is over this near the end of its route [m]: before the car runs out of road, not
@@ -89,7 +113,10 @@ HEADLIGHT_RANGE_M = 42.0
 MARKS_RANK, LINES_RANK = 2.5, 3
 EDGING_RANK = 2.2       # the ragged edges of pavement and shoulder: over the verge and shoulder, under any mark
 # What each road layer's alpha means to the shader (see roads/paint.py): 1 paint's wear, 2 ground covered.
-PAINT_MODES = {"marks": 1, "lines": 1, "edging": 2}
+PAINT_MODES = {"marks": 1, "lines": 1, "edging": 2, "treads": 2, "snow": 2, "ice": 2}
+TREADS_RANK = 2.3       # a trail's wheel tracks and worn ground: over the deck, under any mark
+SNOW_RANK = 3.4         # snow on the road: over everything on it, paint too
+ICE_RANK = 3.6          # and ice over that
 SKY_URBAN = {"town": 0.9, "interchange": 0.4, "crossroad": 0.15, "country": 0.03}
 CAMERA_NAMES = ("Follow far", "Follow near", "Windscreen", "Free camera", "Roadside", "Drone", "Wheel", "Top down")
 FREE_CAMERA = 3
@@ -131,7 +158,7 @@ def _test_world(template: str, weather: str):
         ground = TERRAIN_TYPES["grass"]
         world = build_world(
             np.random.default_rng([4242, sum(map(ord, template))]), template=template, road_type="asphalt",
-            road_friction=ROAD_TYPES["asphalt"]["friction"] * friction, road_color=ROAD_TYPES["asphalt"]["color"],
+            road_friction=road_grip("asphalt", weather), road_color=ROAD_TYPES["asphalt"]["color"],
             skirt_color=ground["color"], terrain_type="grass", color=ground["color"],
             friction=ground["friction"] * friction,
         )
@@ -492,6 +519,7 @@ class Environment:
             self.world = None
             rp = None
             self.plan = {}
+            self._plan_for_grip()
             self._planner.set_plan(None, None, None)
             self.buildings = {"vertices": np.zeros((0, 10), dtype="f4"), "instances": [], "palette": None, "noise_scale": 0.0}
             self.wind_system = WindSystem(self.rng, self.weather, self.precipitation, calm=True)
@@ -529,10 +557,13 @@ class Environment:
                 precip_override=precip_override,
                 strength_override=strength_override,
             )
-            self.road_type = self.rng.choice(list(ROAD_TYPES), p=[0.7, 0.2, 0.1])
+            self.road_type = str(self.rng.choice(list(PAVED), p=[0.7, 0.2, 0.1]))
             self.terrain_type = self.rng.choice(
                 list(TERRAIN_TYPES), p=[0.55, 0.15, 0.15, 0.15]
             )
+            # ``terrain`` in the config picks the ground (drawn all the same, so the rest is as it was).
+            if self.cfg.get("terrain") in TERRAIN_TYPES:
+                self.terrain_type = str(self.cfg["terrain"])
 
             weather_mod = WEATHER_MODIFIERS[self.weather]
             t = TERRAIN_TYPES[self.terrain_type]
@@ -541,6 +572,7 @@ class Environment:
             # "interchange" or "town"); left out, the seed decides.
             scenario = self.cfg.get("scenario")
             template = template_for(scenario, int(self.cfg.get("seed") or 0)) if scenario else self.cfg.get("world")
+            self.road_type = self._choose_trail(self.road_type, template, scenario)
             if is_test_world(template):
                 # Made by hand: the same road and ground whatever the seed, on asphalt and grass.
                 # Built once and kept (see ``_test_world``): a test run uses each many times.
@@ -553,12 +585,13 @@ class Environment:
                     self.rng,
                     template=template,
                     road_type=self.road_type,
-                    road_friction=ROAD_TYPES[self.road_type]["friction"] * weather_mod,
+                    road_friction=road_grip(self.road_type, self.weather),
                     road_color=ROAD_TYPES[self.road_type]["color"],
                     skirt_color=t["color"],
                     terrain_type=self.terrain_type,
                     color=t["color"],
                     friction=t["friction"] * weather_mod,
+                    frozen=self.cfg.get("frozen"),
                 )
             if scenario:
                 from .scenario import Scenario
@@ -567,6 +600,10 @@ class Environment:
                 self.scenario.furnish(self.world)
             self.debris = None
             amount = self.cfg.get("debris", "random")
+            from .roads.trails import is_trail
+
+            if is_trail(self.road_type) and amount == "random":
+                amount = "none"     # a track one lane wide has no room to go round what lies in it
             if not scenario and amount not in (0, 0.0, False, None, "none"):
                 # Things lying in the road (on most drives none): their own stream of chance, so
                 # the rest is as it was.  ``debris`` is a level (see ``debris.LEVELS``) or "random".
@@ -583,6 +620,7 @@ class Environment:
             self.terrain = self.world.terrain
             self.plan = self.world.plan
             rp = self.world.route.drive_line
+            self._plan_for_grip()
             self._planner.set_plan(
                 self.plan.get("drive_line"),
                 self.plan.get("speed_limits"),
@@ -692,6 +730,10 @@ class Environment:
         # (``traffic.parked.LEVELS``).  ``parked`` is a level, or "random"; they come with the traffic,
         # or alone where a level is asked for by name.
         parked = self.cfg.get("parked", "random")
+        from .roads.trails import is_trail
+
+        if is_trail(getattr(self, "road_type", None)) and parked == "random":
+            parked = "none"         # nobody parks on a farm track: there is no room to pass one
         if config is None and isinstance(parked, str) and parked not in ("random", "none"):
             config = traffic_config({"vehicles": 0, "walkers": 0}, None)
         if config is not None:
@@ -1044,8 +1086,25 @@ class Environment:
         friction = t["friction"] * weather_mod
         self.terrain.base_friction = friction
         self.terrain.surface_friction.fill(friction)
-        road_mu = ROAD_TYPES[self.road_type]["friction"] * weather_mod
+        road_mu = road_grip(self.road_type, self.weather)
         self.terrain.road_friction[self.terrain.road_friction > 0] = road_mu
+        world = getattr(self, "world", None)
+        if world is not None and hasattr(world, "snow") and world.network.drive is None:
+            # Snow on the roads comes and goes with the snow on the ground.
+            if terrain_type == "snow" and not world.snow:
+                from .roads.roadworks import network_seed
+                from .roads.snow import plan_snow
+
+                world.snow = plan_snow(world.built, network_seed(world.network), self.cfg.get("frozen"))
+            elif terrain_type != "snow":
+                world.snow = None
+            if world.snow:
+                from .roads.snow import stamp_grip
+
+                stamp_grip(self.terrain, world.built, world.snow, road_mu)
+            self._plan_for_grip()
+            if len(self._planner.s) >= 2:
+                self._planner._build_speed_route()     # the cap along the road, for the new grip
         col = np.array(t["color"], dtype="f4")
         if hasattr(self, "t_vertices") and getattr(self, "t_vbo", None) is not None:
             self.t_vertices[:, 3:7] = col
@@ -1096,6 +1155,64 @@ class Environment:
 
         return weather, precipitation, strength
 
+    def _plan_for_grip(self) -> None:
+        """Brake and corner no harder than a trail or a snowy road allows (planned, not in a hurry).
+
+        Paved roads without snow keep the usual limits: they have the grip for them, wet or dry.
+        On the others the plan keeps to under half of what the slipperiest stretches give (ice
+        aside), and cruises a little under the posted limit where that is very little.  On a
+        snowy road the plan also reads the grip off the ground as it goes, bends and ice and all
+        (see ``planner.py``).
+        """
+        from .roads.trails import is_trail
+        from .speed_plan import ComfortLimits
+
+        base, comfort = ComfortLimits(), self._planner.comfort
+        for name in ("decel", "lat_accel", "yellow_decel", "hard_decel", "limit_factor"):
+            setattr(comfort, name, getattr(base, name))
+        self._planner.grip_at = None
+        world = getattr(self, "world", None) if not self.cfg.get("flat") else None
+        snow = getattr(world, "snow", None) if world is not None else None
+        if not snow and not is_trail(getattr(self, "road_type", None)):
+            return
+        # Where the grip changes along the road (snow, ice), the plan reads it off the ground.
+        self._planner.grip_at = self.terrain.get_friction if snow else None
+        grip = road_grip(self.road_type, self.weather)
+        if snow:
+            from .roads.snow import lowest_grip
+
+            grip = lowest_grip(snow, world.built, grip)
+        tyres = 9.81 * 0.85 * grip          # m/s^2 the tyres can give
+        comfort.decel = min(base.decel, 0.45 * tyres)
+        comfort.lat_accel = min(base.lat_accel, 0.45 * tyres)
+        comfort.yellow_decel = min(base.yellow_decel, 0.55 * tyres)
+        comfort.hard_decel = min(base.hard_decel, 0.9 * tyres)
+        comfort.limit_factor = float(np.clip(0.5 + grip, 0.75, 1.0)) * base.limit_factor
+
+    def _choose_trail(self, road_type: str, template, scenario) -> str:
+        """The drive's road: ``road_type`` as drawn, or, some of the time, a dirt or gravel trail.
+
+        ``road_type`` in the config picks one; ``trails`` False never draws a trail.  Left out, a
+        trail is drawn only where one can be (a country road, or a layout still to be drawn),
+        from the seed but not from the drive's own stream of chance, so that every world that
+        is not a trail is as it was.
+        """
+        from .roads.trails import TRAIL_TEMPLATES, TRAIL_TYPES, is_trail
+
+        asked = self.cfg.get("road_type")
+        if asked in ROAD_TYPES:
+            if is_trail(asked) and template not in (None,) + tuple(name for name, _ in TRAIL_TEMPLATES):
+                return road_type        # no trail runs through a town or an interchange
+            return str(asked)
+        if scenario or self.cfg.get("trails") is False or \
+                template not in (None,) + tuple(name for name, _ in TRAIL_TEMPLATES):
+            return road_type
+        seed = self.cfg.get("seed")
+        rng = np.random.default_rng([int(seed), 4721]) if seed is not None else np.random.default_rng()
+        if float(rng.random()) >= TRAIL_SHARE:
+            return road_type
+        return str(TRAIL_TYPES[int(rng.integers(len(TRAIL_TYPES)))])
+
     def _format_surface_info(self) -> str:
         """Human-friendly surface/weather string for the HUD."""
         precip = getattr(self, "precipitation", "none")
@@ -1107,7 +1224,7 @@ class Environment:
             precip_text = "No Rain"
         return (
             f"{precip_text} | "
-            f"{self.weather.title()} {self.road_type.title()} | {self.terrain_type.title()}"
+            f"{self.weather.title()} {road_name(self.road_type)} | {self.terrain_type.title()}"
         )
 
     def switch_car(self, car_index: int) -> None:
@@ -1765,6 +1882,9 @@ class Environment:
         # Patches and sealed cracks are asphalt too, and take its grain.
         _store_layer("marks", road_layers.get("marks", np.zeros(0, dtype="f4")), self.render_ctx.road_noise)
         _store_layer("edging", road_layers.get("edging", np.zeros(0, dtype="f4")), 0.0)
+        _store_layer("treads", road_layers.get("treads", np.zeros(0, dtype="f4")), 0.0)
+        _store_layer("snow", road_layers.get("snow", np.zeros(0, dtype="f4")), 0.0)
+        _store_layer("ice", road_layers.get("ice", np.zeros(0, dtype="f4")), 0.0)
         # Paint takes the grain of the asphalt it lies on.
         _store_layer("lines", road_layers.get("lines", np.zeros(0, dtype="f4")), abs(self.render_ctx.road_noise))
         _store_layer("driveline", road_layers.get("driveline", np.zeros(0, dtype="f4")), 0.0)
@@ -2168,7 +2288,7 @@ class Environment:
                 # Marks lie on one another at one height (a sealed crack across a relaid lane):
                 # they are painted in the order they were built, each over the last, and leave no
                 # depth of their own to fight over.  The road under them has; so has what stands on it.
-                painted = name in ("marks", "edging") and scene.mode != 0
+                painted = name in ("marks", "edging", "treads", "snow", "ice") and scene.mode != 0
                 target = ctx.fbo
                 if painted:
                     target.depth_mask = False
@@ -2197,12 +2317,16 @@ class Environment:
             ctx.polygon_offset = (0.0, 0.0)
             scene.render_terrain(self.t_vao, mvp, scene.road_noise)
             draw_layer("edging", EDGING_RANK)
+            draw_layer("treads", TREADS_RANK)
             draw_layer("marks", MARKS_RANK)
             draw_layer("lines", LINES_RANK)
+            draw_layer("snow", SNOW_RANK)
+            draw_layer("ice", ICE_RANK)
         else:
             scene.render_terrain(self.t_vao, mvp, scene.road_noise)
-            for name, depth_rank in (("skirt", 1), ("deck", 2), ("relief", 2), ("edging", EDGING_RANK),
-                                     ("marks", MARKS_RANK), ("lines", LINES_RANK)):
+            for name, depth_rank in (("skirt", 1), ("deck", 2), ("relief", 2), ("edging", EDGING_RANK), ("treads", TREADS_RANK),
+                                     ("marks", MARKS_RANK), ("lines", LINES_RANK), ("snow", SNOW_RANK),
+                                     ("ice", ICE_RANK)):
                 draw_layer(name, depth_rank)
         # The green guide is the live driving line: it starts under the car and
         # blends back onto the road line.
@@ -2255,7 +2379,8 @@ class Environment:
                 )
             self.render_ctx.render_car(car_lines, mvp)
         # Water on the road mirrors all that is in the picture by now, the car too.
-        if scene.mode != 0 and (scene.wetness > 0.0 or scene.rain_intensity > 0.0):
+        # (Slush on a snowy road is wet whatever the weather.)
+        if scene.mode != 0 and (scene.wetness > 0.0 or scene.rain_intensity > 0.0 or "snow" in self.road_layers):
             wet = scene.__dict__.get("wet_road")
             if wet is None or wet.ctx is not ctx:
                 from .wetroad import WetRoad

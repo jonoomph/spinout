@@ -187,10 +187,20 @@ def main(argv=None) -> None:
                         "(cones, crossing or crowd; see src/sim/scenario.py)")
     parser.add_argument("--seed", type=int, help="drive the world with this seed again "
                         "(the pause screen shows each drive's seed)")
+    parser.add_argument("--road", help="the road: asphalt, concrete, gravel, dirt_trail or gravel_trail "
+                        "(a trail is a one-lane country road)")
+    parser.add_argument("--ground", help="the ground: grass, sand, dirt or snow (snow puts snow on the roads)")
+    parser.add_argument("--weather", choices=("dry", "wet"))
+    parser.add_argument("--frozen", choices=("yes", "no"),
+                        help="on snow: ice on the bridges and across the roads (left out, one world in five)")
     args = parser.parse_args(argv)
     env_cfg = dict(DEFAULT_GAME_ENV_CFG)
     if args.scenario:
         env_cfg["scenario"] = args.scenario
+    for key, value in (("road_type", args.road), ("terrain", args.ground), ("weather", args.weather),
+                       ("frozen", None if args.frozen is None else args.frozen == "yes")):
+        if value is not None:
+            env_cfg[key] = value
     # Every drive has a seed, which makes it again: the world, the traffic and the sky.
     env_cfg["seed"] = args.seed if args.seed is not None else new_seed()
     _prefer_native_display()

@@ -5,6 +5,11 @@ that picture: looking along the road, water is a mirror, of a white sky, of
 the cars and houses beyond it and of every lamp; looking down into it, it is
 only dark.  Puddles lie where a pattern fixed to the ground puts them, on the
 level, more of them the harder it rains, with rings where drops fall in.
+On a trail (``roads/trails.py``) the water lies in the wheel tracks only, and
+stands there more readily: they are the low ground.  On a road under snow
+(``roads/snow.py``) it is wet wherever the snow is thin or worn through, slush
+in the tracks shining even on a dry day, and the snow itself stays dry.  Ice is
+glass, a mirror all over, whatever the weather.
 
 Only plain GLSL 3.30 with every input given, so that it comes out the same on
 any maker's card.
@@ -18,15 +23,19 @@ import numpy as np
 
 BOXES = 20                  # things near enough to find their own reflection, the car first
 BOX_REACH = 130.0           # m
+SLUSH_WET = 0.6             # how wet slush on a snowy road is, even when it is not raining
 
 VERTEX = """
 #version 330
 in vec3 in_vert;
+in float in_cover;
 uniform mat4 mvp;
 out vec3 v_pos;
+out float v_cover;
 void main() {
     gl_Position = mvp * vec4(in_vert, 1.0);
     v_pos = in_vert;
+    v_cover = in_cover;
 }
 """
 
@@ -34,6 +43,8 @@ FRAGMENT = """
 #version 330
 #define BOXES %d
 in vec3 v_pos;
+in float v_cover;             // a trail's tracks: how much of the ground they cover (2 and over: worn ground)
+uniform int tracks;           // 1 when drawn on a trail's tracks, 2 on snow, 3 on ice, 0 on pavement
 uniform mat4 mvp;
 uniform sampler2D scene;      // the picture so far
 uniform vec4 view_rect;       // this view's place in it: x, y, width, height as shares
@@ -116,6 +127,21 @@ vec3 mirrored(vec3 R, float far, float lod) {
 }
 
 void main() {
+    // On a trail only the tracks hold water, and not their frayed edges.
+    float cover = 1.0;
+    if (tracks == 1) {
+        if (v_cover >= 1.5) discard;
+        cover = smoothstep(0.45, 0.9, v_cover);
+        if (cover < 0.01) discard;
+    } else if (tracks == 2) {
+        // Snow (alpha 2 and over) is wet where it is thin; the clumps of slush on it are not drawn.
+        if (v_cover < 1.5) discard;
+        cover = 1.0 - smoothstep(0.2, 0.55, v_cover - 2.0);
+        if (cover < 0.01) discard;
+    } else if (tracks == 3) {
+        cover = smoothstep(0.3, 0.7, v_cover - 2.0);
+        if (cover < 0.01) discard;
+    }
     vec2 P = v_pos.xz;
     float px = max(length(fwidth(P)), 1e-4);
     vec3 across = dFdx(v_pos), along = dFdy(v_pos);
@@ -131,17 +157,27 @@ void main() {
     hollow += 0.035 * (mix(noise(P * 7.0), 0.5, clamp(px * 7.0, 0.0, 1.0)) - 0.5);
     float steep = sqrt(max(1.0 - level * level, 0.0)) / max(level, 1e-3);
     float shore = mix(0.69, 0.59, clamp(rain_strength, 0.0, 1.0)) + 0.25 * smoothstep(0.05, 0.13, steep);
+    shore -= 0.09 * float(tracks != 0);
     float soft = 0.012 + 0.02 * clamp(px * 2.0, 0.0, 1.0);
     float pool = smoothstep(shore - soft, shore + soft, hollow) * wet;
     // Damp round the shore: darker, and shinier than the rest.
     float damp = smoothstep(shore - 0.09, shore, hollow) * wet;
+    bool ice = tracks == 3;
+    if (ice) { pool = 1.0; damp = 1.0; wet = 1.0; }
 
     // The surface: rings in the pools, the grain of the asphalt in the film of water elsewhere.
     float close = clamp(1.0 - px * 9.0, 0.0, 1.0);
     vec2 slope = vec2(0.0);
-    if (pool > 0.01 && rain_strength > 0.01 && close > 0.0)
+    if (!ice && pool > 0.01 && rain_strength > 0.01 && close > 0.0)
         slope = (rings(P, 0.34, 0.0) + rings(P, 0.55, 17.3)) * 0.055 * close;
-    slope += (vec2(noise(P * 0.9 + time * 0.5), noise(P * 0.9 + 31.0 - time * 0.4)) - 0.5) * 0.006;
+    float flow = ice ? 0.0 : time;    // ice holds still
+    slope += (vec2(noise(P * 0.9 + flow * 0.5), noise(P * 0.9 + 31.0 - flow * 0.4)) - 0.5) * 0.006;
+    // Ice is glass that froze unevenly: rippled a little, and dulled with frost in patches.
+    float frost = 0.0;
+    if (ice) {
+        slope += (vec2(noise(P * 2.3 + 4.0), noise(P * 2.3 - 9.0)) - 0.5) * 0.05 * close;
+        frost = smoothstep(0.45, 0.8, 0.6 * noise(P * 0.5 + 2.0) + 0.4 * noise(P * 3.1 - 5.0));
+    }
     vec3 N = normalize(vec3(-slope.x, 1.0, -slope.y));
     vec3 R = reflect(-V, N);
     R = normalize(vec3(R.x, max(abs(R.y), 0.004), R.z));
@@ -151,7 +187,7 @@ void main() {
     float far = pool > 0.0 ? reach(v_pos, R, open) : open;
 
     // A pool is a mirror; the film blurs what it shows, drawn out towards whoever is looking.
-    vec3 pooled = mirrored(R, far, 0.0);
+    vec3 pooled = mirrored(R, far, ice ? 1.5 + 2.0 * frost : 0.0);
     vec3 sheen = vec3(0.0);
     for (int k = 0; k < 3; ++k) {
         vec3 T = normalize(R + vec3(0.0, 0.05 + 0.13 * float(k) + 0.02, 0.0));
@@ -159,7 +195,7 @@ void main() {
     }
     float patchy = 0.55 + 0.45 * noise(P * 0.22 + 5.0);
     float film = (0.015 + 0.62 * glance) * wet * mix(patchy, 1.15, damp);
-    float mirror = 0.03 + 0.97 * pow(1.0 - look, 4.2);
+    float mirror = (0.03 + 0.97 * pow(1.0 - look, 4.2)) * (ice ? 0.85 - 0.55 * frost : 1.0);
 
     // Water darkens what it lies on.
     vec3 ground = under * mix(1.0, mix(0.80, 0.60, damp), wet);
@@ -176,7 +212,7 @@ void main() {
 
     // The air between has already been painted over the road: it hides this as much.
     float air = exp(-pow(max(fog_density, 0.0) * dist, 2.0));
-    col = mix(under, col, air);
+    col = mix(under, col, air * cover);
     fragColor = vec4(pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
 }
 """ % BOXES
@@ -242,15 +278,28 @@ class WetRoad:
         if held is None or held[0] is not vbo:
             if len(self._roads) >= 4:
                 self._roads.clear()
-            held = self._roads[id(vbo)] = (vbo, self.ctx.vertex_array(self.program, [(vbo, layout, "in_vert")]))
+            held = self._roads[id(vbo)] = (vbo, self.ctx.vertex_array(self.program, [(vbo, layout, "in_vert", "in_cover")]))
         return held[1]
 
     def draw(self, env, mvp, scene, with_car: bool) -> None:
         import moderngl
 
         wet = min(float(scene.wetness) + 0.45 * float(scene.rain_intensity), 1.0)
-        roads = [(env.road_layers.get("deck"), "3f 16x"), (env.road_layers.get("relief"), "3f 28x")]
-        if wet <= 0.02 or not any(layer for layer, _ in roads):
+        # Under snow, the road where the snow is thin: slush is wet whatever the weather.
+        # On a trail, its tracks in place of the deck (which there is the ground), and not its bumps.
+        snow = env.road_layers.get("snow")
+        tracks = env.road_layers.get("treads")
+        if snow:
+            roads = [(snow, "3f 12x f", 2)]
+            ice = env.road_layers.get("ice")
+            if ice:
+                roads.append((ice, "3f 12x f", 3))
+            wet = max(wet, SLUSH_WET)
+        elif tracks:
+            roads = [(tracks, "3f 12x f", 1)]
+        else:
+            roads = [(env.road_layers.get("deck"), "3f 12x f", 0), (env.road_layers.get("relief"), "3f 12x f 12x", 0)]
+        if wet <= 0.02 or not any(layer for layer, _, _ in roads):
             return
         ctx, program = self.ctx, self.program
         target = ctx.fbo
@@ -265,6 +314,8 @@ class WetRoad:
         program["scene_size"].value = (float(size[0]), float(size[1]))
         program["mvp"].write(np.asarray(mvp, dtype="f4").T.tobytes())
         scene._apply_common_uniforms(program)
+        if program["wetness"].value < wet - 0.45 * float(scene.rain_intensity):
+            program["wetness"].value = wet - 0.45 * float(scene.rain_intensity)
         program["time"].value = float(scene._rain_time) % 3600.0
         texture.use(5)
         program["scene"].value = 5
@@ -280,8 +331,9 @@ class WetRoad:
         target.depth_mask = False
         ctx.disable(moderngl.BLEND)
         try:
-            for layer, layout in roads:
+            for layer, layout, on_tracks in roads:
                 if layer:
+                    program["tracks"].value = on_tracks
                     self._on(layer[1], layout).render(moderngl.TRIANGLES)
         finally:
             ctx.enable(moderngl.BLEND)

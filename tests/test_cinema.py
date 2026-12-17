@@ -106,7 +106,8 @@ def test_flat_ground_is_lit_as_flat_on_any_card():
 def test_water_on_the_road_mirrors_the_sky_and_a_dry_road_does_not():
     from src.sim.device import Device
 
-    env = _env(weather="wet", precipitation="rain", precipitation_strength=0.8, traffic=0.0)
+    # (On snow the water is in the tracks only: see the snow tests.)
+    env = _env(weather="wet", precipitation="rain", precipitation_strength=0.8, traffic=0.0, terrain="grass")
     env.skip_render = True
     scene = env.render_ctx
     scene.set_sun_time_hours(12.0, snap_to_hour=False, keep_atmos=True)

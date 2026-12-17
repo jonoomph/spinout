@@ -66,7 +66,7 @@ def test_a_road_by_the_edge_of_the_map_has_a_verge_of_finite_height():
 
     from src.sim.environment import Environment
 
-    env = Environment({"seed": 849819, "traffic": None, "realtime": False}, mode="train")
+    env = Environment({"seed": 849819, "traffic": None, "realtime": False, "trails": False}, mode="train")
     env.reset(seed=849819)
     surface = env.terrain.road_surface
     assert all(math.isfinite(h) for part in surface.parts for row in part._rel for h in row)

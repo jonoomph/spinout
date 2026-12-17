@@ -322,8 +322,11 @@ def _trim_verge(terrain, b: BuiltEdge, grid: _EdgeGrid, pos: np.ndarray, keep: n
 
 
 def _pavement(terrain, built: BuiltNetwork, b: BuiltEdge, grid: _EdgeGrid, road_col, skirt_col, part_index: int,
-              shoulder_col=None):
-    """Deck, shoulder and verge triangles of one road, plus its pothole cells."""
+              shoulder_col=None, relief_col=None):
+    """Deck, shoulder and verge triangles of one road, plus its pothole cells.
+
+    ``relief_col``, if given, is the colour of a pothole or bump in the lanes at an offset.
+    """
     if shoulder_col is None:
         shoulder_col = _shoulder_colour(road_col, skirt_col)
     spec = b.edge.spec
@@ -395,7 +398,12 @@ def _pavement(terrain, built: BuiltNetwork, b: BuiltEdge, grid: _EdgeGrid, road_
             if not keep[i, j]:
                 continue
             keep[i, j] = False
-            colour = road_col if lane[j] else (shoulder_col if shoulder[j] else skirt_col)
+            if not lane[j]:
+                colour = shoulder_col if shoulder[j] else skirt_col
+            elif relief_col is None:
+                colour = road_col
+            else:
+                colour = relief_col(0.5 * (grid.offsets[j] + grid.offsets[j + 1]))
             relief_parts.append(
                 _relief_cell_vertices(
                     b.surface,
@@ -869,6 +877,8 @@ def build_network_vertices(
     convention: Convention = US,
     marks: bool = True,
     painted: bool = True,
+    trail: Optional[str] = None,
+    snow: Optional[dict] = None,
 ) -> Dict[str, np.ndarray]:
     """All road meshes of a network.
 
@@ -879,6 +889,14 @@ def build_network_vertices(
     z r g b a nx ny nz``; ``structures`` (bridges, tunnels) as ``x y z nx ny nz
     r g b a``.  In ``lines`` and ``marks`` alpha is how worn the paint is, in
     ``edging`` how much of the ground is covered (see :mod:`.paint`).
+
+    ``trail`` (a kind in :mod:`.trails`) makes every road a trail: the deck and
+    shoulder are the ground's own colour, and ``treads`` holds its wheel tracks
+    and worn ground (alpha as in ``edging``) in place of any edging.
+
+    ``snow`` (from :func:`.snow.plan_snow`) puts snow on the roads: ``snow`` holds
+    it, drawn over everything else on them, ``ice`` any ice over that, and the
+    banks of snow beside them are in ``structures``.
     """
     from .roadworks import network_seed
 
@@ -895,11 +913,21 @@ def build_network_vertices(
     grids = {b.edge.id: _EdgeGrid(b) for b in built.edges.values()}
     seed = network_seed(built.network)
     looks = paint.looks(built, seed, unpainted=not painted)
+    treads, snowy, ice = [], [], []
+    relief_col = None
+    if trail is not None:
+        from . import trails
+
+        # Nothing is paved: the road is the ground, and its tracks lie on it.
+        road_col = list(skirt_col)
     for b in built.edges.values():
         grid = grids[b.edge.id]
         look = looks[b.edge.id]
-        shoulder_col = paint.shoulder_colour(look, road_col, skirt_col)
-        deck, skirt, relief = _pavement(terrain, built, b, grid, road_col, skirt_col, index[id(b.surface)], shoulder_col)
+        shoulder_col = skirt_col if trail is not None else paint.shoulder_colour(look, road_col, skirt_col)
+        if trail is not None:
+            relief_col = trails.relief_colour(trail, skirt_col, b.edge.spec)
+        deck, skirt, relief = _pavement(terrain, built, b, grid, road_col, skirt_col, index[id(b.surface)], shoulder_col,
+                                        relief_col)
         corner_deck, corner_skirt = _corners(terrain, built, b, grids, road_col, skirt_col, shoulder_col)
         if town:
             corner_skirt = np.zeros((0, 7))  # the sidewalk takes its place
@@ -909,9 +937,17 @@ def build_network_vertices(
         skirts += [skirt, corner_skirt, nose_skirt]
         reliefs.append(relief)
         lines.append(paint.line_mesh(b, grid, look, seed))
-        if not town:
+        if trail is not None:
+            treads.append(trails.tread_mesh(b, grid, trail, skirt_col, seed))
+        elif not town:
             edging.append(paint.edge_mesh(built, b, grid, look, road_col, skirt_col, seed, terrain,
                                           cuts=_edge_cuts(built, b), limits=_gore_limits(built, b, grid)))
+        if snow is not None and b.edge.id in snow:
+            from .snow import bank_mesh, ice_mesh, snow_mesh
+
+            snowy.append(snow_mesh(b, grid, snow[b.edge.id], seed))
+            ice.append(ice_mesh(b, grid, snow[b.edge.id], seed))
+            structures.append(bank_mesh(b, grid, snow[b.edge.id], seed, terrain))
         for i0, i1 in _runs(grid.span == 1):
             structures += _bridge(terrain, built, b, grid, i0, i1)
         for i0, i1 in _runs(grid.span == 2):
@@ -936,6 +972,9 @@ def build_network_vertices(
         "skirt": flat(skirts, 7),
         "marks": flat(worn, 7),
         "edging": flat(edging, 7),
+        "treads": flat(treads, 7),
+        "snow": flat(snowy, 7),
+        "ice": flat(ice, 7),
         "lines": flat(lines, 7),
         "relief": flat(reliefs, 10),
         "structures": flat(structures, 10),

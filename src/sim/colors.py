@@ -21,6 +21,9 @@ TERRAIN_SNOW_COLOR = (1.0, 1.0, 1.0, 1.0)
 ROAD_ASPHALT_COLOR = (0.34, 0.34, 0.34, 1.0)
 ROAD_CONCRETE_COLOR = (0.5, 0.5, 0.5, 1.0)
 ROAD_GRAVEL_COLOR = (0.5, 0.5, 0.5, 1.0)
+# A trail's wheel tracks (the ground between them is the ground's own colour; see roads/trails.py).
+ROAD_DIRT_TRAIL_COLOR = (0.46, 0.38, 0.29, 1.0)
+ROAD_GRAVEL_TRAIL_COLOR = (0.60, 0.57, 0.52, 1.0)
 
 # Fog colors
 FOG_DEFAULT_COLOR = (0.8, 0.8, 0.8)

@@ -154,7 +154,7 @@ FEATURE_DENSITY = {
     "arterial": (12.0, 6.0, 2.0),
     "highway": (5.0, 3.0, 1.5),
 }
-FEATURE_ROAD_TYPE_SCALE = {"asphalt": 1.0, "concrete": 0.6, "gravel": 1.8}
+FEATURE_ROAD_TYPE_SCALE = {"asphalt": 1.0, "concrete": 0.6, "gravel": 1.8, "dirt_trail": 1.6, "gravel_trail": 1.4}
 FEATURE_WEAR_MIN = 0.12        # roads less worn than this are left clean
 FEATURE_CLEAR_START = 40.0     # m of clean road where the car starts
 POTHOLE_SIZE = (0.25, 0.9)     # m across

@@ -525,6 +525,7 @@ class RenderContext:
         terrain_map = {'grass': 1, 'dirt': 2, 'sand': 2, 'snow': 3}
         self.terrain_mode = terrain_map.get(terrain_type, 0)
 
+        # A trail is the ground itself, with no grain of its own (see roads/trails.py).
         noise_map = {'asphalt': 2.5, 'concrete': 1.5, 'gravel': 3.5}
         self.road_noise = noise_map.get(road_type, 0.0)
 

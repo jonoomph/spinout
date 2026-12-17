@@ -183,6 +183,9 @@ void main() {
 
     // wet-road shine: random roughness per patch, zero when dry
     float wet_mask = smoothstep(0.02, 0.35, clamp(wetness + rain * 0.45, 0.0, 1.0));
+    // Snow lying on a road (the second pattern of a road's ragged layers, on snowy ground) is
+    // dry, rain or not: only a little of the shine.  Where it is thin, ``wetroad.py`` wets it.
+    if (paint_mode == 2 && terrain_mode == 3 && color.a >= 1.5) wet_mask *= 0.15;
 
     // Meshes that carry a normal (potholes, bumps) are lit by their real
     // slope; everything else is treated as flat, up-facing ground.
