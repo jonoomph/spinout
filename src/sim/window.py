@@ -25,6 +25,20 @@ WINDOWED_SHARE = 0.8
 _held = []     # the one Window object, kept for as long as the program runs
 
 
+def open_gl(size: Tuple[int, int]) -> pygame.Surface:
+    """An OpenGL window of ``size``, its pictures shown in step with the screen (v-sync).
+
+    Without it a picture is swapped in while the screen is part way through showing the last,
+    and the top of the screen shows one and the bottom the other: a tear across anything
+    moving.  Where v-sync cannot be had (some drivers refuse it), the window is opened without.
+    """
+    flags = pygame.OPENGL | pygame.DOUBLEBUF
+    try:
+        return pygame.display.set_mode(size, flags, vsync=1)
+    except pygame.error:
+        return pygame.display.set_mode(size, flags)
+
+
 def prefer_native_display() -> None:
     """Under Wayland, open windows natively rather than through XWayland.
 

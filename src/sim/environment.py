@@ -2049,9 +2049,7 @@ class Environment:
             # Asked for by name: left to itself a Wayland window gets 16 bits of
             # depth, too coarse to place a car on the ground a street away.
             pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, 24)
-            surface = pygame.display.set_mode(
-                (self.width, self.height), pygame.OPENGL | pygame.DOUBLEBUF
-            )
+            surface = window.open_gl((self.width, self.height))
             _GL_WINDOW = (surface, surface.get_flags())
             # Bind moderngl to the new GL context (works for GLX and EGL).
             moderngl.init_context()

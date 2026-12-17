@@ -27,7 +27,7 @@ from src.sim.environment import Environment
 from src.sim.traffic.render import (
     INSTANCE_FLOATS, WHEEL_ROWS, ActorMesh, ActorRenderer, mesh_of, pose_rows,
 )
-from src.sim.traffic.sim import CYCLIST, Model, person_model, stride_rate, vehicle_model
+from src.sim.traffic.sim import CYCLIST, Model, board_model, person_model, stride_rate, vehicle_model
 from src.sim.utils import compute_mvp
 
 
@@ -38,7 +38,8 @@ class SplashConfig:
       min_duration: the least it is shown [s], so the car has arrived and settled
       fade_out: how long it takes to go dark once it is time to start [s]
       wait_for_key: once the world is ready, stay until a key or button is pressed
-      people, cyclists: how many different figures are made to draw the crowd from
+      people, cyclists, boards: how many different figures are made to draw the crowd from (boards:
+        people on scooters, electric scooters, skateboards and one-wheels)
       busy: people entering per second, on average
       animals: how many different animals are made to draw from
       animal_every: seconds between animals, on average (the first comes early)
@@ -50,6 +51,7 @@ class SplashConfig:
     wait_for_key: bool = True
     people: int = 14
     cyclists: int = 5
+    boards: int = 4
     busy: float = 0.9
     animals: int = 5
     animal_every: float = 3.5
@@ -229,6 +231,8 @@ class Passer:
     second: tuple
     cyclist: bool
     sway: float
+    loops: tuple = ()           # on a board: metres in a push and in a ride (its loops go by distance)
+    pushes: bool = False        # on a board it pushes along (a kick scooter, a skateboard)
 
 
 class Crowd:
@@ -260,7 +264,17 @@ class Crowd:
         # Bicycles keep to the camera's side of the strip, people on foot nearer the car.
         z = float(rng.uniform(WALK_Z[0], WALK_Z[0] + 0.9) if cyclist else rng.uniform(WALK_Z[0] + 1.1, WALK_Z[1]))
         clothes = random_person_spec(int(rng.integers(1 << 30)))
-        if cyclist:
+        loops = ()
+        if model.kind == "board":
+            from src.sim.actors.boards import POWERED, loop_length
+
+            spec = model.spec
+            speed = spec.cruise * float(rng.uniform(0.9, 1.1))
+            loops = (loop_length(spec, "kick"), loop_length(spec, "ride"))
+            gait = 2 if spec.kind in POWERED else int(rng.choice([1, 2]))
+            rate = 0.0
+            paint, second = spec.paint, clothes.top
+        elif cyclist:
             speed = float(rng.uniform(3.2, 6.0))
             gait, rate = 0, 0.0
             paint, second = _paint(rng, CAR_PAINTS)[1], clothes.top
@@ -278,7 +292,8 @@ class Crowd:
             if abs(other.z - z) < 0.55 and other.x - x < 1.2 + (speed - other.speed) * 3.0:
                 return
         self.passers.append(Passer(k, x, z, speed, gait, float(rng.random()), rate, tuple(paint), tuple(second),
-                                   cyclist, float(rng.uniform(0.0, 6.28))))
+                                   cyclist, float(rng.uniform(0.0, 6.28)), loops,
+                                   bool(loops) and model.spec.kind not in ("e_scooter", "onewheel")))
 
     def step(self, dt: float) -> None:
         self.time += dt
@@ -290,6 +305,15 @@ class Crowd:
             self.wait = float(self.rng.uniform(0.15, 0.6) if close else self.rng.exponential(1.0 / self.busy) + 0.3)
         for p in self.passers:
             p.x += p.speed * dt
+            if p.loops:
+                # On a board, through its loop by the distance gone; at the end of each, someone
+                # who pushes chooses the next: another push, or a glide.
+                p.travelled += p.speed * dt / p.loops[0 if p.gait == 1 else 1]
+                if p.travelled >= 1.0:
+                    p.travelled -= 1.0
+                    if p.pushes:
+                        p.gait = 1 if self.rng.random() < 0.45 else 2
+                continue
             p.travelled += p.speed * dt * (1.0 if p.cyclist else p.rate)
         self.passers = [p for p in self.passers if p.x < self.edge + 2.5]
 
@@ -447,6 +471,10 @@ class Showroom:
         self.crowd_models += [vehicle_model(int(rng.integers(1 << 30)), "bicycle") for _ in range(config.cyclists)]
         for model in self.crowd_models[config.people:]:
             model.klass = CYCLIST
+        from src.sim.actors.boards import BOARD_KINDS
+
+        self.crowd_models += [board_model(int(rng.integers(1 << 30)), str(rng.choice(BOARD_KINDS)))
+                              for _ in range(config.boards)]
         self.crowd = Crowd(self.crowd_models, rng, config.busy, self.edge)
         from src.sim.actors.animals import random_animal_spec
 
@@ -608,9 +636,10 @@ def open_window(size: Optional[Tuple[int, int]] = None):
         size = (info.current_w, info.current_h)
     # The game draws in this window too, and needs the depth to place things far off.
     pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, 24)
-    surface = pygame.display.set_mode(size, pygame.OPENGL | pygame.DOUBLEBUF)
-    moderngl.init_context()
     from src.sim import window
+
+    surface = window.open_gl(size)
+    moderngl.init_context()
 
     window.apply()      # fullscreen over the panels, unless F11 has asked for a window
     # The environment keeps a window it knows to be OpenGL rather than opening another.
