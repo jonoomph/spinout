@@ -155,7 +155,8 @@ def test_rain_shortens_how_far_anything_is_seen_and_a_lamp_carries_further():
     assert signs.can_see(sign, 0.0)                              # mist is not enough to hide it
     env.precipitation, env.precipitation_strength = "rain", 1.0
     assert not signs.can_see(sign, 0.0)                          # a downpour is
-    assert 90.0 < sight_in(env, 160.0) < 100.0 < sight_in(env, 160.0, lit=True) < 160.0
+    assert 90.0 < sight_in(env, 160.0) < 100.0
+    assert sight_in(env, 160.0, lit=True) == 160.0               # (a lit lamp is plain at 155 m in it)
     env.precipitation_strength = 0.25
     assert sight_in(env, 160.0) > 140.0
 

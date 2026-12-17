@@ -63,8 +63,10 @@ class FairPlay:
 
 #: How far off things are lost in rain or mist, as a share of 1 / the fog's density (what is left
 #: of a thing is ``exp(-(density * metres) ** 2)``, see ``render.py``): 0.3 of a person, a car or a
-#: sign, which are dull; a lamp that is lit still shows with 0.06.
-DULL_FADES, LAMP_FADES = 1.1, 1.7
+#: sign, which are dull (a stop sign in the long-range picture is a faint shape there, and nothing
+#: a quarter further on).  A traffic light's lit lamp is drawn to carry: it is plain at 155 m in the
+#: worst downpour, so no weather there is hides one within reach.
+DULL_FADES, LAMP_FADES = 1.1, 1.9
 
 
 def sight_in(env, reach: float, lit: bool = False) -> float:
