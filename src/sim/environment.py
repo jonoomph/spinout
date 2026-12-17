@@ -24,7 +24,7 @@ from itertools import product
 import numpy as np
 
 from .glare import SunGlare
-from .physics import Terrain, Car, _cross3
+from .physics import Terrain, Car
 from .roads.plan import (
     DRIVE_LINE_HEIGHT,
     DRIVE_LINE_STEP,
@@ -351,22 +351,24 @@ class Environment:
     def _compute_state(self, prev_velocity: np.ndarray) -> VehicleState:
         if self.car is None:
             return VehicleState()
-        vel = self.car.body.vel.copy()
-        pos = self.car.body.pos.copy()
+        # In plain numbers, as in ``physics.py``: this is worked out three times a step.
+        body = self.car.body
         dt = max(self.dt, 1e-6)
-        accel = (vel - prev_velocity) / dt
-        fwd = self.car.body.rot.rotate(np.array([0, 0, 1]))
-        right = self.car.body.rot.rotate(np.array([1, 0, 0]))
-        speed = float(np.linalg.norm(vel))
-        v_ego = float(np.dot(vel, fwd))
-        lat_vel_right = float(np.dot(vel, right))
-        lat_acc_right = float(np.dot(accel, right))
-        long_acc = float(np.dot(accel, fwd))
-        roll_axis = self.car.body.rot.rotate(np.array([0, 1, 0]))
-        roll = float(math.atan2(roll_axis[0], roll_axis[1]))
+        vx, vy, vz = vel = body.vel.tolist()
+        ax, ay, az = [(now - before) / dt for now, before in zip(vel, prev_velocity.tolist())]
+        fx, fy, fz = body.rot.rotate3(0, 0, 1)
+        rx, ry, rz = body.rot.rotate3(1, 0, 0)
+        ux, uy, uz = body.rot.rotate3(0, 1, 0)
+        speed = math.sqrt(vx * vx + vy * vy + vz * vz)
+        v_ego = vx * fx + vy * fy + vz * fz
+        lat_vel_right = vx * rx + vy * ry + vz * rz
+        lat_acc_right = ax * rx + ay * ry + az * rz
+        long_acc = ax * fx + ay * fy + az * fz
+        roll = math.atan2(ux, uy)
         roll_lat = 9.81 * math.sin(roll)
-        yaw = float(math.atan2(fwd[0], fwd[2]))
-        yaw_rate = float(np.dot(self.car.body.angvel, np.array([0.0, 1.0, 0.0])))
+        yaw = math.atan2(fx, fz)
+        wx, wy, wz = body.angvel.tolist()
+        yaw_rate = wy
 
         # Keep all intermediate blending in the "right-hand" frame so the
         # existing heuristics continue to behave the same.  Afterwards convert
@@ -382,16 +384,17 @@ class Environment:
         # Raw device readings.  The rates are taken from how the body's own
         # axes are moving, so they mean the same whatever the handedness of
         # the world's coordinates.
-        up = roll_axis
-        specific = accel - np.array([0.0, -9.81, 0.0])
-        spin = self.car.body.angvel
-        fwd_rate, right_rate = _cross3(spin, fwd), _cross3(spin, right)
+        ay -= -9.81                         # what an accelerometer feels: standing still, gravity held off
+        fwd_rate = (wy * fz - wz * fy, wz * fx - wx * fz, wx * fy - wy * fx)
+        right_rate = (wy * rz - wz * ry, wz * rx - wx * rz, wx * ry - wy * rx)
         fronts = [w.steer_angle for w in self.car.wheels if w.is_front]
         return VehicleState(
-            accelerometer=(float(np.dot(specific, fwd)), float(np.dot(specific, right)), -float(np.dot(specific, up))),
-            gyroscope=(-float(np.dot(right_rate, up)), float(np.dot(fwd_rate, up)), float(np.dot(fwd_rate, right))),
+            accelerometer=(ax * fx + ay * fy + az * fz, ax * rx + ay * ry + az * rz, -(ax * ux + ay * uy + az * uz)),
+            gyroscope=(-(right_rate[0] * ux + right_rate[1] * uy + right_rate[2] * uz),
+                       fwd_rate[0] * ux + fwd_rate[1] * uy + fwd_rate[2] * uz,
+                       fwd_rate[0] * rx + fwd_rate[1] * ry + fwd_rate[2] * rz),
             # The wheels' own angle is positive to the right.
-            steering_angle=-float(np.mean(fronts)) if fronts else 0.0,
+            steering_angle=-(sum(fronts) / len(fronts)) if fronts else 0.0,
             speed=speed,
             v_ego=v_ego,
             lat_velocity=lat_vel,
@@ -401,9 +404,9 @@ class Environment:
             roll_lataccel=roll_lat,
             yaw=yaw,
             yaw_rate=yaw_rate,
-            pitch=float(math.asin(max(-1.0, min(1.0, float(fwd[1]))))),
-            position=(float(pos[0]), float(pos[1]), float(pos[2])),
-            velocity=(float(vel[0]), float(vel[1]), float(vel[2])),
+            pitch=math.asin(max(-1.0, min(1.0, fy))),
+            position=tuple(body.pos.tolist()),
+            velocity=(vx, vy, vz),
         )
 
     def _build_snapshot(
@@ -2395,7 +2398,8 @@ class Environment:
         try:
             target.use()
             view.set_view_size(width, height, fov_y)
-            self._draw_scene(position, forward, right, up, 0.0, size=(width, height), fov_deg=fov_y, onboard=onboard)
+            with view.weather_for("car" if onboard else "outside", self.time):
+                self._draw_scene(position, forward, right, up, 0.0, size=(width, height), fov_deg=fov_y, onboard=onboard)
             data = target.read(components=3, alignment=1)
         finally:
             view.width, view.height, view.projection = keep[0], keep[1], keep[2]
@@ -2514,12 +2518,9 @@ class Environment:
             self.time,
             following=speed_following,
         )
-        telemetry_before = self._build_snapshot(
-            self._prev_velocity,
-            preview_hz=controller_preview,
-        )
 
         applied_cmd = manual_cmd
+        needs_update = False
         if following:
             period = self._controller_period or self.dt
             self._controller_timer += self.dt
@@ -2527,7 +2528,15 @@ class Environment:
                 self._controller_last_command is None
                 or self._controller_timer >= max(period - 1e-9, 0.0)
             )
+        if not needs_update:
+            # Nobody is to look at the plan ahead this step: only find the car on it.
+            self._planner.locate(self.car.body.pos, state_now.speed, controller_preview)
+        if following:
             if needs_update:
+                telemetry_before = self._build_snapshot(
+                    self._prev_velocity,
+                    preview_hz=controller_preview,
+                )
                 applied_cmd = (
                     self._controller
                     .step(telemetry_before, manual_cmd)

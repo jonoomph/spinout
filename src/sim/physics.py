@@ -12,8 +12,10 @@ BRAKE_MAX = 32
 
 
 # The physics runs 300 times a second on vectors of three numbers, where
-# numpy's general routines spend nearly all their time on bookkeeping.  These
-# do the same arithmetic, in the same order, directly.
+# numpy's general routines spend nearly all their time on bookkeeping.  So the
+# wheel and body updates are written out in plain floats.  They do the same
+# arithmetic in the same order as the vector form, so a drive comes out the
+# same to the last bit: keep the order of the terms when changing them.
 
 def _cross3(a, b):
     """``np.cross`` of two 3-vectors."""
@@ -48,31 +50,34 @@ class Quaternion:
         return self.arr[3]
 
     def multiply(self, other):
-        a = self.arr
-        b = other.arr
-        w = a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3]
-        x = a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2]
-        y = a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1]
-        z = a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0]
+        a0, a1, a2, a3 = self.arr.tolist()
+        b0, b1, b2, b3 = other.arr.tolist()
+        w = a0 * b0 - a1 * b1 - a2 * b2 - a3 * b3
+        x = a0 * b1 + a1 * b0 + a2 * b3 - a3 * b2
+        y = a0 * b2 - a1 * b3 + a2 * b0 + a3 * b1
+        z = a0 * b3 + a1 * b2 - a2 * b1 + a3 * b0
         return Quaternion(w, x, y, z)
 
     def conjugate(self):
         return Quaternion(self.w, -self.x, -self.y, -self.z)
 
     def rotate(self, v):
+        return np.array(self.rotate3(*(v.tolist() if isinstance(v, np.ndarray) else v)))
+
+    def rotate3(self, v0, v1, v2):
+        """:meth:`rotate` for three plain numbers, as a tuple of three."""
         # q * (0, v) * conjugate(q), written out term by term.
         a0, a1, a2, a3 = self.arr.tolist()
-        v0, v1, v2 = v.tolist() if isinstance(v, np.ndarray) else v
         w = -a1 * v0 - a2 * v1 - a3 * v2
         x = a0 * v0 + a2 * v2 - a3 * v1
         y = a0 * v1 - a1 * v2 + a3 * v0
         z = a0 * v2 + a1 * v1 - a2 * v0
         c1, c2, c3 = -a1, -a2, -a3
-        return np.array([
+        return (
             w * c1 + x * a0 + y * c3 - z * c2,
             w * c2 - x * c3 + y * a0 + z * c1,
             w * c3 + x * c2 - y * c1 + z * a0,
-        ])
+        )
 
     def from_axis_angle(self, axis, angle):
         s = math.sin(angle / 2)
@@ -103,11 +108,19 @@ class RigidBody:
         self.torque += torque
 
     def update(self, dt):
-        accel = self.force / self.mass
-        self.vel += accel * dt
-        self.pos += self.vel * dt
+        fx, fy, fz = self.force.tolist()
+        tx, ty, tz = self.torque.tolist()
+        vx, vy, vz = self.vel.tolist()
+        px, py, pz = self.pos.tolist()
+        ox, oy, oz = self.angvel.tolist()
+        mass = self.mass
+        vx += fx / mass * dt
+        vy += fy / mass * dt
+        vz += fz / mass * dt
+        self.vel[:] = (vx, vy, vz)
+        self.pos[:] = (px + vx * dt, py + vy * dt, pz + vz * dt)
         # Compute world-space inertia tensor
-        w, x, y, z = self.rot.arr
+        w, x, y, z = self.rot.arr.tolist()
         R = np.array(
             [
                 [1 - 2 * (y**2 + z**2), 2 * (x * y - z * w), 2 * (x * z + y * w)],
@@ -115,18 +128,21 @@ class RigidBody:
                 [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x**2 + y**2)],
             ]
         )
-        I_body = np.diag(self.inertia)
-        I_world = R @ I_body @ R.T
-        angaccel = np.linalg.solve(
-            I_world, self.torque - _cross3(self.angvel, I_world @ self.angvel)
-        )
-        self.angvel += angaccel * dt
-        angvel_mag = _norm3(self.angvel)
+        I_world = (R * self.inertia) @ R.T
+        hx, hy, hz = (I_world @ self.angvel).tolist()
+        ax, ay, az = np.linalg.solve(
+            I_world,
+            np.array([tx - (oy * hz - oz * hy), ty - (oz * hx - ox * hz), tz - (ox * hy - oy * hx)]),
+        ).tolist()
+        ox += ax * dt
+        oy += ay * dt
+        oz += az * dt
+        self.angvel[:] = (ox, oy, oz)
+        angvel_mag = math.sqrt(ox * ox + oy * oy + oz * oz)
         if angvel_mag > 0:
-            angle = angvel_mag * dt
-            axis = self.angvel / angvel_mag
-            dq = Quaternion()
-            dq.from_axis_angle(axis, angle)
+            half = angvel_mag * dt / 2
+            sn = math.sin(half)
+            dq = Quaternion(math.cos(half), ox / angvel_mag * sn, oy / angvel_mag * sn, oz / angvel_mag * sn)
             self.rot = dq.multiply(self.rot)
             self.rot.normalize()
         self.force[:] = 0
@@ -309,18 +325,20 @@ class Terrain:
         self.road_design = None
 
     def _height_from_grid(self, x, z):
+        x, z = float(x), float(z)
         if x < 0 or x > self.width or z < 0 or z > self.height:
             return float("-inf")
-        ix = min(max(int(x / self.cell_size_x), 0), self.res_x - 2)
-        iz = min(max(int(z / self.cell_size_z), 0), self.res_z - 2)
-        fx = (x - ix * self.cell_size_x) / self.cell_size_x
-        fz = (z - iz * self.cell_size_z) / self.cell_size_z
-        h00 = self.heights[ix, iz]
-        h10 = self.heights[ix + 1, iz]
-        h01 = self.heights[ix, iz + 1]
-        h11 = self.heights[ix + 1, iz + 1]
-        h0 = h00 * (1 - fx) + h10 * fx
-        h1 = h01 * (1 - fx) + h11 * fx
+        cell_x, cell_z = self.cell_size_x, self.cell_size_z
+        ix, iz = int(x / cell_x), int(z / cell_z)
+        if ix > self.res_x - 2:
+            ix = self.res_x - 2
+        if iz > self.res_z - 2:
+            iz = self.res_z - 2
+        fx = (x - ix * cell_x) / cell_x
+        fz = (z - iz * cell_z) / cell_z
+        at = self.heights.item
+        h0 = at(ix, iz) * (1 - fx) + at(ix + 1, iz) * fx
+        h1 = at(ix, iz + 1) * (1 - fx) + at(ix + 1, iz + 1) * fx
         return h0 * (1 - fz) + h1 * fz
 
     def get_height(self, x, z, include_roads: bool = True, include_features: bool = True, y=None):
@@ -368,41 +386,46 @@ class Terrain:
     NORMAL_REUSE = 0.04     # m: a slope measured over 0.2 m is reused this close by
 
     def get_normal(self, x, z, y=None):
+        return np.array(self.normal_at(x, z, y))
+
+    def normal_at(self, x, z, y=None):
+        """:meth:`get_normal` as a tuple of three numbers."""
         dx = 0.1
         if x < dx or x > self.width - dx or z < dx or z > self.height - dx:
-            return np.array([0.0, 1.0, 0.0])
+            return 0.0, 1.0, 0.0
         # A wheel moves a few centimetres between steps, and the slope is measured over 20: the
         # one just measured near here (at the same level) serves again.  Four lookups saved of five.
         recent = self.__dict__.setdefault("_normals", [])
+        reuse = self.NORMAL_REUSE
         for px, pz, py, n in recent:
-            if abs(px - x) < self.NORMAL_REUSE and abs(pz - z) < self.NORMAL_REUSE and \
+            if abs(px - x) < reuse and abs(pz - z) < reuse and \
                     (y is None) == (py is None) and (y is None or abs(py - y) < 0.3):
-                return n.copy()
+                return n
         n = self._measure_normal(x, z, y, dx)
         recent.insert(0, (x, z, y, n))
         del recent[8:]
-        return n.copy()
+        return n
 
     def _measure_normal(self, x, z, y, dx):
         # The slope of the road itself: a pothole changes how far a wheel
         # drops, not which way the road pushes back.
         dyx = self.get_height(x + dx, z, True, False, y) - self.get_height(x - dx, z, True, False, y)
         dyz = self.get_height(x, z + dx, True, False, y) - self.get_height(x, z - dx, True, False, y)
-        normal = np.array([-dyx / (2 * dx), 1, -dyz / (2 * dx)])
-        norm = _norm3(normal)
+        nx, nz = -dyx / (2 * dx), -dyz / (2 * dx)
+        norm = math.sqrt(nx * nx + 1.0 + nz * nz)
         if norm == 0 or not math.isfinite(norm):
-            return np.array([0.0, 1.0, 0.0])
-        return normal / norm
+            return 0.0, 1.0, 0.0
+        return nx / norm, 1.0 / norm, nz / norm
 
     def get_friction(self, x, z):
         if x < 0 or x > self.width or z < 0 or z > self.height:
             return self.base_friction
         ix = min(max(int(x / self.cell_size_x), 0), self.res_x - 1)
         iz = min(max(int(z / self.cell_size_z), 0), self.res_z - 1)
-        road_mu = self.road_friction[ix, iz]
+        road_mu = self.road_friction.item(ix, iz)
         if road_mu > 0:
             return float(road_mu)
-        return float(self.surface_friction[ix, iz])
+        return float(self.surface_friction.item(ix, iz))
 
 
 class Car:
@@ -732,20 +755,28 @@ class Car:
             self.wheels.append(w)
 
     def _apply_gravity_drag(self):
-        gravity = np.array([0.0, -9.81, 0.0]) * self.body.mass
-        self.body.apply_force(gravity, self.body.pos)
-        rel_vel = self.body.vel - self.wind_velocity
-        rel_speed = _norm3(rel_vel)
+        # All of it acts at the centre of gravity, so none of it turns the car.
+        body = self.body
+        mass = body.mass
+        vx, vy, vz = body.vel.tolist()
+        wx, wy, wz = self.wind_velocity.tolist()
+        fx, fy, fz = body.force.tolist()
+        fy += -9.81 * mass
+        rx, ry, rz = vx - wx, vy - wy, vz - wz
+        rel_speed = math.sqrt(rx * rx + ry * ry + rz * rz)
         if rel_speed > 1e-6:
             drag_mag = 0.5 * AIR_DENSITY * self.drag_coeff * self.frontal_area * rel_speed**2
-            drag = -drag_mag * (rel_vel / rel_speed)
-            self.body.apply_force(drag, self.body.pos)
+            fx += -drag_mag * (rx / rel_speed)
+            fy += -drag_mag * (ry / rel_speed)
+            fz += -drag_mag * (rz / rel_speed)
 
-        ground_speed = _norm3(self.body.vel)
+        ground_speed = math.sqrt(vx * vx + vy * vy + vz * vz)
         if ground_speed > 1e-6:
-            rr_mag = self.body.mass * 9.81 * (self.c_rr0 + self.rr_k_v * ground_speed)
-            rr = -rr_mag * (self.body.vel / ground_speed)
-            self.body.apply_force(rr, self.body.pos)
+            rr_mag = mass * 9.81 * (self.c_rr0 + self.rr_k_v * ground_speed)
+            fx += -rr_mag * (vx / ground_speed)
+            fy += -rr_mag * (vy / ground_speed)
+            fz += -rr_mag * (vz / ground_speed)
+        body.force[:] = (fx, fy, fz)
 
     def _surface_mark_color(self, friction):
         base = np.array(getattr(self.terrain, "color", [0.12, 0.1, 0.08])[:3], dtype=float)
@@ -756,22 +787,24 @@ class Car:
         dark = np.clip(base * 0.45, 0.02, 0.4)
         return dark.tolist()
 
-    def _update_wheel(self, index, wheel, dt, g_front, g_rear):
-        pos = self.body.pos + self.body.rot.rotate(wheel.rel_pos)
-        if (
-            pos[0] < 0
-            or pos[0] > self.terrain.width
-            or pos[2] < 0
-            or pos[2] > self.terrain.height
-        ):
+    def _update_wheel(self, index, wheel, dt, g_front, g_rear, load):
+        """One wheel's part in the step; adds its force and torque to ``load``.
+
+        ``load`` is ``[fx, fy, fz, tx, ty, tz]``; ``g_front`` and ``g_rear``
+        are the weight a front and a rear wheel carries at rest (negative, down).
+        """
+        body = self.body
+        bx, by, bz = body.pos.tolist()
+        ox, oy, oz = body.rot.rotate3(*wheel.rel_pos.tolist())
+        px, py, pz = bx + ox, by + oy, bz + oz
+        terrain = self.terrain
+        if px < 0 or px > terrain.width or pz < 0 or pz > terrain.height:
             wheel.is_grounded = False
             wheel.compression = 0.0
             return 0
-        vel = self.body.vel
-        ground_h = self.terrain.get_contact_height(
-            pos[0], pos[2], vel[0], vel[2], wheel.radius, pos[1]
-        )
-        raw_comp = ground_h + wheel.radius - pos[1]
+        vx, vy, vz = body.vel.tolist()
+        ground_h = terrain.get_contact_height(px, pz, vx, vz, wheel.radius, py)
+        raw_comp = ground_h + wheel.radius - py
         wheel.is_grounded = raw_comp > 0 and not self.is_upside_down
         compression = (
             min(max(0.0, raw_comp), wheel.suspension_travel)
@@ -783,38 +816,51 @@ class Car:
         if not wheel.is_grounded:
             wheel.bottomed = False
             return 0
-        rel_pos = pos - self.body.pos
-        vel_at = self.body.vel + _cross3(self.body.angvel, rel_pos)
+        # The contact from the centre of gravity, and its speed over the ground.
+        rx, ry, rz = px - bx, py - by, pz - bz
+        wx, wy, wz = body.angvel.tolist()
+        cvx = vx + (wy * rz - wz * ry)
+        cvy = vy + (wz * rx - wx * rz)
+        cvz = vz + (wx * ry - wy * rx)
         bump = 0.0
         if wheel.bottomed:
             bump = wheel.spring_k * 50 * (raw_comp - wheel.suspension_travel)
         elif compression > wheel.suspension_travel * 0.9:
             bump = wheel.spring_k * 10 * (compression - wheel.suspension_travel * 0.9)
         spring_f = wheel.spring_k * compression + bump
-        damper_f = -wheel.damper_k * vel_at[1]
+        damper_f = -wheel.damper_k * cvy
         normal_f = max(0, spring_f + damper_f)
         if normal_f == 0:
             return 1
-        normal = self.terrain.get_normal(pos[0], pos[2], pos[1])
-        self.body.apply_force(normal * normal_f, pos)
-        load = normal_f
-        contact_vel = vel_at - normal * np.dot(vel_at, normal)
+        nx, ny, nz = terrain.normal_at(px, pz, py)
+        fx, fy, fz = nx * normal_f, ny * normal_f, nz * normal_f
+        load[0] += fx
+        load[1] += fy
+        load[2] += fz
+        load[3] += ry * fz - rz * fy
+        load[4] += rz * fx - rx * fz
+        load[5] += rx * fy - ry * fx
+        along = cvx * nx + cvy * ny + cvz * nz
+        cvx, cvy, cvz = cvx - nx * along, cvy - ny * along, cvz - nz * along
         if wheel.is_front:
-            speed = _norm3(self.body.vel)
+            speed = math.sqrt(vx * vx + vy * vy + vz * vz)
             steer_limit = self.max_steer_angle / (1 + speed / self.speed_steer_scale)
             target = -self.steer * steer_limit
             wheel.target_steer = min(max(target, -steer_limit), steer_limit)
             wheel.steer_angle += (wheel.target_steer - wheel.steer_angle) * self.steering_rate * dt
         else:
             wheel.steer_angle = 0
-        local_fwd = (math.sin(wheel.steer_angle), 0.0, math.cos(wheel.steer_angle))
-        wheel_fwd = self.body.rot.rotate(local_fwd)
-        forward = wheel_fwd - normal * np.dot(wheel_fwd, normal)
-        forward /= _norm3(forward) or 1
-        right = _cross3(normal, forward)
-        right /= _norm3(right) or 1
-        long_v = np.dot(contact_vel, forward)
-        lat_v = np.dot(contact_vel, right)
+        # The way the wheel points, and to its right, along the ground.
+        hx, hy, hz = body.rot.rotate3(math.sin(wheel.steer_angle), 0.0, math.cos(wheel.steer_angle))
+        along = hx * nx + hy * ny + hz * nz
+        hx, hy, hz = hx - nx * along, hy - ny * along, hz - nz * along
+        size = math.sqrt(hx * hx + hy * hy + hz * hz) or 1
+        hx, hy, hz = hx / size, hy / size, hz / size
+        sx, sy, sz = ny * hz - nz * hy, nz * hx - nx * hz, nx * hy - ny * hx
+        size = math.sqrt(sx * sx + sy * sy + sz * sz) or 1
+        sx, sy, sz = sx / size, sy / size, sz / size
+        long_v = cvx * hx + cvy * hy + cvz * hz
+        lat_v = cvx * sx + cvy * sy + cvz * sz
         alpha = math.atan2(lat_v, abs(long_v) + 0.1)
         slip = (wheel.ang_vel * wheel.radius - long_v) / (abs(long_v) + 0.1)
         # Braked wheels lock for good once the car has all but stopped.  A
@@ -822,18 +868,18 @@ class Car:
         # roll on down to a crawl, so a gentle stop ends gently.
         lock_speed = 0.03 + 0.27 * min(1.0, self.brake / 0.25) if self.brake > 0 else 0.0
         is_static = self.brake > 0 and abs(long_v) < lock_speed and abs(wheel.ang_vel) < 0.1
-        base_mu = self.terrain.get_friction(pos[0], pos[2])
+        base_mu = terrain.get_friction(px, pz)
         mu = (1.4 if is_static else 1.2) * base_mu
         width_factor = wheel.width / 0.2
-        max_fric = mu * load * width_factor
+        max_fric = mu * normal_f * width_factor
         long_f = max_fric * math.tanh(self.long_stiffness * slip)
         lat_stiff = self.lat_stiffness * (self.front_lat_scale if wheel.is_front else 1.0)
         lat_f = -max_fric * math.tanh(lat_stiff * alpha)
-        gravity_pw = g_front if wheel.is_front else g_rear
         if is_static:
-            proj_g = gravity_pw - np.dot(gravity_pw, normal) * normal
-            required_long = -np.dot(proj_g, forward)
-            long_f += required_long
+            # Held by the brake: the tyre carries its share of the car's weight down the slope.
+            weight = g_front if wheel.is_front else g_rear
+            along = 0.0 * nx + weight * ny + 0.0 * nz
+            long_f += -((0.0 - along * nx) * hx + (weight - along * ny) * hy + (0.0 - along * nz) * hz)
         total_f = math.hypot(long_f, lat_f)
         if total_f > max_fric > 0:
             scale = max_fric / total_f
@@ -852,8 +898,13 @@ class Car:
         else:
             wheel.slip_ratio = min(slip_index, 1.0)
         slip_strength = wheel.slip_ratio
-        tire_f = forward * long_f + right * lat_f
-        self.body.apply_force(tire_f, pos)
+        fx, fy, fz = hx * long_f + sx * lat_f, hy * long_f + sy * lat_f, hz * long_f + sz * lat_f
+        load[0] += fx
+        load[1] += fy
+        load[2] += fz
+        load[3] += ry * fz - rz * fy
+        load[4] += rz * fx - rx * fz
+        load[5] += rx * fy - ry * fx
         drive_t = (
             self.drive_torque_per_wheel
             if wheel.is_driven and wheel.is_grounded
@@ -901,9 +952,9 @@ class Car:
                 event_kind = "slide"
 
         if wheel.is_grounded and event_kind is not None:
-            contact = np.array([pos[0], ground_h + 0.02, pos[2]], dtype=float)
+            contact = np.array([px, ground_h + 0.02, pz], dtype=float)
             norm_load = self.body.mass * 9.81 / 4.0
-            load_scale = min(1.5, load / (norm_load + 1e-6)) if norm_load > 0 else 1.0
+            load_scale = min(1.5, normal_f / (norm_load + 1e-6)) if norm_load > 0 else 1.0
             slip_excess = max(0.0, slip_strength - slip_trigger)
             norm_excess = slip_excess / (1.0 - slip_trigger + 1e-6)
             mark_intensity = float(
@@ -912,15 +963,15 @@ class Car:
             event = {
                 "index": index,
                 "position": contact,
-                "right": right.copy(),
-                "forward": forward.copy(),
+                "right": np.array([sx, sy, sz]),
+                "forward": np.array([hx, hy, hz]),
                 "width": float(wheel.width),
                 "intensity": mark_intensity,
                 "kind": event_kind,
                 "slip": float(slip),
                 "lat_slip": float(alpha),
                 "long_v": float(long_v),
-                "load": float(load),
+                "load": float(normal_f),
                 "mu": float(base_mu),
                 "base_color": self._surface_mark_color(base_mu),
                 "driven": wheel.is_driven,
@@ -973,28 +1024,18 @@ class Car:
     def update(self, dt):
         self._apply_gravity_drag()
         self._update_powertrain()
-        car_up = self.body.rot.rotate((0.0, 1.0, 0.0))
-        self.is_upside_down = car_up[1] < -0.7
-        g_front = (
-            np.array([0.0, -9.81, 0.0])
-            * self.body.mass
-            * self.weight_distribution["front"]
-            / 100
-            / 2
-        )
-        g_rear = (
-            np.array([0.0, -9.81, 0.0])
-            * self.body.mass
-            * self.weight_distribution["rear"]
-            / 100
-            / 2
-        )
+        self.is_upside_down = self.body.rot.rotate3(0.0, 1.0, 0.0)[1] < -0.7
+        g_front = -9.81 * self.body.mass * self.weight_distribution["front"] / 100 / 2
+        g_rear = -9.81 * self.body.mass * self.weight_distribution["rear"] / 100 / 2
+        load = self.body.force.tolist() + self.body.torque.tolist()
         grounded = 0
         self.slip_events = []
         bottomed = False
         for i, w in enumerate(self.wheels):
-            grounded += self._update_wheel(i, w, dt, g_front, g_rear)
+            grounded += self._update_wheel(i, w, dt, g_front, g_rear, load)
             bottomed = bottomed or w.bottomed
+        self.body.force[:] = load[:3]
+        self.body.torque[:] = load[3:]
         if self.is_upside_down or grounded < 2 or bottomed:
             self._handle_collisions()
         self.body.update(dt)

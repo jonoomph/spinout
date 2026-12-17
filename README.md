@@ -103,6 +103,8 @@ Record expert drives to train on:
 
 ```bash
 python -m tools.record_drive --world town --seconds 60 --out debug/drive --radar --lidar
+python -m tools.record_many --seeds 0-199 --out debug/drives          # many whole routes at once
+python -m tools.record_many --seeds 0-9 --out debug/drives --check    # the same again, to the pixel?
 ```
 
 Score the driving on the scenario levels:

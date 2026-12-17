@@ -209,28 +209,39 @@ class PlannerPreviewer:
 
     # ------------------------------------------------------------------
 
+    def locate(
+        self,
+        position: Sequence[float],
+        speed: float,
+        preview_hz: float | None = None,
+    ) -> float | None:
+        """Find the car's station on the driving line, as :meth:`preview` does first.
+
+        Each look starts from the last one, so a step that has no use for the
+        preview itself still has to do this much for the next to come out the same.
+        """
+        hz = max(preview_hz or self.config.preview_hz, 1e-3)
+        if self.positions.shape[0] < 2 or int(round(self.config.horizon_seconds * hz)) <= 0:
+            self._last_projection = None
+            return None
+        s_now, lateral_error, path_heading = self._project(position)
+        self._last_projection = (s_now, lateral_error, path_heading)
+        if self.speed.profile.empty:
+            self.speed.update(s_now, speed, 0.0, self._time, following=self._following_speed)
+        return s_now
+
     def preview(
         self,
         position: Sequence[float],
         speed: float,
         preview_hz: float | None = None,
     ) -> FuturePreview:
-        if self.positions.shape[0] < 2:
-            dt = 1.0 / (preview_hz or self.config.preview_hz)
-            self._last_projection = None
-            return FuturePreview.empty(dt)
-        hz = preview_hz or self.config.preview_hz
-        hz = max(hz, 1e-3)
+        hz = max(preview_hz or self.config.preview_hz, 1e-3)
         dt = 1.0 / hz
-        steps = int(round(self.config.horizon_seconds * hz))
-        if steps <= 0:
-            self._last_projection = None
+        s_now = self.locate(position, speed, preview_hz)
+        if s_now is None:
             return FuturePreview.empty(dt)
-
-        s_now, lateral_error, path_heading = self._project(position)
-        self._last_projection = (s_now, lateral_error, path_heading)
-        if self.speed.profile.empty:
-            self.speed.update(s_now, speed, 0.0, self._time, following=self._following_speed)
+        steps = int(round(self.config.horizon_seconds * hz))
         profile = self.speed.profile
         times = profile.time_at(self.speed.plan_station(s_now)) + np.arange(steps) * dt
         s_plan, v_plan, a_plan = profile.sample_time(times)
@@ -238,25 +249,21 @@ class PlannerPreviewer:
         if steps:
             # The first sample is the car's own station.
             s_plan[0] = s_now
-        curv_list: list[float] = []
-        lat_list: list[float] = []
-        roll_lat_list: list[float] = []
-        road_kappa = self._curvatures_at(s_plan).tolist()
-        for cur_s, target_speed, kappa in zip(s_plan.tolist(), v_plan.tolist(), road_kappa):
-            # Curvature of the driving line: the road plus the merge back to it.
-            kappa = kappa + self.merge_at(cur_s)[2]
-            curv_list.append(float(kappa))
-            lat_list.append(float(target_speed * target_speed * kappa))
-            roll_lat_list.append(float(self._road_roll_lataccel_at(cur_s)))
+        # Curvature of the driving line: the road plus the merge back to it.
+        stations = s_plan.tolist()
+        speeds = v_plan.tolist()
+        curvature = self._curvatures_at(s_plan).tolist()
+        if any(part is not None for part in (self._merge, self.lane_move, self.nudge, self.room)):
+            curvature = [kappa + self.merge_at(cur_s)[2] for kappa, cur_s in zip(curvature, stations)]
 
         return FuturePreview(
-            lat_accel=tuple(lat_list),
-            roll_lataccel=tuple(roll_lat_list),
-            speed=tuple(float(v) for v in v_plan),
-            long_accel=tuple(float(a) for a in a_plan),
+            lat_accel=tuple([v * v * kappa for v, kappa in zip(speeds, curvature)]),
+            roll_lataccel=tuple(self._road_roll_lataccels(s_plan)),
+            speed=tuple(speeds),
+            long_accel=tuple(a_plan.tolist()),
             dt=dt,
-            curvature=tuple(curv_list),
-            distance=tuple(float(d) for d in (s_plan - s_now)),
+            curvature=tuple(curvature),
+            distance=tuple((s_plan - s_now).tolist()),
         )
 
     def immediate_target(
@@ -443,6 +450,14 @@ class PlannerPreviewer:
                 return
         self.plan_merge(position, heading, speed, lat_accel)
 
+    def _road_roll_lataccels(self, stations: np.ndarray) -> List[float]:
+        """:meth:`_road_roll_lataccel_at` for an array of stations."""
+        profile = self.plan_meta.get("cross_pitch_profile")
+        route = getattr(profile, "__self__", None)
+        if route is not None and hasattr(route, "rolls_at") and profile == route.roll_at:
+            return [9.81 * math.sin(angle) for angle in route.rolls_at(stations).tolist()]
+        return [self._road_roll_lataccel_at(s) for s in stations.tolist()]
+
     def _road_roll_lataccel_at(self, s_value: float) -> float:
         cross_pitch = float(self.plan_meta.get("cross_pitch", 0.0))
         profile = self.plan_meta.get("cross_pitch_profile")
@@ -466,23 +481,22 @@ class PlannerPreviewer:
         pts = self.positions
         if pts.shape[0] < 2:
             return 0.0, 0.0, 0.0
-        pos = np.array([position[0], position[2] if len(position) > 2 else position[1]], dtype=float)
+        px, pz = float(position[0]), float(position[2] if len(position) > 2 else position[1])
 
         if self._last_projection is not None and self.s.size >= 2:
-            s_guess, _, _ = self._last_projection
-            point_guess, tangent_guess, _ = self._sample_path(float(s_guess))
-            disp = pos - point_guess
-            ds = float(np.dot(disp, tangent_guess))
-            s_candidate = float(np.clip(s_guess + ds, self.s[0], self.s[-1]))
-            point_cand, tangent_cand, idx_cand = self._sample_path(s_candidate)
-            normal_cand = np.array([-tangent_cand[1], tangent_cand[0]])
-            lateral_error = float(np.dot(pos - point_cand, normal_cand))
-            separation = float(np.linalg.norm(pos - point_cand))
+            s_guess = float(self._last_projection[0])
+            (gx, gz), (tx, tz), _ = self._look_up(s_guess)
+            s_candidate = s_guess + ((px - gx) * tx + (pz - gz) * tz)
+            s_candidate = min(max(s_candidate, self.s.item(0)), self.s.item(-1))
+            (cx, cz), (tx, tz), idx_cand = self._look_up(s_candidate)
+            dx, dz = px - cx, pz - cz
+            lateral_error = dx * -tz + dz * tx
+            separation = math.sqrt(dx * dx + dz * dz)
             if separation <= max(25.0, abs(lateral_error) + 5.0):
                 self._last_index = idx_cand
-                path_heading = self._heading_at(s_candidate)
-                return s_candidate, lateral_error, path_heading
+                return s_candidate, lateral_error, math.atan2(tx, tz)
 
+        pos = np.array([px, pz], dtype=float)
         segs = pts[1:] - pts[:-1]
         seg_len_sq = np.sum(segs * segs, axis=1) + 1e-9
 
@@ -534,43 +548,38 @@ class PlannerPreviewer:
     def _sample_path(self, s: float) -> tuple[np.ndarray, np.ndarray, int]:
         if self.positions.shape[0] < 2:
             return np.zeros(2, dtype=float), np.array([1.0, 0.0], dtype=float), 0
-        s_clamped = float(np.clip(s, self.s[0], self.s[-1]))
-        idx = int(np.searchsorted(self.s, s_clamped, side="right"))
-        idx = max(1, min(idx, self.s.size - 1))
-        seg_idx = idx - 1
-        p0 = self.positions[seg_idx]
-        p1 = self.positions[seg_idx + 1]
-        seg = p1 - p0
-        seg_len = np.linalg.norm(seg)
-        tangent = seg / (seg_len + 1e-9)
-        seg_s0 = self.s[seg_idx]
-        seg_s1 = self.s[seg_idx + 1]
-        if seg_s1 <= seg_s0:
-            frac = 0.0
+        point, tangent, index = self._look_up(s)
+        return np.array(point), np.array(tangent), index
+
+    def _look_up(self, s: float) -> tuple[tuple[float, float], tuple[float, float], int]:
+        """Point, direction and segment of the road line at station ``s``, in plain numbers.
+
+        Asked several times a step, for one station at a time.
+        """
+        at, total = self.s.item, self.s.size
+        s = min(max(float(s), at(0)), at(-1))
+        hi = max(1, min(int(self.s.searchsorted(s, side="right")), total - 1))
+        lo = hi - 1
+        s_lo, s_hi = at(lo), at(hi)
+        frac = 0.0 if s_hi <= s_lo else (s - s_lo) / (s_hi - s_lo)
+        p = self.positions.item
+        x0, z0 = p(lo, 0), p(lo, 1)
+        point = (x0 + (p(hi, 0) - x0) * frac, z0 + (p(hi, 1) - z0) * frac)
+        if self.tangents.shape[0] == 0:
+            return point, (1.0, 0.0), lo
+        t = self.tangents.item
+        tx, tz = t(hi, 0), t(hi, 1)
+        if s_hi > s_lo:
+            x, z = (1.0 - frac) * t(lo, 0) + frac * tx, (1.0 - frac) * t(lo, 1) + frac * tz
         else:
-            frac = float((s_clamped - seg_s0) / (seg_s1 - seg_s0))
-        point = p0 + seg * frac
-        return point, self._tangent_at(s_clamped), seg_idx
+            x, z = tx, tz
+        norm = math.sqrt(x * x + z * z)
+        return point, (tx, tz) if norm < 1e-9 else (x / norm, z / norm), lo
 
     def _tangent_at(self, s: float) -> np.ndarray:
         if self.positions.shape[0] < 2 or self.tangents.shape[0] == 0:
             return np.array([1.0, 0.0], dtype=float)
-        s_clamped = float(np.clip(s, self.s[0], self.s[-1]))
-        idx = int(np.searchsorted(self.s, s_clamped, side="right"))
-        idx = max(1, min(idx, self.s.size - 1))
-        lo = idx - 1
-        hi = idx
-        s_lo = self.s[lo]
-        s_hi = self.s[hi]
-        if s_hi <= s_lo:
-            tangent = self.tangents[hi].copy()
-        else:
-            frac = float((s_clamped - s_lo) / (s_hi - s_lo))
-            tangent = (1.0 - frac) * self.tangents[lo] + frac * self.tangents[hi]
-        norm = np.linalg.norm(tangent)
-        if norm < 1e-9:
-            return self.tangents[hi].copy()
-        return tangent / norm
+        return np.array(self._look_up(s)[1])
 
     def _heading_at(self, s: float) -> float:
         tangent = self._tangent_at(s)

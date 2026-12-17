@@ -22,6 +22,7 @@ keeps still against the car; read with sixteen taps, for a soft edge.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import math
 import os
 from typing import Optional
@@ -166,6 +167,16 @@ class SunShadows:
         self.hero_map.repeat_x = self.hero_map.repeat_y = False
         self.hero_fbo = ctx.framebuffer(depth_attachment=self.hero_map)
         self.hero_matrix: Optional[np.ndarray] = None
+        self._held = None
+
+    @contextmanager
+    def held(self):
+        """Pictures taken in here are all of one moment: those the sun sees alike share one map."""
+        self._held = ()
+        try:
+            yield
+        finally:
+            self._held = None
 
     def draw(self, light_dir, cam_pos, forward, casters, hero=None, hero_at=None) -> None:
         """Draw ``casters(matrix)`` into the map, as the sun sees them; nothing if the sun is too low.
@@ -179,6 +190,11 @@ class SunShadows:
         ctx = self.ctx
         if self.on <= 0.0:
             return
+        if self._held is not None:
+            views = self.matrix.tobytes(), None if self.hero_matrix is None else self.hero_matrix.tobytes()
+            if views == self._held:
+                return
+            self._held = views
         before, viewport = ctx.fbo, ctx.viewport
         offset, wire = ctx.polygon_offset, ctx.wireframe
         try:

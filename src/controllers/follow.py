@@ -8,6 +8,7 @@ from typing import Optional
 
 import numpy as np
 
+from src.sim.fast import isin
 from src.sim.carmodel import mount_pose
 from src.sim.control_api import TelemetrySnapshot
 from src.sim.truth import ROAD_USERS, THING, FairPlay, TruthView
@@ -163,7 +164,7 @@ class LeadFinder:
         if env is None or getattr(env, "car", None) is None:
             return None
         known = self.truth.look(env)
-        users = known.take(np.isin(known.kind, ROAD_USERS) & (known.centre_ahead > 0.0))
+        users = known.take(isin(known.kind, ROAD_USERS) & (known.centre_ahead > 0.0))
         if not len(users):
             return None
         g = self.gains

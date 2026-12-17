@@ -35,6 +35,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .fast import clip, isin
 from .actors.animals import (
     BIRDS, GAITS, KINDS, AnimalSpec, Temperament, build_animal, loop_rate, random_animal_spec, random_temperament,
 )
@@ -272,8 +273,8 @@ class Wildlife:
         kind = KINDS[spec.species]
         coat = spec.coat if rng.random() < 0.5 else kind.coats[int(rng.integers(len(kind.coats)))]
         mark = spec.marking if rng.random() < 0.6 else kind.marks[int(rng.integers(len(kind.marks)))]
-        self.coat[i] = np.clip(np.asarray(coat) * rng.uniform(0.88, 1.1), 0.02, 0.97)
-        self.marking[i] = np.clip(np.asarray(mark) * rng.uniform(0.9, 1.08), 0.02, 0.97)
+        self.coat[i] = clip(np.asarray(coat) * rng.uniform(0.88, 1.1), 0.02, 0.97)
+        self.marking[i] = clip(np.asarray(mark) * rng.uniform(0.9, 1.08), 0.02, 0.97)
         self.phase[i] = rng.random()
         self.graze[i] = rng.random() < 0.5
         act = p.get("act", "idle")
@@ -628,8 +629,8 @@ class Wildlife:
             heading = away + float(rng.uniform(-0.8, 0.8))
             r = float(rng.uniform(25.0, 70.0)) * (1.5 if far else 1.0)
             tx, tz = self.x[i] + r * math.sin(heading), self.z[i] + r * math.cos(heading)
-            tx = float(np.clip(tx, 5.0, self.terrain.width - 5.0))
-            tz = float(np.clip(tz, 5.0, self.terrain.height - 5.0))
+            tx = float(clip(tx, 5.0, self.terrain.width - 5.0))
+            tz = float(clip(tz, 5.0, self.terrain.height - 5.0))
             off, half, along, out = self.roads.near(tx, tz)
             if off < 1.0:
                 tx, tz = tx + out[0] * (2.0 - off + float(rng.uniform(0.0, 8.0))), tz + out[1] * (2.0 - off)
@@ -662,7 +663,7 @@ class Wildlife:
     # Moving them, all together.
     def _move(self, idx: np.ndarray, dt: float) -> None:
         bird = self.bird[idx]
-        air = np.isin(self.state[idx], (FLY, LAND, TAKEOFF, SOAR))
+        air = isin(self.state[idx], (FLY, LAND, TAKEOFF, SOAR))
         ground_ones = idx[~air]
         if ground_ones.size:
             self._walk(ground_ones, dt)
@@ -682,7 +683,7 @@ class Wildlife:
             self._gait(idx)
         spec_rate = self.rate[self.model[idx], self.gait[idx]]
         c = self.cadence[self.model[idx], (self.gait[idx] == GAIT["run"]).astype(int)]
-        speedy = np.isin(self.gait[idx], (GAIT["walk"], GAIT["run"]))
+        speedy = isin(self.gait[idx], (GAIT["walk"], GAIT["run"]))
         rate = np.where(speedy, c[:, 0] * (np.maximum(self.speed[idx], 0.05) / c[:, 2]) ** c[:, 1], spec_rate)
         self.phase[idx] = (self.phase[idx] + rate * dt) % 1.0
 
@@ -691,16 +692,16 @@ class Wildlife:
         small = self.small[idx]
         turn_rate = np.where(small, 7.0, 2.5)
         err = (self.heading[idx] - self.yaw[idx] + math.pi) % (2.0 * math.pi) - math.pi
-        self.yaw[idx] = self.yaw[idx] + np.clip(err, -turn_rate * dt, turn_rate * dt)
+        self.yaw[idx] = self.yaw[idx] + clip(err, -turn_rate * dt, turn_rate * dt)
         want = np.where(np.abs(err) > 1.6, 0.3 * self.want[idx], self.want[idx])
         accel = np.where(small, 12.0, 4.0)
-        self.speed[idx] = self.speed[idx] + np.clip(want - self.speed[idx], -2.0 * accel * dt, accel * dt)
+        self.speed[idx] = self.speed[idx] + clip(want - self.speed[idx], -2.0 * accel * dt, accel * dt)
         self.speed[idx] = np.maximum(self.speed[idx], 0.0)
         fx, fz = np.sin(self.yaw[idx]), np.cos(self.yaw[idx])
         self.vx[idx], self.vz[idx] = fx * self.speed[idx], fz * self.speed[idx]
         go = self.speed[idx] > 0.0
-        nx = np.clip(self.x[idx] + self.vx[idx] * dt, 1.0, self.terrain.width - 1.0)
-        nz = np.clip(self.z[idx] + self.vz[idx] * dt, 1.0, self.terrain.height - 1.0)
+        nx = clip(self.x[idx] + self.vx[idx] * dt, 1.0, self.terrain.width - 1.0)
+        nz = clip(self.z[idx] + self.vz[idx] * dt, 1.0, self.terrain.height - 1.0)
         self.x[idx] = np.where(go, nx, self.x[idx])
         self.z[idx] = np.where(go, nz, self.z[idx])
         # The ground under each, looked up a quarter of the steps (each its own quarter).
@@ -741,15 +742,15 @@ class Wildlife:
         landing = flat < max(self.speed[i] ** 2 / 6.0, 3.0) + 2.0
         want_y = target_y if landing else cruise
         climb = 1.4 if big else 3.0
-        self.vy[i] = float(np.clip((want_y - top) * 1.5, -2.5, climb))
+        self.vy[i] = float(clip((want_y - top) * 1.5, -2.5, climb))
         want = t.fly if not landing else max(min(t.fly, flat * 1.2), 0.8)
         accel = (t.fly / (2.5 if big else 1.0))
-        self.speed[i] += float(np.clip(want - self.speed[i], -2.0 * accel * dt, accel * dt))
+        self.speed[i] += float(clip(want - self.speed[i], -2.0 * accel * dt, accel * dt))
         heading = math.atan2(dx, dz) if flat > 0.05 else self.yaw[i]
         err = (heading - self.yaw[i] + math.pi) % (2.0 * math.pi) - math.pi
-        turn = float(np.clip(err, -2.5 * dt, 2.5 * dt))
+        turn = float(clip(err, -2.5 * dt, 2.5 * dt))
         self.yaw[i] += turn
-        self.roll[i] = float(np.clip(-turn / dt * 0.25, -0.6, 0.6)) if dt > 0 else 0.0
+        self.roll[i] = float(clip(-turn / dt * 0.25, -0.6, 0.6)) if dt > 0 else 0.0
         step = min(self.speed[i] * dt, flat)
         self.vx[i], self.vz[i] = math.sin(self.yaw[i]) * self.speed[i], math.cos(self.yaw[i]) * self.speed[i]
         self.x[i] += math.sin(self.yaw[i]) * step
@@ -757,7 +758,7 @@ class Wildlife:
         self.y[i] = self._ground(self.x[i], self.z[i])
         top += self.vy[i] * dt
         self.alt[i] = max(top - self.y[i], 0.0)
-        self.pitch[i] = -float(np.clip(math.atan2(self.vy[i], max(self.speed[i], 1.0)) * 0.6, -0.4, 0.4))   # nose up, climbing
+        self.pitch[i] = -float(clip(math.atan2(self.vy[i], max(self.speed[i], 1.0)) * 0.6, -0.4, 0.4))   # nose up, climbing
         # Big birds glide when they can.
         if self.vy[i] < 0.5 and not landing and self.rngs[i].random() < 0.01:
             self.glide[i] = self.rngs[i].random() < t.glides
@@ -782,12 +783,12 @@ class Wildlife:
         speed = self.speed[idx]
         walk = self.t_walk[idx]
         g = np.where(self.graze[idx], GAIT["graze"], GAIT["idle"])
-        g = np.where(np.isin(state, (ALERT, FROZEN, TAKEOFF)), GAIT["alert"], g)
+        g = np.where(isin(state, (ALERT, FROZEN, TAKEOFF)), GAIT["alert"], g)
         g = np.where(state == HIDE, GAIT["hide"], g)
         g = np.where(state == PERCH, GAIT["idle"], g)
-        g = np.where((speed > 0.03) & ~np.isin(state, (FLY, LAND, SOAR)),
+        g = np.where((speed > 0.03) & ~isin(state, (FLY, LAND, SOAR)),
                      np.where(speed > 1.6 * walk, GAIT["run"], GAIT["walk"]), g)
-        g = np.where(np.isin(state, (FLY, LAND, SOAR)), np.where(self.glide[idx], GAIT["glide"], GAIT["fly"]), g)
+        g = np.where(isin(state, (FLY, LAND, SOAR)), np.where(self.glide[idx], GAIT["glide"], GAIT["fly"]), g)
         g = np.where((state == TAKEOFF) & (self.timer[idx] < 0.6 * self.t_takeoff[idx]),
                      GAIT["fly"], g)
         self.gait[idx] = g
@@ -800,7 +801,7 @@ class Wildlife:
         ``flies`` is 1 for a bird on the ground and 2 for one taking off or in the air: that one is
         leaving, faster than a car, and is not one to wait for."""
         low = (self.alt < ceiling) & ~self.gone
-        airborne = np.isin(self.state, (TAKEOFF, FLY, LAND, SOAR)) | (self.alt > 0.3)
+        airborne = isin(self.state, (TAKEOFF, FLY, LAND, SOAR)) | (self.alt > 0.3)
         n = int(low.sum())
         return {
             "x": self.x[low], "z": self.z[low], "y": self.y[low] + self.alt[low], "yaw": self.yaw[low],

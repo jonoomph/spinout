@@ -28,6 +28,7 @@ from typing import Deque, Dict, Optional, Tuple
 
 import numpy as np
 
+from .fast import clip
 from .carmodel import mount_pose
 from .traffic.sim import VEHICLE
 
@@ -284,12 +285,12 @@ class TruthView:
             # It is taken to carry on as it was going when seen: round the bend its road was
             # taking it, not straight off it.  (Straight on, a car coming round a bend is put on
             # the inside of it, in the other lane and pointing across the road.)
-            turn = float(np.clip(snap["turn"][j], -_TURN_MOST, _TURN_MOST))
+            turn = float(clip(snap["turn"][j], -_TURN_MOST, _TURN_MOST))
             # ...and to have gone on gaining or losing speed as it was (a car braking to a stop
             # has not carried on at the speed it was last seen doing).
             # Only slowing is carried on (it ends at a standstill); whether something that
             # has just set off will go on gathering speed is for whoever uses this to judge.
-            speed, accel = math.hypot(vx, vz), float(np.clip(gaining.get(uid, 0.0), -_BRAKE_MOST, _GATHER_MOST))
+            speed, accel = math.hypot(vx, vz), float(clip(gaining.get(uid, 0.0), -_BRAKE_MOST, _GATHER_MOST))
             now_speed = max(speed + min(accel, 0.0) * age, 0.0)
             went = 0.5 * (speed + now_speed) / speed if speed > 1e-3 else 1.0      # share of the way it would have gone
             keeps = now_speed / speed if speed > 1e-3 else 1.0

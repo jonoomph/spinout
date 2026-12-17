@@ -1,5 +1,8 @@
 # render.py
+import copy
 import math
+from contextlib import contextmanager
+
 import moderngl
 import pygame
 import numpy as np
@@ -95,6 +98,12 @@ class RenderContext:
         if 'fade_distance' in self.prog_rain:
             self.prog_rain['fade_distance'].value = 70.0
         self._rain_vertex_count = 0
+        # Rain and fog follow whoever is looking: the window has its own, and so
+        # have the cameras on the car (see ``weather_for``).
+        self._weather_viewer = "window"
+        self._weathers = {}
+        self._weather_start = None
+        self._weather_loaded = None
         self.terrain_ref = None
         self.puddle_vbo = None
         self.puddle_vao = None
@@ -505,6 +514,8 @@ class RenderContext:
         self._rain_anchor = self.camera_pos.copy()
         self._rain_anchor_valid = self.rain_count > 0
         self._last_camera_pos = self.camera_pos.copy()
+        self._weathers.clear()
+        self._weather_start = copy.deepcopy({name: getattr(self, name) for name in self._WEATHER})
         self._build_puddle_mesh()
 
         # The light, and the haze with it, follow the weather.
@@ -540,8 +551,7 @@ class RenderContext:
 
         if force or target != self.rain_count:
             self.rain_count = target
-            for i in range(self.rain_count):
-                self._respawn_drop(i, full_reset=True)
+            self._respawn_drops(np.arange(self.rain_count), full_reset=True)
             self._rain_anchor = self.camera_pos.copy()
             self._rain_anchor_valid = True
 
@@ -552,45 +562,35 @@ class RenderContext:
                 return h + 0.12
         return float(self.camera_pos[1] - 1.2)
 
-    def _respawn_drop(self, idx, full_reset=False):
-        if idx >= self.max_rain_drops:
+    def _respawn_drops(self, which, full_reset=False):
+        """Start the drops ``which`` (their numbers) again from the cloud above the camera."""
+        which = np.asarray(which, dtype=np.int64)
+        n = len(which)
+        if not n:
             return
         anchor = self._rain_anchor if self._rain_anchor_valid else self.camera_pos
-        cx, cy, cz = anchor
-        rad = self.rain_spawn_radius
-        top = self.camera_pos[1] + self.rain_spawn_height
-        horiz_vel = np.array([self.camera_velocity[0], 0.0, self.camera_velocity[2]], dtype='f4')
-        drift = horiz_vel * 0.45
-        speed = float(np.linalg.norm(horiz_vel[:2]))
+        cx, cz = float(anchor[0]), float(anchor[2])
+        rad, rng, heavy = self.rain_spawn_radius, self._rng, float(self.rain_intensity)
+        top = float(self.camera_pos[1]) + self.rain_spawn_height
+        vx, vz = float(self.camera_velocity[0]), float(self.camera_velocity[2])
+        speed = abs(vx)
         if speed > 1e-4:
-            forward = horiz_vel / max(speed, 1e-5)
-            forward[1] = 0.0
-            lead = min(speed * (0.05 + 0.12 * self.rain_intensity), rad * 0.7)
-            cx += forward[0] * lead
-            cz += forward[2] * lead
-        angle = float(self._rng.uniform(0.0, 2.0 * np.pi))
-        near_bias = 0.65 + 0.25 * float(self.rain_intensity)
-        if self._rng.random() < near_bias:
-            local_rad = rad * 0.55
-            exp = 0.85 + 0.45 * (1.0 - float(self.rain_intensity))
-        else:
-            local_rad = rad
-            exp = 1.6 + 0.5 * (1.0 - float(self.rain_intensity))
-        radius = local_rad * float(self._rng.random() ** exp)
-        offset_x = np.cos(angle) * radius
-        offset_z = np.sin(angle) * radius
-        self.rain_positions[idx, 0] = float(cx + drift[0] + offset_x)
-        self.rain_positions[idx, 2] = float(cz + drift[2] + offset_z)
-        if full_reset:
-            self.rain_positions[idx, 1] = float(top * self._rng.uniform(0.75, 1.05))
-        else:
-            self.rain_positions[idx, 1] = float(top * self._rng.uniform(0.9, 1.1))
-        wind = -0.55 * horiz_vel
-        self.rain_velocities[idx, 0] = float(wind[0] + self._rng.uniform(-2.0, 2.5))
-        self.rain_velocities[idx, 1] = float(-(28.0 + self._rng.uniform(6.0, 16.0)))
-        self.rain_velocities[idx, 2] = float(wind[2] + self._rng.uniform(-2.5, 2.2))
-        length_base = 1.2 + 0.8 * self.rain_intensity
-        self.rain_lengths[idx] = float(self._rng.uniform(length_base, length_base + 1.1))
+            lead = min(speed * (0.05 + 0.12 * heavy), rad * 0.7)
+            cx += vx / max(speed, 1e-5) * lead
+            cz += vz / max(speed, 1e-5) * lead
+        angle = rng.uniform(0.0, 2.0 * np.pi, n)
+        near = rng.random(n) < 0.65 + 0.25 * heavy
+        power = np.where(near, 0.85 + 0.45 * (1.0 - heavy), 1.6 + 0.5 * (1.0 - heavy))
+        radius = np.where(near, rad * 0.55, rad) * rng.random(n) ** power
+        position, velocity = self.rain_positions, self.rain_velocities
+        position[which, 0] = cx + vx * 0.45 + np.cos(angle) * radius
+        position[which, 2] = cz + vz * 0.45 + np.sin(angle) * radius
+        position[which, 1] = top * (rng.uniform(0.75, 1.05, n) if full_reset else rng.uniform(0.9, 1.1, n))
+        velocity[which, 0] = -0.55 * vx + rng.uniform(-2.0, 2.5, n)
+        velocity[which, 1] = -(28.0 + rng.uniform(6.0, 16.0, n))
+        velocity[which, 2] = -0.55 * vz + rng.uniform(-2.5, 2.2, n)
+        length = 1.2 + 0.8 * heavy
+        self.rain_lengths[which] = rng.uniform(length, length + 1.1, n)
 
     def _update_fog_sheets(self, dt):
         if self.fog_sheet_count == 0 or self._fog_vertices is None:
@@ -625,50 +625,28 @@ class RenderContext:
         densities = self._fog_sheet_density
         seeds = self._fog_sheet_seed
 
-        for i in range(self.fog_sheet_count):
-            offset = offsets[i] + self._fog_scroll
-            center = self._fog_center.copy()
-            center[0] += offset[0]
-            center[2] += offset[1]
-
-            sway = np.sin(self._fog_field_clock * (0.6 + 0.2 * self.rain_intensity) + seeds[i] * 0.5)
-            center += forward * sway * 2.5
-
-            base_y = self._ground_height(center[0], center[2]) - 0.15
-            height = heights[i] * (0.85 + 0.25 * np.sin(self._fog_field_clock * 0.5 + seeds[i]))
-            top_y = base_y + height
-
-            to_cam = self.camera_pos - center
-            to_cam[1] = 0.0
-            dist = float(np.linalg.norm(to_cam))
-            if dist < 1e-4:
-                to_cam = np.array([0.0, 0.0, 1.0], dtype='f4')
-            else:
-                to_cam /= dist
-            right = np.array([to_cam[2], 0.0, -to_cam[0]], dtype='f4')
-            rlen = float(np.linalg.norm(right))
-            if rlen < 1e-4:
-                right = np.array([1.0, 0.0, 0.0], dtype='f4')
-            else:
-                right /= rlen
-
-            width = widths[i]
-            edge_spread = 0.6 + 0.4 * np.sin(seeds[i] * 0.37 + self._fog_field_clock * 0.4)
-            width *= edge_spread
-
-            bottom_offset = np.array([right[0] * width, 0.0, right[2] * width], dtype='f4')
-            left = center - bottom_offset
-            right_pt = center + bottom_offset
-
-            idx = i * 6
-            seed_val = seeds[i]
-            density = densities[i]
-            verts[idx + 0] = (left[0], base_y, left[2], 0.0, 0.0, seed_val, density)
-            verts[idx + 1] = (right_pt[0], base_y, right_pt[2], 1.0, 0.0, seed_val, density)
-            verts[idx + 2] = (right_pt[0], top_y, right_pt[2], 1.0, 1.0, seed_val, density)
-            verts[idx + 3] = (left[0], base_y, left[2], 0.0, 0.0, seed_val, density)
-            verts[idx + 4] = (right_pt[0], top_y, right_pt[2], 1.0, 1.0, seed_val, density)
-            verts[idx + 5] = (left[0], top_y, left[2], 0.0, 1.0, seed_val, density)
+        clock = self._fog_field_clock
+        sway = np.sin(clock * (0.6 + 0.2 * self.rain_intensity) + seeds * 0.5) * 2.5
+        x = self._fog_center[0] + offsets[:, 0] + self._fog_scroll[0] + forward[0] * sway
+        z = self._fog_center[2] + offsets[:, 1] + self._fog_scroll[1] + forward[2] * sway
+        base = np.array([self._ground_height(px, pz) for px, pz in zip(x.tolist(), z.tolist())]) - 0.15
+        top = base + heights * (0.85 + 0.25 * np.sin(clock * 0.5 + seeds))
+        # Each turned to face the camera.
+        to_x, to_z = self.camera_pos[0] - x, self.camera_pos[2] - z
+        dist = np.hypot(to_x, to_z)
+        on_it = dist < 1e-4
+        dist = np.where(on_it, 1.0, dist)
+        to_x, to_z = np.where(on_it, 0.0, to_x / dist), np.where(on_it, 1.0, to_z / dist)
+        width = widths * (0.6 + 0.4 * np.sin(seeds * 0.37 + clock * 0.4))
+        side_x, side_z = to_z * width, -to_x * width
+        sheets = verts.reshape(self.fog_sheet_count, 6, 7)
+        for corner, (across, up) in enumerate(((0, 0), (1, 0), (1, 1), (0, 0), (1, 1), (0, 1))):
+            way = 1.0 if across else -1.0
+            sheets[:, corner, 0] = x + way * side_x
+            sheets[:, corner, 1] = top if up else base
+            sheets[:, corner, 2] = z + way * side_z
+            sheets[:, corner, 3], sheets[:, corner, 4] = across, up
+            sheets[:, corner, 5], sheets[:, corner, 6] = seeds, densities
 
         if self.fog_vbo is not None:
             self.fog_vbo.write(verts.tobytes(), offset=0)
@@ -732,8 +710,7 @@ class RenderContext:
         needs_respawn = below_ground | out_of_radius
         if np.any(needs_respawn):
             respawn_indices = np.nonzero(needs_respawn)[0]
-            for i in respawn_indices:
-                self._respawn_drop(int(i))
+            self._respawn_drops(respawn_indices)
             # refresh local views after respawn
             positions = self.rain_positions[:count]
             velocities = self.rain_velocities[:count]
@@ -1086,9 +1063,40 @@ class RenderContext:
             [(self.puddle_vbo, '3f 2f 1f', 'in_vert', 'in_uv', 'in_seed')],
         )
 
-    def render_weather(self, mvp, dt):
-        self._rain_time += dt
-        self.puddle_strength = float(np.clip(self.wetness * self.rain_intensity, 0.0, 1.0))
+    # What moves with the weather, for one viewer.
+    _WEATHER = (
+        'camera_velocity', '_last_camera_pos', '_rain_anchor', '_rain_anchor_valid', '_rain_time', '_rng',
+        'rain_positions', 'rain_velocities', 'rain_lengths', '_rain_vertices', '_rain_vertex_count',
+        '_fog_center', '_fog_scroll', '_fog_field_clock', '_fog_vertices',
+    )
+    _WEATHER_TICK = 0.05        # s, the longest step rain falls in at once
+    _WEATHER_WARM = 1.5         # s of rain falling before a camera's first picture: long enough to reach the ground
+
+    @contextmanager
+    def weather_for(self, viewer: str, now: float):
+        """Draw with the rain, fog and clouds of ``viewer`` as they are ``now`` (the drive's own clock).
+
+        The cameras on the car have weather apart from the window's, moved on
+        by the drive's clock: so their pictures are the same whether a window is
+        drawn or not, and two taken at one moment show the same drops.
+        """
+        keep = {name: getattr(self, name) for name in self._WEATHER}
+        view = self._weathers.get(viewer)
+        if view is None:
+            view = self._weathers[viewer] = {"at": None, "state": copy.deepcopy(self._weather_start or keep)}
+        for name, value in view["state"].items():
+            setattr(self, name, value)
+        self._rain_time = float(now)
+        self._weather_viewer, self._weather_view = viewer, view
+        try:
+            yield
+        finally:
+            view["state"] = {name: getattr(self, name) for name in self._WEATHER}
+            for name, value in keep.items():
+                setattr(self, name, value)
+            self._weather_viewer, self._weather_view = "window", None
+
+    def _move_weather(self, dt: float) -> None:
         if dt > 0.0:
             self.camera_velocity = (self.camera_pos - self._last_camera_pos) / max(dt, 1e-3)
         else:
@@ -1096,6 +1104,47 @@ class RenderContext:
         self._last_camera_pos = self.camera_pos.copy()
         self._update_fog_sheets(dt)
         self._update_rain(dt)
+        self._weather_loaded = self._weather_viewer
+
+    def _weather_to_now(self) -> None:
+        """Bring a camera's weather up to the drive's clock."""
+        view, now = self._weather_view, self._rain_time
+        last = view["at"]
+        if last is None or now < last:
+            self._last_camera_pos = self.camera_pos.copy()
+            self._move_weather(0.0)                 # gathered round the camera, then let fall
+            due = self._WEATHER_WARM
+        else:
+            due = min(now - last, self._WEATHER_WARM)
+        view["at"] = now
+        steps = int(math.ceil(due / self._WEATHER_TICK - 1e-6))
+        if steps > 0:
+            came_from, here = self._last_camera_pos, self.camera_pos
+            for k in range(1, steps + 1):
+                self.camera_pos = came_from + (here - came_from) * (k / steps)
+                self._move_weather(due / steps)
+            self.camera_pos = here
+        elif self._weather_loaded != self._weather_viewer:
+            # The same moment again, after someone else's was drawn.
+            if self._fog_vertices is not None and self.fog_vbo is not None:
+                self.fog_vbo.write(self._fog_vertices.tobytes(), offset=0)
+            if self._rain_vertex_count > 0:
+                self.rain_vbo.write(self._rain_vertices[:self._rain_vertex_count].tobytes(), offset=0)
+            self._weather_loaded = self._weather_viewer
+
+    def render_weather(self, mvp, dt):
+        self.puddle_strength = float(np.clip(self.wetness * self.rain_intensity, 0.0, 1.0))
+        # Rain looks up the ground it falls on.  A road finds a place from the last one it was
+        # asked about, which is for the car's wheels to say: drawing leaves that as it was.
+        road = getattr(self.terrain_ref, "road_surface", None)
+        places = road.places() if hasattr(road, "places") else None
+        if self._weather_viewer == "window":
+            self._rain_time += dt
+            self._move_weather(dt)
+        else:
+            self._weather_to_now()
+        if places is not None:
+            road.return_to(places)
 
         if (
             self.fog_vao is not None
@@ -1271,6 +1320,10 @@ class RenderContext:
         prog = vao.program
         prog['mvp'].write(mvp.T.tobytes())
         self._apply_common_uniforms(prog)
+        # The posts share the ground's program: plain, not as whatever was drawn last left it.
+        for name, plain in (('noise_scale', 0.0), ('terrain_mode', 0), ('paint_mode', 0)):
+            if name in prog:
+                prog[name].value = plain
         vao.render(moderngl.TRIANGLES)
         self.ctx.wireframe = was_wireframe
 

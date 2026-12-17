@@ -25,6 +25,8 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from src.sim.fast import clip
+
 
 @dataclass
 class Block:
@@ -209,7 +211,7 @@ def _fit(blocks: Sequence[Block], here: float, slope: float, lo: float, hi: floa
                 b_hi[k] = np.minimum(b_hi[k], b.b_lo - b.margin + g.track_inner)
         if (b_lo > b_hi + 1e-6).any() or not _drivable(blocks, spans, combo, lo, hi, g):
             continue
-        near = np.clip(0.0, b_lo, b_hi)
+        near = clip(0.0, b_lo, b_hi)
         rough.append((float(near @ near) + 4.0 * float(np.abs(np.diff(near)).sum()) ** 2
                       + g.switch * sum(1 for w, k in zip(combo, kept) if k is not None and w != k), combo))
     rough.sort(key=lambda r: r[0])
@@ -339,7 +341,7 @@ def _box_qp(hess: np.ndarray, lin: np.ndarray, lo: np.ndarray, hi: np.ndarray, b
     that would rather move back in are let go, until nothing changes.  (H is only ever used by
     its few diagonals: taken whole, slices of it made each step of a long curve slow.)
     """
-    from scipy.linalg import solveh_banded
+    from scipy.linalg.lapack import dpbsv        # what ``solveh_banded`` calls, without its checks
 
     n = len(lin)
     diagonals = [np.diagonal(hess, k).copy() for k in range(band + 1)]
@@ -352,7 +354,7 @@ def _box_qp(hess: np.ndarray, lin: np.ndarray, lo: np.ndarray, hi: np.ndarray, b
         return y
 
     at = np.zeros(n, dtype=np.int8)                  # -1 held at lo, +1 held at hi, 0 free
-    d = np.clip(np.zeros(n), lo, hi)
+    d = clip(np.zeros(n), lo, hi)
     for _ in range(4 * n):
         free = at == 0
         held = np.where(at < 0, lo, hi)
@@ -365,7 +367,10 @@ def _box_qp(hess: np.ndarray, lin: np.ndarray, lo: np.ndarray, hi: np.ndarray, b
             for k in range(1, min(band, len(f) - 1) + 1):
                 # (Free offsets k apart among the free are coupled only if within the band.)
                 ab[band - k, k:] = np.where(f[k:] - f[:-k] <= band, hess[f[:-k], f[k:]], 0.0)
-            d[f] = solveh_banded(ab, rhs)
+            _, found, failed = dpbsv(ab, rhs)
+            if failed:
+                raise np.linalg.LinAlgError("the curve's equations have no single answer")
+            d[f] = found
         changed = False
         below, above = free & (d < lo - 1e-9), free & (d > hi + 1e-9)
         if below.any() or above.any():
@@ -382,7 +387,7 @@ def _box_qp(hess: np.ndarray, lin: np.ndarray, lo: np.ndarray, hi: np.ndarray, b
             changed = True
         if not changed:
             break
-    return np.clip(d, lo, hi)
+    return clip(d, lo, hi)
 
 
 __all__ = ["Block", "Shape", "fit"]

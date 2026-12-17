@@ -24,6 +24,7 @@ from typing import Sequence, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from ..fast import clip
 from ..actors.people import PersonSpec, random_cyclist, random_group, random_motorcyclist, random_person_spec, stride_length
 from ..actors.traits import MIXES, random_cyclist_traits, random_driver, random_walker
 from ..actors.vehicles import CAR_PAINTS, FLEET_PAINTS, VEHICLE_MIX, VehicleSpec, _paint, random_vehicle_spec
@@ -183,13 +184,13 @@ class Traffic:
         roads = world.network.total_length()
         count = config.vehicles
         if count is None:
-            count = int(round(float(np.clip(config.density, 0.0, 1.0)) * min(64.0, roads / 60.0)))
+            count = int(round(float(clip(config.density, 0.0, 1.0)) * min(64.0, roads / 60.0)))
             if config.density > 0.0:
                 count = max(count, 1)
         walkers = config.walkers
         if walkers is None:
             walks = self.sidewalks
-            busy = float(np.clip(config.density if config.people is None else config.people, 0.0, 1.0))
+            busy = float(clip(config.density if config.people is None else config.people, 0.0, 1.0))
             if walks is None or busy <= 0.0:
                 walkers = 0
             elif town:
@@ -198,7 +199,7 @@ class Traffic:
             else:
                 # Out of town: people at home, and on what sidewalk there is.
                 homes, paved = int(walks.yard.sum()), float(np.sum((walks.hi - walks.lo)[~walks.yard]))
-                walkers = int(np.clip(round((0.6 + 0.6 * busy) * (1.3 * homes + paved / 22.0)), min(8, 2 * walks.count), 48))
+                walkers = int(clip(round((0.6 + 0.6 * busy) * (1.3 * homes + paved / 22.0)), min(8, 2 * walks.count), 48))
         self._models(int(count), int(walkers), town)
         self._init_vehicles(int(count))
         self._init_walkers(int(walkers) if self.sidewalks is not None else 0)
@@ -331,7 +332,7 @@ class Traffic:
         else:
             d = random_driver(seed, m.kind, self.config.mix)
             # Nobody cruises more than ten miles an hour either side of the limit.
-            values = dict(offset=float(np.clip(d.speed_offset_mph, -10.0, 9.0)) * 0.44704, accel=d.accel_mps2, decel=d.decel_mps2,
+            values = dict(offset=float(clip(d.speed_offset_mph, -10.0, 9.0)) * 0.44704, accel=d.accel_mps2, decel=d.decel_mps2,
                           max_brake=d.max_brake_mps2, corner=d.corner_g, headway=d.headway_s, min_gap=d.min_gap_m,
                           reaction=d.reaction_s, wander=d.wander_m, wander_period=d.wander_period_s,
                           glance_rate=d.glance_per_min / 60.0, glance_s=d.glance_s,
@@ -432,7 +433,7 @@ class Traffic:
         for i in range(n):
             at = int(np.argmin(np.hypot(paths.x - float(x[i]), paths.z - float(z[i]))))
             r = int(np.searchsorted(paths.base, at, side="right")) - 1
-            s = float(np.clip(at - paths.base[r], self.rear[i] + 1.0, paths.length[r] - 2.0))
+            s = float(clip(at - paths.base[r], self.rear[i] + 1.0, paths.length[r] - 2.0))
             self.route[i], self.s[i] = r, s
             self._new_driver(i)
             self.v[i] = float(speed[i])
@@ -819,7 +820,7 @@ class Traffic:
         root = np.maximum(2.0 * np.sqrt(t["accel"] * t["decel"]), 0.1)
         free = 1.0 - (v / np.maximum(self.v0, 0.5)) ** 4
         # Over the speed it wants (the limit has dropped, a bend is coming): brake as it normally would.
-        free = np.where(v > self.v0, -(t["decel"] / np.maximum(t["accel"], 0.1)) * np.clip((v - self.v0) / 0.5, 0.0, 1.0), free)
+        free = np.where(v > self.v0, -(t["decel"] / np.maximum(t["accel"], 0.1)) * clip((v - self.v0) / 0.5, 0.0, 1.0), free)
         want = t["min_gap"] + np.maximum(0.0, v * t["headway"] + v * (v - self.lead_v) / root)
         follow = (want / np.maximum(self.lead_gap, 0.3)) ** 2
         stop_want = np.maximum(0.0, v * 0.6 + v * v / root)
@@ -828,7 +829,7 @@ class Traffic:
         acc = t["accel"] * (free - np.maximum(follow, np.maximum(give_way, line)))
         acc = np.where(self.phantom > 0.0, np.minimum(acc, -0.6 * t["max_brake"]), acc)
         acc = np.where(self.crashed > 0.0, -3.5, acc)
-        acc = np.clip(acc, -t["max_brake"], t["accel"])
+        acc = clip(acc, -t["max_brake"], t["accel"])
         # Too close to stop: brake as hard as it can and pull away from what is ahead.
         need = (v - self.lead_v).clip(min=0.0) ** 2 / (2.0 * np.maximum(self.lead_gap - 0.5, 0.2))
         emergency = on & (need > 0.85 * t["max_brake"]) & (self.lead_gap < 40.0) & (self.crashed <= 0.0)
@@ -837,7 +838,7 @@ class Traffic:
         # Nose to nose with something coming the other way: both keep to their own side to pass.
         facing = on & self.oncoming & (self.lead_gap < 25.0) & (self.crashed <= 0.0)
         away = np.where(facing, self.side, away)
-        self.swerve = np.where(emergency | facing, np.clip(self.swerve + away * 2.5 * dt, -1.9, 1.9),
+        self.swerve = np.where(emergency | facing, clip(self.swerve + away * 2.5 * dt, -1.9, 1.9),
                                self.swerve * (1.0 - min(1.0, 0.25 * dt)))
         # Brake lights as a driver's foot works them: on at a firm press or when stopped, and off
         # only once off the brake for a moment, not flicking with every small change of pace.
@@ -854,8 +855,8 @@ class Traffic:
         drift = t["wander"] * (0.65 * np.sin(2.0 * math.pi * self.time / period + self.wander_phase[:, 0])
                                + 0.35 * np.sin(2.0 * math.pi * self.time / (0.37 * period) + self.wander_phase[:, 1]))
         # A wide vehicle has little lane to drift in: a truck keeps to under half what a car does.
-        drift = drift * np.clip((1.5 - self.half_wid) / 0.6, 0.25, 1.0)
-        target = self.lat_bias + drift * np.clip(v / 4.0, 0.0, 1.0) + self.swerve
+        drift = drift * clip((1.5 - self.half_wid) / 0.6, 0.25, 1.0)
+        target = self.lat_bias + drift * clip(v / 4.0, 0.0, 1.0) + self.swerve
         # Round whatever is parked at the edge of its lane.
         least, most = self._round_parked()
         target = np.minimum(np.maximum(target, least), most)
@@ -863,7 +864,7 @@ class Traffic:
         target = np.where(self.crashed > 0.0, self.pull, target)
         # Sideways only as fast as it is rolling forward allows: a car that is standing cannot slide.
         rate = np.minimum(np.where(self.crashed > 0.0, 1.2, 1.6), SIDEWAYS_PER_FORWARD * self.v) * dt
-        moved = np.clip(target - self.lat, -rate, rate)
+        moved = clip(target - self.lat, -rate, rate)
         self.lat = self.lat + moved
 
         # Stuck with nothing to wait for (each waiting on the other): out of the player's
@@ -1170,7 +1171,7 @@ class Traffic:
                 continue
             k = int(walks.spot_stretch[spot])
             self.wstretch[i] = k
-            self.ws[i] = float(np.clip(walks.spot_s[spot] + rng.uniform(-14.0, 14.0), walks.lo[k], walks.hi[k]))
+            self.ws[i] = float(clip(walks.spot_s[spot] + rng.uniform(-14.0, 14.0), walks.lo[k], walks.hi[k]))
             self.wacross[i] = float(walks.across(k, rng))
             self.wdir[i] = float(rng.choice([-1.0, 1.0]))
             self.wstate[i] = WALK
@@ -1187,7 +1188,7 @@ class Traffic:
         pace = np.where(self.wrun, w["run"], w["pace"])
         self.wspeed = np.where(walking | crossing, pace, 0.0)
         self.ws = np.where(walking, self.ws + self.wdir * self.wspeed * dt, self.ws)
-        step = np.clip(self.wtarget - self.wacross, -self.wspeed * dt, self.wspeed * dt)
+        step = clip(self.wtarget - self.wacross, -self.wspeed * dt, self.wspeed * dt)
         self.wacross = np.where(crossing, self.wacross + step, self.wacross)
         self.wtimer = self.wtimer + dt
 
@@ -1197,7 +1198,7 @@ class Traffic:
         chance = rng.random((3, self.wn))
         jay = walking & on_foot & ~ended & (chance[0] < w["jaywalk"] * self.wspeed * dt)
         for i in np.where(ended | jay)[0]:
-            self.ws[i] = float(np.clip(self.ws[i], walks.lo[k[i]], walks.hi[k[i]]))
+            self.ws[i] = float(clip(self.ws[i], walks.lo[k[i]], walks.hi[k[i]]))
             across = int(walks.other[k[i]])
             can = on_foot[i] and across >= 0 and walks.lo[across] + 1.0 < self.ws[i] < walks.hi[across] - 1.0
             end = 1 if self.wdir[i] > 0.0 else 0
@@ -1224,7 +1225,7 @@ class Traffic:
                     self.wstate[i], self.wtimer[i] = IDLE, -float(rng.uniform(3.0, 25.0))
         self.wstate = np.where(lead & (state == IDLE) & (self.wtimer >= 0.0), WALK, self.wstate)
         # Waiting: walk to the kerb, look, and go when there is a gap (or without looking).
-        to_kerb = np.clip(self.wtarget - self.wacross, -w["pace"] * dt, w["pace"] * dt)
+        to_kerb = clip(self.wtarget - self.wacross, -w["pace"] * dt, w["pace"] * dt)
         self.wacross = np.where(waiting, self.wacross + to_kerb, self.wacross)
         for i in np.where(waiting & (np.abs(self.wtarget - self.wacross) < 0.05) & (self.wtimer > 0.6))[0]:
             if self.tick % 12 != i % 12:
@@ -1290,9 +1291,9 @@ class Traffic:
         if over.any():
             c = self.wcorner[over]
             gone = np.hypot(c[:, 3] - c[:, 0], c[:, 4] - c[:, 1])
-            part = np.clip(self.wtarget[over] / np.maximum(gone, 1e-6), 0.0, 1.0)
+            part = clip(self.wtarget[over] / np.maximum(gone, 1e-6), 0.0, 1.0)
             x[over], z[over] = c[:, 0] + (c[:, 3] - c[:, 0]) * part, c[:, 1] + (c[:, 4] - c[:, 1]) * part
-            kerb = np.clip(np.minimum(self.wtarget[over], gone - self.wtarget[over]) / 2.0, 0.0, 1.0)
+            kerb = clip(np.minimum(self.wtarget[over], gone - self.wtarget[over]) / 2.0, 0.0, 1.0)
             y[over] = c[:, 2] + (c[:, 5] - c[:, 2]) * part - 0.14 * kerb
             hx[over], hz[over] = c[:, 3] - c[:, 0], c[:, 4] - c[:, 1]
         waiting_corner = lead & (self.wstate == CORNER_WAIT)
@@ -1321,7 +1322,7 @@ class Traffic:
             y[follower], yaw[follower] = y[of], yaw[of]
             self.wstate[follower], self.wspeed[follower], self.wrun[follower] = self.wstate[of], self.wspeed[of], self.wrun[of]
         turn = (yaw - self.wyaw + math.pi) % (2.0 * math.pi) - math.pi
-        self.wyaw = self.wyaw + (np.clip(turn, -5.0 * dt, 5.0 * dt) if dt > 0.0 else turn)
+        self.wyaw = self.wyaw + (clip(turn, -5.0 * dt, 5.0 * dt) if dt > 0.0 else turn)
         if dt > 0.0:
             self.wvx, self.wvz = (x - self.wx) / dt, (z - self.wz) / dt
             fresh = np.hypot(self.wvx, self.wvz) > 15.0

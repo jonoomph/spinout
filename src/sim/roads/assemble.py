@@ -21,6 +21,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from scipy.spatial import cKDTree
 
+from ..fast import interp
 from . import plan as cfg
 from .alignment import design_profile, path_rng, smooth_centerline
 from .build import RoadSurface, _collect_profile
@@ -77,7 +78,7 @@ class BuiltEdge:
     _tree: object = field(default=None, repr=False)
 
     def height_at(self, s: float) -> float:
-        return float(np.interp(s, self.s, self.surface_y))
+        return float(interp(s, self.s, self.surface_y))
 
     def grade_at(self, s: float) -> float:
         lo, hi = max(s - 1.0, 0.0), min(s + 1.0, float(self.s[-1]))
@@ -86,7 +87,7 @@ class BuiltEdge:
         return (self.height_at(hi) - self.height_at(lo)) / (hi - lo)
 
     def pitch_at(self, s: float) -> float:
-        return float(np.interp(s, self.s, self.pitch))
+        return float(interp(s, self.s, self.pitch))
 
     def plane_heights(self, points) -> np.ndarray:
         """Height of this road's deck plane, carried outwards, at world points ``(k, 2)``.
@@ -133,13 +134,13 @@ class BuiltEdge:
             i -= 1
             d = (x - cx[i]) ** 2 + (z - cz[i]) ** 2
         self._last = i
-        dx, dz = float(self.dirs[i, 0]), float(self.dirs[i, 1])
+        dx, dz = self.dirs.item(i, 0), self.dirs.item(i, 1)
         rx, rz = x - cx[i], z - cz[i]
         along = rx * dx + rz * dz
         offset = -rx * dz + rz * dx
         s = min(max(float(self.s[i]) + along, 0.0), float(self.s[-1]))
-        centre = float(np.interp(s, self.s, self.surface_y))
-        tan = math.tan(float(np.interp(s, self.s, self.pitch)))
+        centre = float(interp(s, self.s, self.surface_y))
+        tan = math.tan(float(interp(s, self.s, self.pitch)))
         if self.edge.spec.cross_pitch_mode == "bank":
             return centre + tan * offset + cfg.ROAD_EPS
         return centre - tan * abs(offset) + cfg.ROAD_EPS
@@ -192,8 +193,21 @@ class NetworkSurface:
                 cells.setdefault(key, []).append(index)
         self._cells = {key: tuple(value) for key, value in cells.items()}
 
+    def places(self) -> tuple:
+        """Where each road was last asked about, which its next search starts from (see ``return_to``)."""
+        joined = [getattr(at, "__self__", None) for part in self.parts for at in getattr(part, "_conform_at", ())]
+        return ([part._last_index for part in self.parts],
+                [(edge, edge._last) for edge in joined if edge is not None and "_last" in edge.__dict__])
+
+    def return_to(self, places: tuple) -> None:
+        """Put the searches back as :meth:`places` found them: for a look that is to leave no trace."""
+        for part, index in zip(self.parts, places[0]):
+            part._last_index = index
+        for edge, index in places[1]:
+            edge._last = index
+
     def _candidates(self, x: float, z: float):
-        return self._cells.get((int(math.floor(x * self._inv)), int(math.floor(z * self._inv))), ())
+        return self._cells.get((math.floor(x * self._inv), math.floor(z * self._inv)), ())
 
     def _pick(self, hits: List[Tuple[float, bool, int]], y: Optional[float]) -> Tuple[float, bool, int]:
         if len(hits) == 1:
@@ -221,8 +235,14 @@ class NetworkSurface:
         y: Optional[float] = None,
     ) -> Optional[Tuple[float, bool, int]]:
         """``(height, on a paved deck, part index)`` under a point, or None."""
+        near = self._candidates(x, z)
+        if len(near) == 1:
+            # One road about, as nearly everywhere: nothing to pick between.
+            index = near[0]
+            hit = self.parts[index].sample(x, z, include_features, tyre)
+            return None if hit is None else (hit[0], hit[1], index)
         hits = []
-        for index in self._candidates(x, z):
+        for index in near:
             hit = self.parts[index].sample(x, z, include_features, tyre)
             if hit is not None:
                 hits.append((hit[0], hit[1], index))

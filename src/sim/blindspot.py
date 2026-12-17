@@ -21,6 +21,7 @@ from typing import NamedTuple
 
 import numpy as np
 
+from .fast import isin
 from .carmodel import mount_pose
 from .traffic.sim import CYCLIST, VEHICLE
 
@@ -66,7 +67,7 @@ def blind_spot(env, zone: BlindSpotZone = BlindSpotZone()) -> BlindSpot:
     if traffic is None or car is None:
         return BlindSpot()
     boxes = traffic.boxes()
-    mask = np.isin(boxes["klass"], (VEHICLE, CYCLIST))
+    mask = isin(boxes["klass"], (VEHICLE, CYCLIST))
     if not mask.any():
         return BlindSpot()
     position, velocity, yaw, length, width, _ = env._ego_box()

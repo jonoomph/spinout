@@ -20,6 +20,7 @@ import math
 
 import numpy as np
 
+from ..fast import clip
 from ..indicators import route_signals
 from ..roads.route import build_route
 
@@ -65,7 +66,7 @@ class PathTable:
 
     def index(self, route: np.ndarray, s: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Array index and fraction for stations ``s`` on routes ``route`` (clamped to each route)."""
-        s = np.clip(s, 0.0, self.length[route] - 1e-3)
+        s = clip(s, 0.0, self.length[route] - 1e-3)
         whole = np.floor(s)
         return (self.base[route] + whole).astype(np.int64), s - whole
 
@@ -94,6 +95,7 @@ def build_paths(world, seed: int, per_start: int = 2) -> PathTable:
     cols = {name: [] for name in ("x", "z", "y", "yaw", "roll", "limit", "bend")}
     base, length, stops, border, signals = [], [], [], [], []
     at = 0
+    built._turns = {}                                  # kept while the routes are made: many share a turn
     for edge in net.edges.values():
         for direction in ((1,) if edge.spec.one_way else (1, -1)):
             for _ in range(per_start):
@@ -127,6 +129,7 @@ def build_paths(world, seed: int, per_start: int = 2) -> PathTable:
                               for item in route.stops if item.get("kind") in ("stop_sign", "signal")])
                 margin = 25.0
                 border.append(not (margin < x[0] < width - margin and margin < z[0] < height - margin))
+    del built._turns
     if not base:
         raise ValueError("no road of this world is long enough to drive along")
     return PathTable(
@@ -214,7 +217,7 @@ class Sidewalks:
         kerb = (1.0 - f) * self.kerb_y[i, col] + f * self.kerb_y[i + 1, col]
         road = (1.0 - f) * self.road_y[i] + f * self.road_y[i + 1]
         on_road = np.abs(across) < half
-        crown = road + (kerb - 0.14 - road) * np.clip(np.abs(across) / np.maximum(half, 1e-6), 0.0, 1.0)
+        crown = road + (kerb - 0.14 - road) * clip(np.abs(across) / np.maximum(half, 1e-6), 0.0, 1.0)
         return np.where(on_road, crown, kerb + 0.012 * (np.abs(across) - half))
 
 

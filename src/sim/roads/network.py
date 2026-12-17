@@ -21,6 +21,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..fast import interp
+
 Point = Tuple[float, float]
 
 
@@ -124,7 +126,7 @@ class Edge:
         """Centreline point at station ``s`` (clamped to the edge)."""
         s = min(max(float(s), 0.0), self.length)
         return np.array(
-            [np.interp(s, self._s, self._arr[:, 0]), np.interp(s, self._s, self._arr[:, 1])]
+            [interp(s, self._s, self._arr[:, 0]), interp(s, self._s, self._arr[:, 1])]
         )
 
     def direction_at(self, s: float, span: float = 1.0) -> np.ndarray:

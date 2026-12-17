@@ -198,6 +198,10 @@ class Route:
     def roll_at(self, s: float) -> float:
         return float(np.interp(s, self.s, self.roll))
 
+    def rolls_at(self, s: np.ndarray) -> np.ndarray:
+        """:meth:`roll_at` for an array of stations."""
+        return np.interp(s, self.s, self.roll)
+
     def speed_limits(self) -> List[dict]:
         """Runs of equal limit: ``{"start_s", "end_s", "speed_mph"}``."""
         if not len(self.s):
@@ -520,6 +524,20 @@ class _Builder:
         dist = float(np.linalg.norm(p1 - p0))
         if dist < 1e-3:
             return
+        # Traffic's routes make the same turns over and over: each is worked out once (``build_paths``).
+        known = self.built.__dict__.get("_turns")
+        key = (*p0.tolist(), float(d0[0]), float(d0[1]), float(h0), *p1.tolist(), float(d1[0]), float(d1[1]), float(h1))
+        made = known.get(key) if known is not None else None
+        if made is None:
+            made = self._drawn_turn(p0, d0, h0, p1, d1, h1, dist)
+            if known is not None:
+                known[key] = made
+        pts, height = made
+        self._add(pts, height, np.zeros(len(pts)), np.full(len(pts), float(mph)),
+                  kerb=self._turn_kerb(d0, d1, len(pts)))
+
+    def _drawn_turn(self, p0, d0, h0, p1, d1, h1, dist: float) -> Tuple[np.ndarray, np.ndarray]:
+        """The line of a turn and its height along it."""
         pts = _eased_turn(p0, np.asarray(d0, dtype=float), p1, np.asarray(d1, dtype=float),
                           clear=self._off_the_kerb(p0, d0, p1, d1) if self.net.template == "town" else None)
         if pts is None:
@@ -535,8 +553,7 @@ class _Builder:
             hit = self.built.surface.query(float(x), float(z), False, None, float(height[i]) + 1.0)
             if hit is not None and abs(hit[0] - height[i]) < 1.5:
                 height[i] = hit[0]
-        self._add(pts, height, np.zeros(len(pts)), np.full(len(pts), float(mph)),
-                  kerb=self._turn_kerb(d0, d1, len(pts)))
+        return pts, height
 
     def _off_the_kerb(self, p0, d0, p1, d1):
         """Whether a turn's line keeps the room from the corner that its lanes have from their own edge.

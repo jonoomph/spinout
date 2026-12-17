@@ -42,6 +42,8 @@ steering.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 import math
 from typing import Optional, Tuple
@@ -192,7 +194,8 @@ def to_device_frame(points: np.ndarray, origin: np.ndarray, forward: np.ndarray,
 def sample_ahead(points: np.ndarray, at: np.ndarray = X_IDXS) -> np.ndarray:
     """Read a line off at set distances ahead.
 
-    ``points`` is ``(n, 3)`` in the device frame, in order along the road.
+    ``points`` is ``(n, 3)`` in the device frame, in order along the road, and
+    ``at`` goes up.
     Returns ``(len(at), 2)``: the line's (y, z) where it crosses each distance
     ahead, NaN where it does not reach, has a gap, or has turned back.
     """
@@ -200,21 +203,23 @@ def sample_ahead(points: np.ndarray, at: np.ndarray = X_IDXS) -> np.ndarray:
     points = np.asarray(points, dtype=float)
     if len(points) < 2:
         return out
-    x = points[:, 0]
-    solid = np.isfinite(points).all(axis=1)
-    for i in range(len(points) - 1):
+    solid = np.isfinite(points).all(axis=1).tolist()
+    rows, wanted = points.tolist(), np.asarray(at, dtype=float).tolist()
+    found = [None] * len(wanted)
+    for i in range(len(rows) - 1):
         if not (solid[i] and solid[i + 1]):
             continue
-        x0, x1 = x[i], x[i + 1]
+        x0, y0, z0 = rows[i]
+        x1, y1, z1 = rows[i + 1]
         if x1 <= x0:
             # A line curling back on itself is behind whatever came before.
             if x1 < x0 - 1.0:
                 break
             continue
-        hit = (at >= x0) & (at <= x1) & np.isnan(out[:, 0])
-        if hit.any():
-            t = ((at[hit] - x0) / (x1 - x0))[:, None]
-            out[hit] = points[i, 1:] + (points[i + 1, 1:] - points[i, 1:]) * t
+        for k in range(bisect_left(wanted, x0), bisect_right(wanted, x1)):
+            if found[k] is None:
+                t = (wanted[k] - x0) / (x1 - x0)
+                found[k] = out[k] = (y0 + (y1 - y0) * t, z0 + (z1 - z0) * t)
     return out
 
 
@@ -288,8 +293,10 @@ class Device:
             axes=np.stack([forward, right, up]),
         )
         if images:
-            frame.road_image = self.image(self.config.road_camera.scaled(image_scale))
-            frame.wide_image = self.image(self.config.wide_camera.scaled(image_scale))
+            shadows = getattr(getattr(env, "render_ctx", None), "sun_shadows", None)
+            with shadows.held() if shadows is not None else nullcontext():
+                frame.road_image = self.image(self.config.road_camera.scaled(image_scale))
+                frame.wide_image = self.image(self.config.wide_camera.scaled(image_scale))
         if ranging and self.radar is not None:
             frame.radar = self.radar.read()
         if ranging and self.lidar is not None:

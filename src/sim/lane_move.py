@@ -145,6 +145,8 @@ class Weave:
         self.d = np.asarray(self.d, dtype=float)
         self._slope = np.gradient(self.d, self.step) if len(self.d) > 1 else np.zeros(len(self.d))
         self._bend = np.gradient(self._slope, self.step) if len(self.d) > 1 else np.zeros(len(self.d))
+        # Read one place at a time, many times a step: plain numbers are quicker to get at.
+        self._curves = self.d.tolist(), self._slope.tolist(), self._bend.tolist()
         peak = int(np.argmax(np.abs(self.d))) if len(self.d) else 0
         self.offset = float(self.d[peak]) if len(self.d) else 0.0
         self.length = peak * self.step
@@ -153,15 +155,16 @@ class Weave:
 
     def sample(self, s: float) -> Tuple[float, float, float]:
         """``(offset, slope, curvature)`` at station ``s``."""
-        if not len(self.d) or s >= self.end_s:
+        d, slope, bend = self._curves
+        if not d or s >= self.end_s:
             return 0.0, 0.0, 0.0
         x = (s - self.start_s) / self.step
         if x <= 0.0:
-            return float(self.d[0]), float(self._slope[0]), float(self._bend[0])
-        i = min(int(x), len(self.d) - 2)
+            return d[0], slope[0], bend[0]
+        i = min(int(x), len(d) - 2)
         f = x - i
-        lerp = lambda a: float(a[i] + (a[i + 1] - a[i]) * f)
-        return lerp(self.d), lerp(self._slope), lerp(self._bend)
+        return (d[i] + (d[i + 1] - d[i]) * f, slope[i] + (slope[i + 1] - slope[i]) * f,
+                bend[i] + (bend[i + 1] - bend[i]) * f)
 
     def done(self, s: float) -> bool:
         return s >= self.end_s

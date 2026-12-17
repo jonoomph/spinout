@@ -47,12 +47,12 @@ a vehicle moving over into the path is followed from the moment it is seen to be
 from __future__ import annotations
 
 import math
-import dataclasses
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Set, Tuple
 
 import numpy as np
 
+from src.sim.fast import clip, isin
 from src.controllers.weave import Block, Shape, fit
 from src.sim.lane_move import Nudge, Weave, nudge_length
 from src.sim.truth import Known
@@ -456,7 +456,7 @@ class Decider:
         t, tick = self._long, g.tick
         v0 = going[:, None]
         # Anything may be slowing to a stop; only a vehicle is taken to go on gathering speed.
-        accel = np.clip(k.accel[idx], -g.max_brake, np.where(vehicle, 3.0, 0.0))
+        accel = clip(k.accel[idx], -g.max_brake, np.where(vehicle, 3.0, 0.0))
         accel = np.where((np.abs(accel) < 0.5) | (going < 0.3), 0.0, accel)[:, None]
         on = np.minimum(t[None, :], np.where(accel < 0.0, v0 / np.maximum(-accel, 1e-6), np.inf))
         up = np.minimum(t[None, :], g.gathers_for)
@@ -565,7 +565,7 @@ class Decider:
             b_hi = np.where(there, np.maximum(b_hi, side_hi[:, j]), b_hi)
         a, b, along, across = a[:, :n], b[:, :n], along[:, :n], across[:, :n]
         bare_lo, bare_hi = b - across, b + across
-        people = np.isin(kind, _PEOPLE)
+        people = isin(kind, _PEOPLE)
         # Air is wanted by the speed the car will be doing when it comes level with each,
         # not the speed it is doing now, a corner or a stop sign short of them.
         level = (a - along)[:, :-1] - g.fore < ego[None, 1:]
@@ -713,7 +713,7 @@ class Decider:
         # (Nor is someone on the sidewalk the car is only slowing a little to pass: with them
         # about, the potholes on the way went unseen until they were under the wheels.  The
         # curve goes no nearer anyone than the line as it is.)
-        mild = np.isin(sc.kind, _PEOPLE) & (air >= sc.least)
+        mild = isin(sc.kind, _PEOPLE) & (air >= sc.least)
         # (Nor, part way along such a curve, is something coming the other way a reason to drop
         # it for a plain move over: the curve is fitted again, to them both.  Turn about, a
         # step each, the two had the line jumping from one side of the lane to the other.)
@@ -772,7 +772,7 @@ class Decider:
                 self.nudge = Nudge(start_s=s, start_offset=here, offset=0.0, length=length, back_s=s + length,
                                    back_length=6.0)
                 self._why = self.reason = "back into lane for oncoming traffic"
-                part = np.clip(sc.ego / max(length, 1e-6), 0.0, 1.0)
+                part = clip(sc.ego / max(length, 1e-6), 0.0, 1.0)
                 laid = here * (1.0 - part * part * (3.0 - 2.0 * part))
                 air, first = self._air(sc, on_line, laid)
                 # What is still in the way once back: only what the road's own line meets.
@@ -1031,7 +1031,7 @@ class Decider:
         if places.size == 0:
             return None
         # The line is laid along the road: how far over the car is follows from how far it has gone.
-        part = np.clip(ego[None, :] / self._length(places - here, v, room, swerve)[:, None], 0.0, 1.0)
+        part = clip(ego[None, :] / self._length(places - here, v, room, swerve)[:, None], 0.0, 1.0)
         d = here + (places[:, None] - here) * part * part * (3.0 - 2.0 * part)
         if self.nudge is not None and not swerve:
             # The place already taken is judged by the line as it is laid, not as a fresh move
@@ -1051,7 +1051,7 @@ class Decider:
             def spared(which: np.ndarray) -> np.ndarray:
                 return np.minimum(np.where(which[None, :], short, np.inf).min(axis=1), 0.0)
 
-            people, vehicles, animals = np.isin(sc.kind, _PEOPLE), sc.kind == VEHICLE, sc.kind == ANIMAL
+            people, vehicles, animals = isin(sc.kind, _PEOPLE), sc.kind == VEHICLE, sc.kind == ANIMAL
             off_road = np.maximum(side * places - on_road, 0.0)
             worth = (1e6 * spared(people) + 1e3 * np.minimum(spared(vehicles), -off_road) + 30.0 * spared(animals)
                      + spared(~people & ~vehicles & ~animals) - 1e-3 * np.abs(places))
@@ -1145,11 +1145,11 @@ class Decider:
             self._passing = None
         self._side = float(np.sign(target))
         kinds = sc.kind[round_whom]
-        self._why = ("swerving round " + ("someone" if np.isin(kinds, _PEOPLE).any() else
+        self._why = ("swerving round " + ("someone" if isin(kinds, _PEOPLE).any() else
                                           "an animal" if (kinds == ANIMAL).any() else "something") if swerve else
                      "making room for oncoming traffic" if ((kinds == VEHICLE) & (sc.speed[round_whom] < -1.0)).any() else
                      "keeping clear of a vehicle" if (kinds == VEHICLE).any() else
-                     "going round someone" if np.isin(kinds, _PEOPLE).any() else
+                     "going round someone" if isin(kinds, _PEOPLE).any() else
                      "going round an animal" if (kinds == ANIMAL).any() else
                      "going round something in the road")
         self.reason = self._why
@@ -1215,7 +1215,7 @@ class Decider:
         within = max(shape.lane_half - g.car_half, 0.0)
         # Nor is anything lying in the road worth going nearer to people for: no curve that
         # leaves them less air than the line as it is does, short of plenty.
-        people = others & np.isin(sc.kind, _PEOPLE)
+        people = others & isin(sc.kind, _PEOPLE)
         was, _ = self._air(sc, meets, laid)
         plenty = float(np.interp(v, [3.0, 15.0], [1.0, 2.0]))
 
@@ -1253,7 +1253,7 @@ class Decider:
         fitted = {}                                          # (the same curve asked for twice is fitted once)
 
         def fit_once(blocks, lo, hi, pass_at):
-            key = (tuple(dataclasses.astuple(b) for b in blocks), lo, hi, pass_at)
+            key = (tuple((b.a_lo, b.a_hi, b.b_lo, b.b_hi, b.margin, b.low) for b in blocks), lo, hi, pass_at)
             if key not in fitted:
                 fitted[key] = fit(blocks, here, slope, lo, hi, pass_at, side, shape, before)
             return fitted[key]

@@ -22,6 +22,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..fast import cross
+
 
 class Part(IntEnum):
     PAINT = 0
@@ -163,7 +165,7 @@ class MeshBuilder:
     def tri(self, a, b, c, out=None) -> None:
         """A triangle; with ``out`` given, wound so that its normal agrees with it."""
         a, b, c = (np.asarray(p, dtype=float) for p in (a, b, c))
-        normal = np.cross(c - a, b - a)
+        normal = cross(c - a, b - a)
         size = np.linalg.norm(normal)
         if size < 1e-12:
             return
@@ -233,7 +235,7 @@ class MeshBuilder:
             u = np.array([0.0, 0.0, 1.0])
         u = u - np.dot(u, axis) * axis
         u /= np.linalg.norm(u)
-        v = np.cross(axis, u)
+        v = cross(axis, u)
         angles = [2.0 * math.pi * (i + 0.5) / sides for i in range(sides)]
         rings = [[p + r * (math.cos(a) * u + squash * math.sin(a) * v) for a in angles]
                  for p, r in ((p0, r0), (p1, r1))]
