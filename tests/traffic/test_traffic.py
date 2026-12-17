@@ -10,7 +10,7 @@ import pytest
 from src.sim.roads.world import build_world
 from src.sim.traffic import CYCLIST, PERSON, VEHICLE, Ego, Traffic, TrafficConfig, build_paths, traffic_config
 from src.sim.traffic.render import INSTANCE_FLOATS, TrafficView, mesh_of, pose_rows
-from src.sim.traffic.sim import person_model, vehicle_model
+from src.sim.traffic.sim import WALKER_CLEAR, person_model, vehicle_model
 
 DT = 1.0 / 60.0
 
@@ -583,7 +583,8 @@ def test_corner_lamps_of_a_car_are_its_turn_signals_and_the_middle_ones_are_not(
 
 
 def test_nobody_walks_or_rides_into_the_players_car(town):
-    # Whoever is crossing, with the car standing square across their way two metres on, stops short of it.
+    # Whoever is crossing, with the car standing square across their way two metres on, stops short of it
+    # (a hand's width off its side: by a car that stands still people may pass that near).
     traffic = Traffic(town, TrafficConfig(vehicles=0, walkers=40, mix="chaotic"), seed=3)
     for k in range(int(120.0 / DT)):
         traffic.step(DT, k * DT, far_away())
@@ -599,7 +600,7 @@ def test_nobody_walks_or_rides_into_the_players_car(town):
     ego = Ego(np.array([middle[0], 0.0, middle[1]]), np.zeros(3), side_on)
     gaps = []
     run(traffic, 6.0, ego, lambda k: gaps.append(float(traffic._ego_gap(traffic.wx[[i]], traffic.wz[[i]], traffic.wradius[[i]])[0])))
-    assert min(gaps) > 0.3
+    assert min(gaps) > 0.1
 
 
 def test_a_vehicle_does_not_drive_into_a_car_standing_turned_with_its_nose_in_the_lane(crossroad):
@@ -624,3 +625,35 @@ def test_a_vehicle_does_not_drive_into_a_car_standing_turned_with_its_nose_in_th
     run(traffic, 20.0, ego, note)
     assert min(nearest) > 0.2
     assert traffic.v[i] < 0.3
+
+
+def test_people_keep_off_the_road_a_creeping_car_is_about_to_cover(town):
+    # By a car standing still people may pass close in front of its bumper; but one creeping up
+    # to its stop (a few centimetres a second) will be there a while later, and they keep out of that.
+    traffic = Traffic(town, TrafficConfig(vehicles=0, walkers=40, mix="calm"), seed=3)
+    run(traffic, 1.0, far_away())
+    i = int(np.flatnonzero(traffic.wklass == PERSON)[0])
+    front = 0.5 * 4.6
+    to_x, to_z = traffic.wx.copy(), traffic.wz.copy()
+    traffic.wx[i], traffic.wz[i] = 2.5, front + 0.6         # off to the side, well clear
+    to_x[i], to_z[i] = 0.0, front + 0.43 + 0.12             # a step to 12 cm before the bumper
+    traffic._ego = Ego(np.zeros(3), np.zeros(3), 0.0)
+    assert not traffic._into_ego(to_x, to_z)[i]
+    traffic._ego = Ego(np.zeros(3), np.array([0.0, 0.0, 0.05]), 0.0)
+    assert traffic._into_ego(to_x, to_z)[i]
+
+
+def test_a_bicycle_is_reckoned_as_long_as_it_is(town):
+    # A bike pointed at the side of the car, its front wheel 20 cm off it: near enough to stop
+    # short, though the rider in the middle of it is a metre away.
+    traffic = Traffic(town, TrafficConfig(vehicles=0, walkers=40, mix="calm"), seed=3)
+    run(traffic, 1.0, far_away())
+    bikes = np.flatnonzero(traffic.wklass == CYCLIST)
+    if not bikes.size:
+        traffic.wklass[0] = CYCLIST
+        bikes = np.array([0])
+    i = int(bikes[0])
+    traffic._ego = Ego(np.zeros(3), np.zeros(3), 0.0)             # facing +z, its side towards +x
+    traffic.wx[i], traffic.wz[i], traffic.wyaw[i] = 0.9 + 0.85 + 0.2, 0.0, -0.5 * math.pi
+    gap = traffic._person_gap(traffic.wx, traffic.wz, 0.0)[i]
+    assert gap < WALKER_CLEAR

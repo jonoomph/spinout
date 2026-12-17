@@ -144,3 +144,24 @@ def test_a_trim_left_from_hard_braking_does_not_hold_the_car_at_rest():
     for _ in range(10):
         throttle, brake = speed.step(telemetry, car, 0.1)
     assert throttle > 0.0 and brake == 0.0
+
+
+def test_pulling_away_downhill_lets_go_of_the_brake():
+    """On a downhill grade the slope gives more than the plan asks to pull away, but only once
+    the car rolls: a touch of brake kept for it held the car at a green light for good."""
+    from types import SimpleNamespace
+
+    from src.controllers.longitudinal import SpeedController
+    from src.sim.control_api import FuturePreview, PlannerTarget, TelemetrySnapshot, VehicleState
+
+    speed = SpeedController()
+    speed._brake = 0.3                     # as holding at the light leaves it
+    pull_away = FuturePreview(speed=tuple(0.013 + 0.01 * i * i for i in range(12)),
+                              long_accel=tuple(0.1 * i for i in range(12)), dt=0.1)
+    telemetry = TelemetrySnapshot(state=VehicleState(v_ego=0.013, pitch=-0.085),   # about 5 degrees down
+                                  target=PlannerTarget(speed=0.013, long_accel=0.0), future=pull_away)
+    car = SimpleNamespace()
+    brake = 1.0
+    for _ in range(40):
+        _, brake = speed.step(telemetry, car, 0.1)
+    assert speed.last_request > 0.0 and brake == 0.0

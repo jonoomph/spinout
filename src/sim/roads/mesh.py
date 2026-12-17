@@ -15,6 +15,7 @@ import math
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 from . import paint
 from . import plan as cfg
@@ -724,6 +725,36 @@ def _ground(terrain, x: float, z: float) -> float:
     ))
 
 
+def _parapet_gaps(built: BuiltNetwork, b: BuiltEdge, grid: _EdgeGrid, side: float) -> np.ndarray:
+    """Where ``b``'s parapet on ``side`` is left out, one flag per row of ``grid``: where a road
+    joins or leaves it there (a ramp's own lane and the taper running on past its tip), so the
+    wall never stands across a lane.
+    """
+    spec = b.edge.spec
+    gaps = np.zeros(len(grid.s), dtype=bool)
+    for zone in _nose_zones(built, b):
+        if zone["side"] != side:
+            continue
+        lo, hi = sorted((zone["s"], zone["s"] + zone["away"] * zone["length"]))
+        gaps |= (grid.s >= lo - 1.0) & (grid.s <= hi + 1.0)
+    line = grid.line(side * (spec.half_width + 0.5 * PARAPET_WIDTH))
+    for junction in built.network.junctions_on(b.edge.id):
+        for leg in junction.legs:
+            if leg.edge == b.edge.id or leg.edge not in built.edges:
+                continue
+            other = built.edges[leg.edge].edge
+            reach = other.spec.half_width + PARAPET_WIDTH
+            path = other.points_at(np.arange(0.0, other.length + 2.0, 2.0))
+            near = np.flatnonzero(cKDTree(path).query(line[:, [0, 2]])[0] < reach + 2.0)
+            for i in near:
+                p = (float(line[i, 0]), float(line[i, 2]))
+                st, off = other.locate(p)
+                foot = other.offset_point(st, off)
+                if abs(off) < reach and math.hypot(p[0] - foot[0], p[1] - foot[1]) < 0.5:
+                    gaps[i] = True
+    return gaps
+
+
 def parapet_boxes(built: BuiltNetwork) -> np.ndarray:
     """The boxes a car runs into along every bridge's two parapets: ``x z yaw half_len half_wid y0 y1``.
 
@@ -741,13 +772,18 @@ def parapet_boxes(built: BuiltNetwork) -> np.ndarray:
             rows = slice(i0, i1 + 1)
             for side in (1.0, -1.0):
                 mid = grid.line(side * (b.edge.spec.half_width + 0.5 * PARAPET_WIDTH))[rows]
-                run = mid[1:] - mid[:-1]
-                centre = 0.5 * (mid[1:] + mid[:-1])
+                gap = _parapet_gaps(built, b, grid, side)[rows]
+                keep = ~(gap[1:] | gap[:-1])
+                if not keep.any():
+                    continue
+                mid0, mid1 = mid[:-1][keep], mid[1:][keep]
+                run = mid1 - mid0
+                centre = 0.5 * (mid1 + mid0)
                 boxes.append(np.column_stack([
                     centre[:, 0], centre[:, 2], np.arctan2(run[:, 0], run[:, 2]),
                     0.5 * np.hypot(run[:, 0], run[:, 2]) + 0.05, np.full(len(run), 0.5 * PARAPET_WIDTH),
-                    np.minimum(mid[:-1, 1], mid[1:, 1]) - DECK_DEPTH,
-                    np.maximum(mid[:-1, 1], mid[1:, 1]) + PARAPET_HEIGHT,
+                    np.minimum(mid0[:, 1], mid1[:, 1]) - DECK_DEPTH,
+                    np.maximum(mid0[:, 1], mid1[:, 1]) + PARAPET_HEIGHT,
                 ]))
     if not boxes:
         return np.zeros((0, 7))
@@ -769,12 +805,17 @@ def _bridge(terrain, built: BuiltNetwork, b: BuiltEdge, grid: _EdgeGrid, i0: int
         outer[:, 1] = inner[:, 1]
         top_in, top_out = inner + up * PARAPET_HEIGHT, outer + up * PARAPET_HEIGHT
         bottom = outer - up * DECK_DEPTH
-        parts.append(_lit(inner[:-1], top_in[:-1], inner[1:], top_in[1:], CONCRETE))
-        parts.append(_lit(top_in[:-1], top_out[:-1], top_in[1:], top_out[1:], CONCRETE))
         parts.append(_lit(top_out[:-1], bottom[:-1], top_out[1:], bottom[1:], CONCRETE))
-        # The wall's two ends, so it is not hollow seen from the road leading on.
-        for i in (0, -1):
-            parts.append(_lit([inner[i]], [top_in[i]], [outer[i]], [top_out[i]], CONCRETE))
+        # The wall itself, broken where a road joins or leaves (as its boxes are).
+        gap = _parapet_gaps(built, b, grid, side)[rows]
+        for a, e in _runs(~(np.concatenate((gap[1:] | gap[:-1], [True])))):
+            e += 1
+            w = slice(a, e + 1)
+            parts.append(_lit(inner[w][:-1], top_in[w][:-1], inner[w][1:], top_in[w][1:], CONCRETE))
+            parts.append(_lit(top_in[w][:-1], top_out[w][:-1], top_in[w][1:], top_out[w][1:], CONCRETE))
+            # The wall's two ends, so it is not hollow seen from the road leading on.
+            for i in (a, e):
+                parts.append(_lit([inner[i]], [top_in[i]], [outer[i]], [top_out[i]], CONCRETE))
         bottoms.append(bottom)
     parts.append(_lit(bottoms[0][:-1], bottoms[1][:-1], bottoms[0][1:], bottoms[1][1:], CONCRETE_DARK))
     # Abutment walls where the bridge meets the ground.

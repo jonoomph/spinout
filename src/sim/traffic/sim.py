@@ -59,6 +59,12 @@ EGO_LOOK_S = 1.5                      # seconds ahead a vehicle checks its own w
 EGO_BESIDE = 0.8                      # metres: alongside the player's car nearer than this, a vehicle steers no nearer
 WALKER_AHEAD_S = 1.0  # seconds of the player's car's travel ahead of it that nobody on foot or on a bike steps into
 WALKER_CLEAR = 0.4                   # metres nobody on foot or on a bike steps nearer the player's car than
+WALKER_STILL_CLEAR = 0.03            # ...when it is standing still: they pass in front of it this near (the rings are wider than a bike)
+EGO_STILL = 0.3                      # m/s: the player's car slower than this is standing still
+EGO_STILL_ENDS = 0.4                 # m: how far in from each end of it that is (a corner is rounded closer)
+WALKER_STILL_AHEAD_S = 6.0           # ...and the seconds of its creeping on that they keep out of
+BIKE_RING, BIKE_RING_AT = 0.43, 0.55  # m: a bicycle's ends, as rings this wide this far from its middle
+WALKER_BOX_RING = 0.43               # m: the ring round someone on foot's box (0.6 m square) as the car meets it
 SIDEWAYS_PER_FORWARD = 0.12   # a vehicle moves sideways at most this share of its forward speed (about 7 degrees off its heading)
 
 
@@ -1405,7 +1411,7 @@ class Traffic:
         gap = np.full(np.shape(x), np.inf)
         # The body where it is, and (with ``ahead_s``) where it will be along the curve it is
         # driving, every few metres over that time: a car turning sweeps the road to its side.
-        steps = int(min(math.ceil(abs(speed) * ahead_s / 3.0), 12)) + 1 if ahead_s > 0.0 and abs(speed) > 0.1 else 1
+        steps = int(min(math.ceil(abs(speed) * ahead_s / 3.0), 12)) + 1 if ahead_s > 0.0 and abs(speed) * ahead_s > 0.05 else 1
         for t in np.linspace(0.0, ahead_s, steps) if steps > 1 else (0.0,):
             yaw = ego.yaw + turn * t
             if abs(turn) > 1e-3:
@@ -1420,13 +1426,44 @@ class Traffic:
             gap = np.minimum(gap, np.hypot(np.maximum(along, 0.0), np.maximum(across, 0.0)))
         return gap - radius
 
+    def _person_gap(self, x: np.ndarray, z: np.ndarray, ahead_s: float) -> np.ndarray:
+        """How far each person at ``(x, z)`` is from the player's car (and the road it covers in
+        ``ahead_s``) [m], by the box the car meets them as.  Someone on a bicycle is the bicycle: three rings along it, as long as
+        it is, not one ring about the rider.  (One ring of the rider's width left the front wheel
+        of a bike pointed at the car a hand's width further in than was reckoned, and a cyclist
+        who had stopped short of a car turning beside them was hit all the same.)"""
+        bike = self.wklass == CYCLIST
+        # (Someone on foot is a box too, as the car meets them: its corners, not a ring about them.)
+        gap = self._ego_gap(x, z, np.where(bike, BIKE_RING, np.maximum(self.wradius, WALKER_BOX_RING)), ahead_s)
+        if bike.any():
+            fx, fz = np.sin(self.wyaw), np.cos(self.wyaw)
+            for k in (-BIKE_RING_AT, BIKE_RING_AT):
+                ring = self._ego_gap(x + fx * k, z + fz * k, BIKE_RING, ahead_s)
+                gap = np.where(bike, np.minimum(gap, ring), gap)
+        return gap
+
     def _into_ego(self, x: np.ndarray, z: np.ndarray) -> np.ndarray:
         """Which people stepping to ``(x, z)`` would step into the player's car, or into the road it
         is about to cover: nobody steps in from outside, and nobody already that near steps nearer.
-        (They may cut across in front of it, run at it or behind it, but they stop short of it.)"""
-        now = self._ego_gap(self.wx, self.wz, self.wradius, WALKER_AHEAD_S)
-        then = self._ego_gap(x, z, self.wradius, WALKER_AHEAD_S)
-        return (then < WALKER_CLEAR) & ((now >= WALKER_CLEAR) | (then < now - 1e-6))
+        (They may cut across in front of it, run at it or behind it, but they stop short of it.)
+        By a car standing still they may pass as near as :data:`WALKER_STILL_CLEAR`: someone
+        crossing in front of its bumper, stopped there for keeping their distance, and the car
+        waiting for them to cross, stood face to face for good."""
+        now = self._person_gap(self.wx, self.wz, WALKER_AHEAD_S)
+        then = self._person_gap(x, z, WALKER_AHEAD_S)
+        held = (then < WALKER_CLEAR) & ((now >= WALKER_CLEAR) | (then < now - 1e-6))
+        ego = getattr(self, "_ego", None)
+        if ego is not None and math.hypot(float(ego.velocity[0]), float(ego.velocity[2])) < EGO_STILL:
+            # (Clear of where it will have crept to a while later, as well: a car inching up
+            # to its stop touched someone it had let pass that near.)
+            near = self._person_gap(x, z, WALKER_STILL_AHEAD_S) < WALKER_STILL_CLEAR
+            # ...but only past its ends, where they cross: beside it they keep their distance, for a
+            # car pulling away on full lock swings its side out (into someone stood by its door).
+            fx, fz = math.sin(ego.yaw), math.cos(ego.yaw)
+            along = (np.asarray(x) - ego.position[0]) * fx + (np.asarray(z) - ego.position[2]) * fz
+            beside = np.abs(along) < 0.5 * ego.length - EGO_STILL_ENDS
+            held &= (then < WALKER_STILL_CLEAR) | near | beside
+        return held
 
     def _gap_at(self, x: float, z: float, seconds: float) -> bool:
         """Whether nothing on wheels will reach ``(x, z)`` within ``seconds``."""

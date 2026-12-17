@@ -912,7 +912,8 @@ class RoadSurface:
         for at, direction, radius in self._flares:
             d = (at - s) * direction  # distance before the road's end
             if 0.0 <= d < radius:
-                extra = max(extra, radius - math.sqrt(radius * radius - (radius - d) ** 2))
+                # (Never below nought: at the very end, ``d`` -0.0, the two squares differed in their last digit.)
+                extra = max(extra, radius - math.sqrt(max(radius * radius - (radius - d) ** 2, 0.0)))
             elif -0.5 <= d < 0.0:
                 extra = max(extra, radius)
         return extra

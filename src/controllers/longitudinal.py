@@ -108,6 +108,8 @@ class SpeedGains:
         the time the pedals and powertrain take to respond [s]
       release_seconds: the brake is let go when the plan starts moving within
         this long [s]
+      pull_away_speed: below this, asked to speed up, the car is never braked, whatever
+        the slope would give [m/s]
     """
 
     kp: float = 0.9
@@ -128,6 +130,7 @@ class SpeedGains:
     hold_rate: float = 0.5
     lead_seconds: float = 0.2
     release_seconds: float = 1.0
+    pull_away_speed: float = 0.3
 
 
 class SpeedController:
@@ -251,6 +254,12 @@ class SpeedController:
             if drive >= 0.0:
                 throttle_goal = drive / max(model.accel_at_full_throttle(v), 1e-3)
                 brake_goal = 0.0
+            elif request > 0.0 and abs(v) < g.pull_away_speed:
+                # Pulling away downhill: the slope gives more than is asked, but only once the
+                # car rolls, and a brake (however light) holds a car that stands.  Off the brake
+                # and let it go.  (A touch of brake kept for the slope had the car stand at a
+                # green light on a hill for good.)
+                throttle_goal, brake_goal = 0.0, 0.0
             elif drive > -g.coast_band:
                 throttle_goal, brake_goal = 0.0, 0.0
             else:

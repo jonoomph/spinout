@@ -268,3 +268,21 @@ def test_a_bridge_parapet_is_solid():
     x, z = b.edge.points_at(np.array([s]), 0.0)[0]
     assert find_hit(np.array([x, y + 0.7, z]), STILL, math.atan2(*b.dirs[i]), 2.3, 0.9, y + 0.2, 1.5,
                     obstacles=env.obstacles) is None
+
+
+@pytest.mark.slow
+def test_a_bridge_parapet_is_open_where_a_ramp_leaves_it():
+    """Where an exit ramp leaves a highway on a bridge, the parapet stops short of the ramp's
+    lane: it ran on along the bridge's edge, across the ramp, and a car taking the exit hit it."""
+    env = Environment({"seed": 320, "traffic": None, "parked": "none", "debris": "none"}, mode="eval")
+    env.reset(seed=320)
+    world = env.world
+    assert len(world.parapet_boxes)
+    ramp = world.built.edges[2].edge
+    assert ramp.spec.road_class == "ramp"
+    for s in np.arange(0.0, 80.0, 2.0):
+        x, z = ramp.point_at(float(s))
+        y = world.built.surface.query(float(x), float(z), False)[0]
+        yaw = math.atan2(*ramp.direction_at(float(s)))
+        assert find_hit(np.array([x, y + 0.7, z]), STILL, yaw, 2.3, 0.9, y + 0.2, 1.5,
+                        obstacles=env.obstacles) is None, f"a wall across the ramp {s:.0f} m along"
