@@ -115,7 +115,7 @@ Open: the CPU, RAM and disk of the 5070 machine. The sims are likely to be the l
 - [x] **Rain and fog** shorten how far off anything is known (`truth.sight_in`), by the same sum the pictures are drawn with (`sky.fog_density`). Checked against the long-range pictures.
 - [x] **Running a stop sign or a red light** costs up to 120 or 200 (`src/sim/rules.py`), by what it really showed.
 - [x] **Night:** people, cyclists, animals and things in the road are known only within the headlights, about 38 m (measured: plain at 35 m, all but gone at 45 m). Vehicles are known by their lamps. The expert drives no faster than it can stop in what it sees, about 34 mph, except on highways posted above 55 mph.
-- [ ] **The branch score.** The sim's own cost cannot rank branches: it counts time and penalties, so standing still costs no more than driving. With lost progress added, speeding up still came out best in scenes with no crash (measured). It needs lost progress, near misses, nothing to gain above the planned speed, and harsh braking.
+- [x] **The branch score** (`src/sim/score.py`): penalties, seconds lost against the planner's top speed, speeding, harsh braking and cornering, and near misses. In seven short scenes the sensible choice came out cheapest, and the expert was charged no near miss in 3 km of ordinary driving (measured). Leaving the road is not counted yet unless something is hit: add that before branching on sideways choices. The sim's own cost cannot rank branches, because standing still costs no more than driving.
 - [ ] **Rewind** as a part of the sim, with a test that a replay matches exactly (see [Implementation notes](#implementation-notes)).
 - [ ] **Placement** with a free-space check, and limits that tighten with speed.
 - [ ] **Beside the car:** someone who leaves the side of the 120° view is forgotten after 1.5 s. Seed 596: the car turned left across a cyclist riding 7 m to its left.
@@ -335,6 +335,8 @@ The day before, 32 random two-minute drives, seeds 9000–9031, random traffic, 
 - **Seed 9018:** hit a wall at about 11 mph after a highway exit, about 1.8 m off its line. Cause not found.
 - **Seed 9007:** moved out about 1.5 m, stopped at 29 m to give way, and never set off again.
 - Two failures in 32 is about 6%, but the true rate could be anywhere from 2% to 20%.
+
+Found since: country seed 5 (`--world country --seed 5`): at 60 mph at night it swerved for a bag on the road, hit the bag anyway, then a wall at 47 mph, 31 s in (17 December). Not fixed.
 
 Do not train on the expert's crashes and stuck drives. Put them on its bug list.
 
