@@ -373,7 +373,9 @@ def test_merge_path_is_never_too_tight_to_steer():
         curvature = [
             abs(path.sample(float(d))[2]) for d in np.linspace(0.1 * path.length, path.length, 200)
         ]
-        assert max(curvature) <= limits.max_curvature * 1.05, (offset, slope)
+        # (A car heading away turns back as tightly as it may then, still well within its lock.)
+        most = limits.max_curvature if path.brakes <= 0.0 else limits.turn_back_curvature
+        assert max(curvature) <= most * 1.05, (offset, slope)
 
 
 def test_driving_line_leaves_along_the_nose_of_a_stopped_car():
@@ -1440,3 +1442,75 @@ def test_pid_follows_road_roll(label, speed_mph, max_err):
     """PID must hold a straight target through smooth left/right road roll."""
     ok, msg = _run_road_roll_trial(label, target_speed_mph=speed_mph, max_roll_error_m=max_err)
     assert ok, msg
+
+
+@pytest.mark.parametrize("speed, degrees", [(15.0, 3.0), (25.0, 3.0), (15.0, 6.0)])
+def test_a_small_correction_comes_back_without_slowing(speed, degrees):
+    """Drifting a little off, the line steers back within a lane's width or so, at speed."""
+    path = MergePath(offset=0.7, slope=math.tan(math.radians(degrees)), curvature=0.0, speed=speed)
+
+    assert path.brakes == 0.0 and path.speed_caps() is None
+    assert path.swing() <= MergeLimits().firmer_stray
+
+
+@pytest.mark.parametrize("speed", [8.0, 15.0, 25.0, 33.0])
+@pytest.mark.parametrize("degrees", [20.0, 35.0, 60.0, 90.0])
+def test_heading_well_away_the_line_turns_back_at_once_and_slows(speed, degrees):
+    """Heading off the road, the line turns back near the car (it once went kilometres out
+    across a field at the comfortable lateral acceleration of a lane change), slowing for it."""
+    path = MergePath(offset=1.0, slope=math.tan(min(math.radians(degrees), 1.2)), curvature=0.0, speed=speed)
+    swing = path.swing()
+    # No further than a firm turn back, slowing, would take the car (with a little to spare).
+    lateral = speed * math.sin(min(math.radians(degrees), 1.2))
+    assert swing < 1.6 * lateral * lateral / (2.0 * 3.0) + 4.0, swing
+    assert path.length < 400.0                      # (at 75 mph, heading straight off the road)
+    distances, speeds = path.speed_caps()
+    assert speeds.min() < speed - 1.0
+    # It ends on the road line, straight along it, without crossing far to the other side.
+    offsets = np.array([path.sample(float(d))[0] for d in np.linspace(0.0, path.length, 400)])
+    assert offsets.min() > -1.0
+    assert path.sample(path.length - 0.01) == pytest.approx((0.0, 0.0, 0.0), abs=0.05)
+
+
+def _steered_off(mph: float, steer: float, seconds: float):
+    """Drive a straight road under the controller, steer off by hand, let go: offsets, speeds."""
+    from src.controllers.pid import PIDDriveController
+
+    env = Environment({"flat": True, "dt": 0.02, "substeps": 1, "traffic": False}, mode="train")
+    env.reset()
+    center_x = configure_flat_drive_line(env, speed_mph=mph)
+    v = mph * 0.447
+    env.car.body.pos[0], env.car.body.pos[2] = center_x, 60.0
+    env.car.body.vel[:] = (0.0, 0.0, v)
+    for wheel in env.car.wheels:
+        wheel.ang_vel = v / wheel.radius
+    env._prev_velocity = env.car.body.vel.copy()  # type: ignore[attr-defined]
+    env._refresh_initial_telemetry()  # type: ignore[attr-defined]
+    controller = PIDDriveController()
+    controller.attach(env)
+    env.attach_controller(controller)
+    controller.enable()
+    for _ in range(100):
+        env.step(DriverCommand())
+    for _ in range(int(seconds / 0.02)):
+        env.step(DriverCommand(steer=steer))
+    offsets, speeds = [], []
+    for _ in range(int(20.0 / 0.02)):
+        env.step(DriverCommand())
+        offsets.append(float(env.car.body.pos[0]) - center_x)
+        speeds.append(math.hypot(float(env.car.body.vel[0]), float(env.car.body.vel[2])))
+    return v, np.abs(offsets), np.array(speeds)
+
+
+def test_a_small_steer_off_by_hand_is_taken_back_at_speed():
+    v, offsets, speeds = _steered_off(35.0, 0.15, 1.0)
+    assert offsets.max() < 3.0 and offsets[-250:].max() < 0.3
+    assert speeds.min() > v - 1.0                                   # not slowed for
+
+
+def test_a_hard_steer_off_by_hand_is_taken_back_near_where_the_car_is():
+    # 55 mph, steered off hard: the line went 100 m out across the field and the car with it.
+    v, offsets, speeds = _steered_off(55.0, 0.4, 1.5)
+    assert offsets.max() < 35.0
+    assert offsets[-250:].max() < 0.5                               # back on the line in 15 s
+    assert speeds.min() < 0.5 * v                                   # slowed to turn back

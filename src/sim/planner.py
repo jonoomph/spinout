@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from typing import Any, Callable, Iterable, List, Sequence, Tuple
 
@@ -12,6 +12,9 @@ from .control_api import FuturePreview, PlannerTarget
 from .lane_move import LaneMove, Nudge
 from .merge_path import MergeLimits, MergePath
 from .speed_plan import ComfortLimits, SpeedPlanner, StopPoint, curve_speed_cap
+
+# What the tyres hold sideways on dry asphalt [m/s^2] (``physics.py`` grips at 1.2 times the road's).
+DRY_TYRES = 9.81 * 1.2
 
 _MPH_TO_MPS = 0.44704
 
@@ -431,6 +434,8 @@ class PlannerPreviewer:
 
     def clear_merge(self) -> None:
         self._merge = None
+        if self.speed is not None:
+            self.speed.set_extra_cap(None)
 
     def plan_merge(
         self,
@@ -461,9 +466,21 @@ class PlannerPreviewer:
         # Size the manoeuvre for the speed the car is heading to, so a merge
         # planned while pulling away is not too sharp once it is up to speed.
         sizing_speed = max(speed, 0.5 * self._speed_limit_at(s_now))
+        limits = self.merge_limits
+        if self.tyres is not None:
+            # A firmer way back asks no more of the tyres than they give here (dry asphalt's in full).
+            share = min(float(self.tyres) / DRY_TYRES, 1.0)
+            limits = replace(limits, firmer=(limits.firmer[0] * share, limits.firmer[1]),
+                             turn_back=limits.turn_back * share, turn_back_brake=limits.turn_back_brake * share)
         self._merge = MergePath(road_error - self.line_shift - self.lane_move_at(s_now), slope, curvature,
-                                sizing_speed, self.merge_limits)
+                                sizing_speed, limits, now=speed)
         self._merge_start_s = s_now
+        # A way back that slows the car: the speed plan keeps to it.
+        caps = self._merge.speed_caps()
+        if caps is not None and float(np.min(caps[1])) >= speed:
+            caps = None
+        if self.speed is not None:
+            self.speed.set_extra_cap(None if caps is None else (caps[0] + s_now, caps[1]))
 
     def update_merge(
         self,

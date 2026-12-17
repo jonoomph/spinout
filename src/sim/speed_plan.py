@@ -436,8 +436,29 @@ class SpeedPlanner:
         #: Stops short of road users in the way, by who they are (see :meth:`set_hazards`).
         self.hazards: dict = {}
         self._hazards_moved = False
+        #: Speeds to keep under for a while, beyond the route's own: ``(stations, speeds)`` or None.
+        self.extra_cap: Optional[tuple] = None
 
     # ------------------------------------------------------------------
+
+    def set_extra_cap(self, caps: Optional[tuple]) -> None:
+        """Keep under ``caps`` too, ``(stations, speeds)`` (a firmer way back to the road), or None.
+
+        The plan is redrawn when one appears or goes, or when its slowest point moves by more
+        than half a metre a second or three metres.
+        """
+        old = self.extra_cap
+        if caps is not None:
+            caps = (np.asarray(caps[0], dtype=float), np.asarray(caps[1], dtype=float))
+            if len(caps[0]) < 2:
+                caps = None
+        self.extra_cap = caps
+        if (old is None) != (caps is None):
+            self._hazards_moved = True
+        elif caps is not None:
+            i, j = int(np.argmin(old[1])), int(np.argmin(caps[1]))
+            if abs(old[1][i] - caps[1][j]) > 0.5 or abs(old[0][i] - caps[0][j]) > 3.0:
+                self._hazards_moved = True
 
     def set_hazards(self, stations: dict) -> None:
         """Where to stop short of road users in the car's way: ``{who: station}``.
@@ -482,6 +503,7 @@ class SpeedPlanner:
         self.replans = 0
         self.hazards = {}
         self._hazards_moved = False
+        self.extra_cap = None
 
     @property
     def ready(self) -> bool:
@@ -624,6 +646,9 @@ class SpeedPlanner:
         if len(grid) < 2:
             grid = np.array([s_now, s_now + 1.0])
         cap = np.interp(grid, self.s, self.cap)
+        if self.extra_cap is not None:
+            at, most = self.extra_cap
+            cap = np.minimum(cap, np.interp(grid, at, most, left=np.inf, right=np.inf))
         coast = None
         if getattr(self, "coast", None) is not None:
             coast = np.interp(grid, self.s, self.coast.astype(float)) > 0.5

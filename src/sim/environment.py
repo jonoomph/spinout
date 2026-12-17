@@ -2768,9 +2768,18 @@ class Environment:
         # Driving line: while nobody is following it, it is re-drawn from under
         # the car every step; once a controller is following it is held in place.
         state_now = self._compute_state(self._prev_velocity)
+        # The line leaves the way the car is going: a car sliding sideways (after a hard steer)
+        # goes where it travels, not where its nose points, and a line along the nose ran on out.
+        vel = self.car.body.vel
+        course = state_now.yaw
+        if state_now.v_ego > 1.0:
+            slip = (math.atan2(float(vel[0]), float(vel[2])) - course + math.pi) % (2.0 * math.pi) - math.pi
+            # (Only when it really slides: in an ordinary bend the tyres' small slip angle is no matter.)
+            sliding = min(max((abs(slip) - 0.04) / 0.06, 0.0), 1.0)
+            course += min((state_now.v_ego - 1.0) / 3.0, 1.0) * sliding * slip
         self._planner.update_merge(
             self.car.body.pos,
-            state_now.yaw,
+            course,
             state_now.speed,
             -state_now.v_ego * state_now.yaw_rate,
             hold=following and not resuming,
