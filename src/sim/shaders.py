@@ -28,9 +28,12 @@ vertex_shader = '''
 #version 330
 in vec3  in_vert;
 in vec4  in_color;
-// Optional: meshes without it are lit as flat ground.  (What a mesh leaves out is read as whatever
-// the card has in that slot: in slot 2, an NVIDIA card has (0, 0, 1), a wall facing north.)
+// Optional: meshes without it are lit as flat ground, and say so with ``has_normals`` 0.  (What a
+// mesh leaves out is read as whatever the card has in that slot, and no slot can be trusted: in
+// slot 2 an NVIDIA card has (0, 0, 1), a wall facing north; and once the relief, which has normals,
+// has been drawn, what is left in its slot is undefined.)
 layout(location = 12) in vec3 in_normal;
+uniform float has_normals;
 uniform mat4 mvp;
 uniform vec3 cam_pos;
 uniform float point_size;
@@ -45,7 +48,7 @@ void main() {
     color = in_color;
     dist  = length(in_vert - cam_pos);
     v_pos = in_vert;
-    v_normal = in_normal;
+    v_normal = has_normals > 0.5 ? in_normal : vec3(0.0);
 }
 '''
 

@@ -1971,8 +1971,33 @@ class Environment:
 
         if self.__dict__.get("hud") is None or self.hud.size != (self.width, self.height):
             self.hud = Hud((self.width, self.height))
+        self._first_draw()
 
         self._set_status(1.0, "Starting engines...")
+
+    def _first_draw(self) -> None:
+        """Draw a speck of ground out of sight, once, before any picture is taken.
+
+        A software renderer (Mesa's llvmpipe) builds a program's shader afresh for the values it
+        is first drawn with, and that first build rounds the light a shade differently from the
+        ones after it.  With a window the window's own picture came first and took it; without
+        one the car cameras' first picture did, and came out one way or another (a pixel of road
+        one level apart), so a drive's pictures depended on whether a window was drawn.
+        """
+        scene = self.render_ctx
+        ctx = scene.ctx
+        before = ctx.fbo
+        target = ctx.framebuffer(color_attachments=[ctx.texture((1, 1), 3)],
+                                 depth_attachment=ctx.depth_renderbuffer((1, 1)))
+        try:
+            target.use()
+            ctx.clear(depth=1.0)
+            scene.render_terrain(self.t_vao, np.eye(4, dtype="f4"), scene.road_noise, vertices=3)
+        finally:
+            before.use()
+            for attachment in (*target.color_attachments, target.depth_attachment):
+                attachment.release()
+            target.release()
 
     def _render(self, dt: float) -> None:
         import pygame
@@ -2147,7 +2172,13 @@ class Environment:
                 target = ctx.fbo
                 if painted:
                     target.depth_mask = False
+                # Only the relief has normals of its own: the rest are lit as flat (see the shader).
+                normals = name == "relief" and "has_normals" in vao.program
+                if normals:
+                    vao.program["has_normals"].value = 1.0
                 scene.render_terrain(vao, mvp, noise, paint_mode=PAINT_MODES.get(name, 0) if scene.mode != 0 else 0)
+                if normals:
+                    vao.program["has_normals"].value = 0.0      # the program is shared: leave it plain
                 if painted:
                     target.depth_mask = True
 
