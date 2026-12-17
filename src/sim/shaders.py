@@ -312,7 +312,10 @@ void main() {
 
     // slightly darker diffuse when wet
     float w = clamp(wetness, 0.0, 1.0);
-    vec3 albedo = decoded(in_color.rgb) * mix(1.0, 0.85, w);
+    // (A lit lamp's colour comes one over: the light falling on it falls on its own colour, not on
+    // that, or a brake lamp, two parts red to one of green and blue, came out pink.)
+    vec3 lens = in_color.r > 1.001 ? in_color.rgb - 1.0 : in_color.rgb;
+    vec3 albedo = decoded(lens) * mix(1.0, 0.85, w);
     vec3 lambert = albedo * (sky_lit(N) + 0.75 * NdotL * light_color);
 
     // headlights

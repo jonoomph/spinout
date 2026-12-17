@@ -135,7 +135,10 @@ void main() {
     float w = clamp(wetness, 0.0, 1.0);
 
     // The same light as the plain shader, worked per pixel.
-    vec3 albedo = decoded(v_color.rgb) * mix(1.0, 0.85, w);
+    // (A lit lamp's colour comes one over: the light falling on it falls on its own colour, not on
+    // that, or a brake lamp, two parts red to one of green and blue, came out pink.)
+    vec3 lens = v_color.r > 1.001 ? v_color.rgb - 1.0 : v_color.rgb;
+    vec3 albedo = decoded(lens) * mix(1.0, 0.85, w);
     // The car's own shadow on itself is left out: its map is for the ground round it.
     vec3 col = albedo * (sky_lit(N) + 0.75 * max(dot(N, L), 0.0) * world_visible(v_pos, N) * light_color);
     vec3 Hdir = normalize(headlight_dir);
