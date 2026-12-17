@@ -254,8 +254,13 @@ class NetworkSurface:
         hit = self.query(x, z, include_features, None, y)
         return None if hit is None else hit[0]
 
+    # The bank of snow where a tyre was last asked about (see ``RoadSurface.last_bank``).
+    last_bank = (0.0, 0.0)
+
     def contact_height(self, x, z, vx, vz, radius, y: Optional[float] = None):
+        """Where a tyre rests (see ``RoadSurface.contact_height``); and sets ``last_bank``."""
         hit = self.query(x, z, True, (vx, vz, radius), y)
+        self.last_bank = (0.0, 0.0) if hit is None else self.parts[hit[2]].last_bank
         return None if hit is None else hit[0]
 
     def open_ground(self, x: float, z: float, y: Optional[float] = None) -> bool:

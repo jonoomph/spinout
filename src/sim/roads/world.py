@@ -300,10 +300,11 @@ def build_world(
     snow = None
     if terrain_kwargs.get("terrain_type") == "snow" and not plain:
         from .roadworks import network_seed
-        from .snow import plan_snow, stamp_grip
+        from .snow import lay_banks, plan_snow, stamp_grip
 
         snow = plan_snow(built, network_seed(network), frozen)
         stamp_grip(terrain, built, snow, road_friction)
+        lay_banks(built, snow)
     network.closures = [] if plain or trail else plan_closures(network, convention)
     route = build_route(built, rng, terrain, convention=convention)
     plan = route_plan(built, route)

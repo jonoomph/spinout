@@ -16,8 +16,11 @@ drifted, where the sun has cleared it, where nobody has driven yet.
 The wheel tracks are wet: slush, shining even on a dry day, holding water when
 it rains (``wetroad.py``); the snow itself is dry.  Lines and marks are under
 the snow; it is drawn over them.  Snow takes grip away, by how much lies where
-the wheels run (see :func:`SnowRoad.grip`).  The banks are only seen: a car
-goes through them.
+the wheels run (see :func:`SnowRoad.grip`).  The banks are soft: a wheel that
+runs into one rides partway up it, sinks through the rest, slips on it and is
+held back by the snow it ploughs (see :meth:`SnowRoad.bank_at`), so a car that
+drifts into a bank is slowed and pulled round into it.  No bank lies on another
+road: not across a ramp where it runs beside the highway, nor at a junction.
 
 Some snowy worlds (``FROZEN_SHARE``) are frozen as well: the bridges are glazed
 with ice from end to end (they freeze first, with cold air under them too),
@@ -33,10 +36,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from ..fast import interp
 from . import plan as cfg
 from .paint import CHANNEL_B, wander
 from .trails import track_offsets
@@ -76,6 +80,10 @@ STEP_FINE, STEP = 0.12, 0.4   # m between samples across: in and by the tracks, 
 TRACK_HALF_WIDTH = 0.30        # m: half the width a tyre clears
 SNOW_LIFT = cfg.LINE_EPS + 0.012   # m above the pavement: over the paint and the marks
 SLUSH_LIFT = SNOW_LIFT + 0.002
+# A wheel in a bank (see ``SnowRoad.bank_at``) rides up on this share of the bank's height, and
+# no higher; the rest it sinks through, and ploughs (see ``BANK_DRAG`` in ``physics.py``).
+BANK_SUPPORT = 0.35
+BANK_SUPPORT_MAX = 0.22
 BANK_ROWS = 2
 BANK_ACROSS = 9
 
@@ -91,6 +99,9 @@ class SnowRoad:
     bank: np.ndarray         # m: how high the banks are (each side its own)
     bank_left: np.ndarray
     drift: np.ndarray        # m: how the tracks wander across
+    # m from the centreline to each bank's foot, and its width, right then left (as ``bank``).
+    bank_start: Optional[np.ndarray] = None
+    bank_width: Optional[np.ndarray] = None
     # Ice on it (only in a frozen world): ``(from, to, right, left)`` station and offset ranges.
     sheets: List[tuple] = field(default_factory=list)
 
@@ -115,6 +126,31 @@ class SnowRoad:
             return mu
         iced = self.iced(s, offset)
         return np.where(iced, min(ICE_GRIP, road_grip), mu)
+
+    def bank_at(self, s: float, offset: float) -> Tuple[float, float]:
+        """The bank at one point beside the road: ``(how high its snow stands, how high it
+        holds a wheel up)``, in metres; ``(0, 0)`` where there is none.
+
+        Snow in a bank is loose: a wheel sinks most of the way through it and ploughs it
+        aside.  It rides up on the packed part, ``BANK_SUPPORT`` of its height and never
+        more than ``BANK_SUPPORT_MAX``, rising and falling smoothly across it (the face
+        the plow cut gives way under a wheel, though it is drawn steep).
+        """
+        if self.bank_start is None:
+            return 0.0, 0.0
+        i = 0 if offset < 0.0 else 1
+        stations = self.stations
+        start = float(interp(s, stations, self.bank_start[i]))
+        width = float(interp(s, stations, self.bank_width[i]))
+        u = (abs(offset) - start) / max(width, 1e-6)
+        if u <= 0.0 or u >= 1.0:
+            return 0.0, 0.0
+        tall = float(interp(s, stations, self.bank_left if i else self.bank))
+        if tall < 0.02:
+            return 0.0, 0.0
+        snow = tall * math.sin(math.pi * u ** 0.7) ** 0.8
+        hold = min(BANK_SUPPORT * tall, BANK_SUPPORT_MAX) * math.sin(math.pi * u) ** 2
+        return snow, hold
 
     def iced(self, s, offset=None) -> np.ndarray:
         """Whether there is ice at stations ``s`` (anywhere across, or at ``offset``)."""
@@ -186,11 +222,54 @@ def plan_snow(built, seed: int, frozen: Optional[bool] = None) -> Snow:
         if built.network.template == "town":
             bank = [np.zeros_like(stations), np.zeros_like(stations)]
         drift = 0.12 * (wander(rng, stations, 21.0) - 0.5)
-        road = SnowRoad(kind, stations, cover, worn, bank[1] * ends, bank[0] * ends, drift)
+        # Where each bank starts, a little off the pavement, and how wide it is: wide as it is
+        # tall and more.  (A draw of its own, so the rest of the snow is as it was.)
+        lumps = np.random.default_rng([int(seed) & 0x7FFFFFFF, int(edge_id), 3327])
+        start, width = [], []
+        for i in range(2):
+            start.append(b.edge.spec.half_width + 0.05 + 0.35 * wander(lumps, stations, 15.0))
+            width.append(0.7 + 2.2 * bank[i] * ends + 0.4 * wander(lumps, stations, 11.0))
+            # No bank on another road: beside a ramp, where it runs along the highway before
+            # it parts from it, or at a corner where a side road comes in.
+            bank[i] = bank[i] * _clear_of_other_roads(built, b, stations, (-1.0, 1.0)[i], start[i], width[i])
+        road = SnowRoad(kind, stations, cover, worn, bank[0] * ends, bank[1] * ends, drift,
+                        np.array(start), np.array(width))
         if out.frozen:
             road.sheets = _ice_sheets(b, kind, np.random.default_rng([int(seed) & 0x7FFFFFFF, int(edge_id), 3331]))
         out[edge_id] = road
     return out
+
+
+def _clear_of_other_roads(built, b, stations, side: float, start, width) -> np.ndarray:
+    """1 where a bank on ``side`` of ``b`` (its foot ``start`` out, ``width`` wide) lies on no
+    other road's pavement, falling to 0 a few metres before it would, as at a junction's corner.
+    """
+    from .mesh import _on_deck
+
+    y = np.interp(stations, b.s, b.surface_y)
+    blocked = np.zeros(len(stations), dtype=bool)
+    near = []
+    lo, hi = b.centers.min(axis=0) - 15.0, b.centers.max(axis=0) + 15.0
+    for other in built.edges.values():
+        if other is b:
+            continue
+        reach = other.edge.spec.half_width + 5.0
+        o_lo, o_hi = other.centers.min(axis=0) - reach, other.centers.max(axis=0) + reach
+        if np.all(o_lo <= hi) and np.all(lo <= o_hi):
+            near.append(other)
+    if not near:
+        return np.ones(len(stations))
+    for u in np.linspace(0.0, 1.0, 6):
+        xz = b.edge.points_at(stations, side * (start + width * u))
+        pts = np.column_stack([xz[:, 0], y, xz[:, 1]])
+        for other in near:
+            blocked |= _on_deck(other, pts)
+    if not blocked.any():
+        return np.ones(len(stations))
+    at = stations[blocked]
+    k = np.clip(np.searchsorted(at, stations), 1, len(at)) - 1
+    gap = np.minimum(np.abs(stations - at[k]), np.abs(stations - at[np.minimum(k + 1, len(at) - 1)]))
+    return np.clip((gap - 3.0) / 4.0, 0.0, 1.0)
 
 
 def _ice_sheets(b, kind: str, rng) -> List[tuple]:
@@ -226,6 +305,13 @@ def _ice_sheets(b, kind: str, rng) -> List[tuple]:
             k = 2 * int(rng.integers(spec.lanes))
             sheets.append((s0, min(s0 + long, length), float(tracks[k]) - 0.35, float(tracks[k + 1]) + 0.35))
     return sheets
+
+
+def lay_banks(built, snow: Optional[Dict[int, SnowRoad]]) -> None:
+    """Give each road's surface its snow, so the wheels meet its banks; none, with no snow."""
+    for edge_id, b in built.edges.items():
+        b.surface.snow = snow.get(edge_id) if snow else None
+        b.surface.last_bank = (0.0, 0.0)
 
 
 def stamp_grip(terrain, built, snow: Dict[int, SnowRoad], road_grip: float) -> None:
@@ -405,9 +491,10 @@ def bank_mesh(b, grid, road: SnowRoad, seed: int, terrain=None) -> np.ndarray:
         tall = road.at(stations, heights)
         if tall.max() < 0.02:
             continue
-        # Wide as it is tall and more; starting a little off the pavement, lumpy all along.
-        start = spec.half_width + 0.05 + 0.35 * wander(rng, stations, 15.0)
-        width = 0.7 + 2.2 * tall + 0.4 * wander(rng, stations, 11.0)
+        # Where it was planned to lie (see ``plan_snow``), within the ground the road answers for.
+        i = 0 if side < 0 else 1
+        start = road.at(stations, road.bank_start[i])
+        width = road.at(stations, road.bank_width[i])
         width = np.minimum(width, np.maximum(reach - start, 0.0))
         u = np.linspace(0.0, 1.0, BANK_ACROSS)
         offsets = side * (start[:, None] + width[:, None] * u[None, :])
@@ -444,5 +531,5 @@ def bank_mesh(b, grid, road: SnowRoad, seed: int, terrain=None) -> np.ndarray:
     return np.vstack(parts) if parts else np.zeros((0, 10))
 
 
-__all__ = ["FROZEN_SHARE", "GRIP", "ICE_GRIP", "KINDS", "Snow", "SnowRoad", "bank_mesh", "ice_mesh", "lowest_grip",
+__all__ = ["FROZEN_SHARE", "GRIP", "ICE_GRIP", "KINDS", "Snow", "SnowRoad", "bank_mesh", "ice_mesh", "lay_banks", "lowest_grip",
            "plan_snow", "snow_mesh", "stamp_grip"]

@@ -5,6 +5,17 @@ from scipy.ndimage import gaussian_filter
 from .colors import TERRAIN_DEFAULT_COLOR
 from .constants import AIR_DENSITY
 
+# A wheel in a bank of snow beside the road (``roads/snow.py``, ``SnowRoad.bank_at``) grips as on
+# loose snow, and the snow it ploughs through holds it back: by ``BANK_DRAG`` of the weight it
+# carries for each metre of snow standing over where it rests, and by ``BANK_BODY_DRAG`` more for
+# what stands over the car's floor as well (the body ploughs it too); at most ``BANK_DRAG_MAX``
+# of that weight.  A bank half a metre high holds a wheel in it back by about 0.6 of its weight:
+# with the two wheels of one side in it, a car slows by about 0.3 g and is pulled round into it.
+BANK_GRIP = 0.30
+BANK_DRAG = 1.4
+BANK_BODY_DRAG = 1.0
+BANK_DRAG_MAX = 1.5
+
 # Maximum discrete input steps shared with ``controls``.
 STEER_MAX = 128
 ACCEL_MAX = 32
@@ -374,13 +385,26 @@ class Terrain:
             return road_h
         return road_h + over
 
+    # How deep the snow of a bank beside a road stands over where a tyre was last asked about to
+    # rest (see ``get_contact_height``): 0 out of any.
+    snow_bank = 0.0
+
     def get_contact_height(self, x, z, vx, vz, radius, y=None):
-        """Height a tyre of ``radius`` rolling along ``(vx, vz)`` rests at."""
+        """Height a tyre of ``radius`` rolling along ``(vx, vz)`` rests at; and sets ``snow_bank``.
+
+        In a bank of snow it rides partway up the bank, over the ground the bank lies on.
+        """
         road_surface = getattr(self, "road_surface", None)
+        self.snow_bank = 0.0
         if road_surface is not None:
             road_h = road_surface.contact_height(x, z, vx, vz, radius, y=y)
             if road_h is not None:
-                return self._beside_road(road_surface, x, z, y, float(road_h), self._height_from_grid(x, z))
+                snow, hold = getattr(road_surface, "last_bank", (0.0, 0.0))   # (before asking again)
+                h = self._beside_road(road_surface, x, z, y, float(road_h), self._height_from_grid(x, z))
+                if snow > 0.0:
+                    self.snow_bank = snow - hold
+                    h += hold
+                return h
         return self._height_from_grid(x, z)
 
     NORMAL_REUSE = 0.04     # m: a slope measured over 0.2 m is reused this close by
@@ -804,6 +828,7 @@ class Car:
             return 0
         vx, vy, vz = body.vel.tolist()
         ground_h = terrain.get_contact_height(px, pz, vx, vz, wheel.radius, py)
+        snow = terrain.snow_bank
         raw_comp = ground_h + wheel.radius - py
         wheel.is_grounded = raw_comp > 0 and not self.is_upside_down
         compression = (
@@ -869,6 +894,8 @@ class Car:
         lock_speed = 0.03 + 0.27 * min(1.0, self.brake / 0.25) if self.brake > 0 else 0.0
         is_static = self.brake > 0 and abs(long_v) < lock_speed and abs(wheel.ang_vel) < 0.1
         base_mu = terrain.get_friction(px, pz)
+        if snow > 0.0:
+            base_mu = min(base_mu, BANK_GRIP)
         mu = (1.4 if is_static else 1.2) * base_mu
         width_factor = wheel.width / 0.2
         max_fric = mu * normal_f * width_factor
@@ -904,6 +931,18 @@ class Car:
             wheel.slip_ratio = min(slip_index, 1.0)
         slip_strength = wheel.slip_ratio
         fx, fy, fz = hx * long_f + sx * lat_f, hy * long_f + sy * lat_f, hz * long_f + sz * lat_f
+        if snow > 0.0:
+            # Ploughing through a bank of snow: held back against the way the wheel moves over
+            # the ground, the more the deeper the snow over it (and over the floor of the car).
+            ground_v = math.sqrt(cvx * cvx + cvy * cvy + cvz * cvz)
+            if ground_v > 1e-3:
+                share = min(BANK_DRAG * snow + BANK_BODY_DRAG * max(snow - self.ground_clearance, 0.0),
+                            BANK_DRAG_MAX)
+                weight = -(g_front if wheel.is_front else g_rear)
+                held = share * weight * min(1.0, ground_v / 0.5) / ground_v
+                fx -= cvx * held
+                fy -= cvy * held
+                fz -= cvz * held
         load[0] += fx
         load[1] += fy
         load[2] += fz

@@ -452,6 +452,11 @@ def _collect_profile(
 class RoadSurface:
     """Collision helper that evaluates the procedural road surface."""
 
+    # The snow on it, with its banks (a ``snow.SnowRoad``), if any; and the bank at the last point
+    # sampled (see ``sample``): ``(how high its snow stands, how high it holds a wheel up)``.
+    snow = None
+    last_bank = (0.0, 0.0)
+
     def __init__(
         self,
         terrain,
@@ -932,6 +937,8 @@ class RoadSurface:
         meets a raised edge before the axle is over it.
         """
 
+        if self.snow is not None:
+            self.last_bank = (0.0, 0.0)
         if self._use_mask and not self._on_road(x, z):
             return None
         hit = self._project(x, z)
@@ -965,6 +972,9 @@ class RoadSurface:
         on_deck = reach <= self.half_road or (
             bool(self._flares) and reach <= self.half_road + self.flare_extra(s)
         )
+        if include_features and self.snow is not None and not on_deck and span == 0:
+            # A bank of snow beside the road, over whatever ground is there (see ``Terrain``).
+            self.last_bank = self.snow.bank_at(s, offset)
         if not include_features or not self._bins:
             return height, on_deck
         entries = self._bins.get(int(math.floor(s / cfg.FEATURE_BIN)))

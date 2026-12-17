@@ -1098,6 +1098,9 @@ class Environment:
                 world.snow = plan_snow(world.built, network_seed(world.network), self.cfg.get("frozen"))
             elif terrain_type != "snow":
                 world.snow = None
+            from .roads.snow import lay_banks
+
+            lay_banks(world.built, world.snow)
             if world.snow:
                 from .roads.snow import stamp_grip
 

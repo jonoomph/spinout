@@ -186,6 +186,90 @@ def test_plowed_roads_have_banks_beside_them():
     assert len(snowmod.bank_mesh(b, _EdgeGrid(b), road, 1, w.terrain)) == 0
 
 
+def _plowed(seed, template):
+    snowmod.OVERRIDE = "plowed"
+    try:
+        return build_world(np.random.default_rng(seed), template, terrain_type="snow", buildings=False, frozen=False)
+    finally:
+        snowmod.OVERRIDE = None
+
+
+@pytest.mark.parametrize("seed,template", [(1, "interchange"), (2, "interchange"), (2, "crossroad")])
+def test_no_bank_lies_on_another_road(seed, template):
+    """A highway's bank ran across its exit ramp's lane for the 100 m where the ramp runs beside
+    it, and the ramp's across the highway's; and junctions' gaps were cut on the other side."""
+    from src.sim.roads.mesh import _EdgeGrid, _on_deck
+
+    w = _plowed(seed, template)
+    for eid, b in w.built.edges.items():
+        banks = snowmod.bank_mesh(b, _EdgeGrid(b), w.snow[eid], 1, w.terrain)
+        if not len(banks):
+            continue
+        pts = banks[:, :3]
+        ground = np.array([w.terrain.get_height(p[0], p[2], include_features=False) for p in pts])
+        tall = pts[:, 1] - ground > 0.1
+        for oid, o in w.built.edges.items():
+            if oid != eid:
+                assert not np.any(_on_deck(o, pts) & tall), f"the bank of road {eid} lies on road {oid}"
+
+
+def test_a_bank_holds_a_wheel_back_pulls_the_car_into_it_and_lifts_it_a_little():
+    """Banks were only seen: a car went through them as through air."""
+    import json
+    import math
+    from pathlib import Path
+
+    from src.sim.physics import Car, Quaternion
+
+    w = _plowed(8, "crossroad")
+    b = max(w.built.edges.values(), key=lambda b: b.edge.length)
+    road = w.snow[b.edge.id]
+    i = int(np.argmax(road.bank * (road.stations > 100) * (road.stations < b.edge.length - 100)))
+    s = float(road.stations[i])
+    # Off the pavement there is a bank to ride partway up (less than its full height); on it, none.
+    snow, hold = road.bank_at(s, -(road.bank_start[0][i] + 0.5 * road.bank_width[0][i]))
+    assert 0.5 * road.bank[i] < snow <= road.bank[i] + 1e-9 and 0.0 < hold < snow
+    assert road.bank_at(s, -b.edge.spec.half_road) == (0.0, 0.0)
+    x, z = b.edge.points_at([s], -(road.bank_start[0][i] + 0.5 * road.bank_width[0][i]))[0]
+    snowmod.lay_banks(w.built, None)
+    bare = w.terrain.get_contact_height(x, z, 0.0, 0.0, 0.33)
+    assert w.terrain.snow_bank == 0.0
+    snowmod.lay_banks(w.built, w.snow)
+    assert w.terrain.get_contact_height(x, z, 0.0, 0.0, 0.33) == pytest.approx(bare + hold, abs=1e-3)
+    assert w.terrain.snow_bank == pytest.approx(snow - hold, abs=1e-2)
+
+    cars = json.loads((Path(__file__).resolve().parents[2] / "data" / "cars.json").read_text())
+    s0 = s - 10.0
+    d = b.edge.direction_at(s0)
+    yaw = math.atan2(d[0], d[1])
+
+    def roll(banks):
+        """Two seconds rolling at 15 m/s with the right-hand wheels where the bank is."""
+        snowmod.lay_banks(w.built, w.snow if banks else None)
+        car = Car(w.terrain, cars[0])
+        x, z = b.edge.points_at([s0], -(road.bank_start[0][i] + 0.3) + 0.8)[0]
+        q = Quaternion()
+        q.from_axis_angle(np.array([0.0, 1.0, 0.0]), yaw)
+        car.body.rot = q
+        car.body.pos = np.array([x, w.terrain.get_height(x, z) + car.cg_height_m, z])
+        car.body.vel = np.array([d[0], 0.0, d[1]]) * 15.0
+        for wheel in car.wheels:
+            wheel.ang_vel = 15.0 / wheel.radius
+        for _ in range(600):
+            car.update(1.0 / 300.0)
+        f = car.body.rot.rotate3(0.0, 0.0, 1.0)
+        turned = (math.atan2(f[0], f[2]) - yaw + math.pi) % (2.0 * math.pi) - math.pi
+        return float(np.linalg.norm(car.body.vel)), turned, car.is_upside_down
+
+    try:
+        free, banked = roll(False), roll(True)
+    finally:
+        snowmod.lay_banks(w.built, w.snow)
+    assert banked[0] < free[0] - 2.0                 # held back: slowed by more than 0.1 g
+    assert banked[1] > free[1] + math.radians(5.0)   # and pulled round to the right, into it
+    assert not banked[2]
+
+
 def test_the_same_roads_get_the_same_snow():
     a = world("asphalt", "crossroad", ground="snow")
     b = build_world(np.random.default_rng(3), "crossroad", road_type="asphalt", road_friction=1.0,
