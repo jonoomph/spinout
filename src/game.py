@@ -350,7 +350,7 @@ def main(argv=None) -> None:
                                      else "engaged" if controller.cruise_active else "starting")
                     else:
                         env.hud_note("openpilot", "not available")
-                elif event.key == pygame.K_s:
+                elif event.key == pygame.K_s and not env.flying:     # (flying, S is backwards)
                     actions.append("s")
                     if controller is builtin:
                         auto_steer_enabled = controller.toggle()

@@ -139,9 +139,15 @@ def test_worn_paint_wears_along_the_road_and_restriped_paint_is_new():
 
 
 def test_gravel_roads_are_not_painted():
+    """Nobody paints a lane or two of gravel; a road wider than that is striped all the same."""
     w = world("crossroad")
+    narrow = all(b.edge.spec.lanes <= paint.UNPAINTED_LANES for b in w.built.edges.values())
     m = meshes(w, painted=False)
-    assert len(m["lines"]) == 0
+    assert (len(m["lines"]) == 0) == narrow
+    looks = paint.looks(w.built, unpainted=True)
+    for edge_id, b in w.built.edges.items():
+        if b.edge.spec.lanes <= paint.UNPAINTED_LANES:
+            assert looks[edge_id].layout == "none"
 
 
 @pytest.mark.parametrize("template", ["crossroad", "interchange"])

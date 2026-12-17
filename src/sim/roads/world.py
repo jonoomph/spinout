@@ -55,6 +55,8 @@ class World:
     # ``x z yaw half_len half_wid y0 y1``.
     walls: List = field(default_factory=list)
     wall_boxes: np.ndarray = field(default_factory=lambda: np.zeros((0, 7)))
+    # ...and the boxes of every bridge's two parapets, the same way.
+    parapet_boxes: np.ndarray = field(default_factory=lambda: np.zeros((0, 7)))
     # Power lines down the roads (see powerlines.py): their poles are in ``sites`` too.
     powerlines: Optional[object] = None
     # Snow on the roads of a snowy world, by edge id (see snow.py); None where there is none.
@@ -324,6 +326,10 @@ def build_world(
     homes = [b.center for b in (world.buildings or {}).get("instances", [])]
     world.walls = list(getattr(network, "walls", ())) if plain else [] if trail else plan_walls(built, convention, np.asarray(homes, dtype=float).reshape(-1, 2))
     wall_mesh, world.wall_boxes = build_walls(built, world.walls)
+    # A bridge's parapets are as solid as the walls (see Obstacles).
+    from .mesh import parapet_boxes
+
+    world.parapet_boxes = parapet_boxes(built)
     # Room beside the line to go round things in ends at a wall, wherever it stands.
     route.narrow_for_walls(world.wall_boxes, convention)
     world.streetscape = np.concatenate([world.streetscape, wall_mesh])

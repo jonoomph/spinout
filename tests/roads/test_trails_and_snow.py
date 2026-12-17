@@ -269,3 +269,24 @@ def test_the_planner_eases_off_before_ice_and_takes_it_slower():
     assert planner.speed_coast[on].all()
     assert planner.speed_coast[(grid > 290.0) & (grid < 300.0)].all()      # eased off before it
     assert not planner.speed_coast[grid < 280.0].any() and not planner.speed_coast[grid > 370.0].any()
+
+
+def test_bare_paint_goes_by_lanes():
+    """No paint, or paint all but gone: one road in ten of a lane or two, one in a hundred of
+    three, none of four or more; a gravel world leaves bare only its narrow roads."""
+    from types import SimpleNamespace as N
+
+    from src.sim.roads import paint
+
+    def share(lanes, **kw):
+        bare = 0
+        for i in range(4000):
+            b = N(edge=N(spec=N(road_class="rural", lanes=lanes, one_way=False), id=i, length=500.0))
+            look = paint.choose_look(b, 99, **kw)
+            bare += look.layout == "none" or look.spread == 0.08      # (0.08: the ghost's spread)
+        return bare / 4000
+
+    assert 0.08 < share(1) < 0.12 and 0.08 < share(2) < 0.12
+    assert 0.003 < share(3) < 0.02
+    assert share(4) == 0.0 and share(6) == 0.0
+    assert share(2, unpainted=True) == 1.0 and share(4, unpainted=True) == 0.0

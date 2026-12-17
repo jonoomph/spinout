@@ -126,6 +126,9 @@ class Obstacles:
             for row in getattr(world, "wall_boxes", ()):
                 boxes.append(tuple(row))
                 box_kinds.append("wall")
+            for row in getattr(world, "parapet_boxes", ()):
+                boxes.append(tuple(row))
+                box_kinds.append("wall")
             for sign in world.furniture.signs:
                 if getattr(sign, "overhead", False):
                     continue                      # high over the road; its posts are among the poles

@@ -1487,6 +1487,11 @@ class Environment:
         else:
             self._set_camera_mode(3)
 
+    @property
+    def flying(self) -> bool:
+        """The free camera is up: W, A, S and D fly it, and do nothing else."""
+        return self.camera_mode == FREE_CAMERA and bool(getattr(self, "_free_camera_active", False))
+
     def _update_free_camera(self, pygame_module):
         if not self._free_camera_active:
             return
@@ -2987,7 +2992,7 @@ class Environment:
                     elif e.key == pygame.K_t:
                         self._cycle_surface()
                         self.hud_note("Terrain", self._terrain_label())
-                    elif e.key == pygame.K_w:
+                    elif e.key == pygame.K_w and not self.flying:     # (flying, W is forward)
                         self.wind_vectors_enabled = not self.wind_vectors_enabled
                         if self.car is not None:
                             self.car.show_wind_vectors = self.wind_vectors_enabled

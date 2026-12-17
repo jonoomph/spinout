@@ -103,8 +103,8 @@ def _condition(rng, table) -> Tuple[str, float]:
 
 
 # Per road class: layouts, centre styles, conditions and shoulders, with their weights.
-# Over all roads about 70% have paint plainly there (new, good or a little faded), 20% are
-# heavily worn, and 10% have paint all but gone, or none at all.
+# Most roads have paint plainly there (new, good or a little faded), some heavily worn; how
+# many have none, or paint all but gone, goes by their lanes (BARE_BY_LANES), not these.
 _VISIBLE = (("new", 0.25), ("good", 0.27), ("faded", 0.18), ("worn", 0.20))
 _TABLES = {
     "highway": dict(layout=(("full", 1.0),), centre=(("double", 0.6), ("solid", 0.4)),
@@ -128,15 +128,42 @@ _TABLES = {
 }
 
 
+#: The share of roads of so many lanes with no paint, or paint all but gone (half each); none
+#: at all of four lanes or more, and no highway or ramp.
+BARE_BY_LANES = {1: 0.10, 2: 0.10, 3: 0.01}
+#: An unpainted world (gravel) leaves roads this many lanes or fewer bare; wider ones keep
+#: their paint, as a road that wide is striped whatever it is made of.
+UNPAINTED_LANES = 2
+
+
+def _without(table, bare: str):
+    return tuple((name, weight) for name, weight in table if name != bare)
+
+
 def choose_look(b, seed: int, *, town: bool = False, unpainted: bool = False) -> Look:
-    """The look of road ``b`` in a world whose roads give ``seed``.  Same roads, same looks."""
+    """The look of road ``b`` in a world whose roads give ``seed``.  Same roads, same looks.
+
+    How likely a road is to have no paint, or paint all but gone, goes by its lanes (see
+    :data:`BARE_BY_LANES`); ``unpainted`` leaves bare only roads of :data:`UNPAINTED_LANES`
+    lanes or fewer.
+    """
     spec = b.edge.spec
     rng = np.random.default_rng([int(seed) & 0x7FFFFFFF, int(b.edge.id), 7717])
     table = _TABLES.get(spec.road_class, _TABLES["rural"])
-    layout = "none" if unpainted else _pick(rng, table["layout"])
+    layout = _pick(rng, _without(table["layout"], "none"))
     centre = _pick(rng, table["centre"])
     zoned = spec.road_class == "rural" and spec.lanes == 2 and not spec.one_way
-    name, condition = _condition(rng, table["condition"])
+    name, condition = _condition(rng, _without(table["condition"], "ghost"))
+    # Bare, or nearly: from a stream of its own, so the rest of the look is the same either way.
+    bare = np.random.default_rng([int(seed) & 0x7FFFFFFF, int(b.edge.id), 7718])
+    if spec.road_class not in ("highway", "ramp") and bare.random() < BARE_BY_LANES.get(int(spec.lanes), 0.0):
+        if bare.random() < 0.5:
+            layout = "none"
+        else:
+            lo, hi = next((lo, hi) for n, lo, hi in CONDITIONS if n == "ghost")
+            name, condition = "ghost", float(bare.uniform(lo, hi))
+    if unpainted and spec.lanes <= UNPAINTED_LANES:
+        layout = "none"
     spread = {"new": 0.02, "good": 0.06, "faded": 0.10, "worn": 0.12, "ghost": 0.08}[name]
     restripe = None
     if condition < 0.75 and rng.random() < 0.3 and b.edge.length > 120.0:

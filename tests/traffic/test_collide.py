@@ -245,3 +245,26 @@ def test_whose_fault_a_crash_was():
     # Hit on the nose by someone running across: the car's doing, unless it had stopped.
     assert _fault("person", ego_vel=(0.0, 5.0), other=(0.0, 3.0), other_vel=(-3.0, 0.0)) == "at_fault"
     assert _fault("person", other=(0.0, 3.0), other_vel=(-3.0, 0.0), still_for=1.5) == "not_at_fault"
+
+
+def test_a_bridge_parapet_is_solid():
+    """A bridge's parapets stop a car as a wall does: one steered at the side of a bridge
+    went through and fell to the ground below."""
+    env = Environment({"seed": 628467, "traffic": None, "parked": "none", "debris": "none"}, mode="eval")
+    env.reset(seed=628467)
+    world = env.world
+    assert len(world.parapet_boxes)
+    b = next(b for b in world.built.edges.values() if np.any(b.span_code == 1))
+    i = int(np.flatnonzero(b.span_code == 1)[len(np.flatnonzero(b.span_code == 1)) // 2])
+    s = float(b.s[i])
+    y = float(b.surface_y[i])
+    for side in (1.0, -1.0):
+        x, z = b.edge.points_at(np.array([s]), side * (b.edge.spec.half_width + 0.6))[0]
+        yaw = math.atan2(*b.dirs[i])
+        hit = find_hit(np.array([x, y + 0.7, z]), np.array([1.0, 0.0, 0.0]), yaw, 2.3, 0.9, y + 0.2, 1.5,
+                       obstacles=env.obstacles)
+        assert hit is not None and hit.kind == "wall"
+        # ...and a car in the middle of the bridge touches nothing.
+    x, z = b.edge.points_at(np.array([s]), 0.0)[0]
+    assert find_hit(np.array([x, y + 0.7, z]), STILL, math.atan2(*b.dirs[i]), 2.3, 0.9, y + 0.2, 1.5,
+                    obstacles=env.obstacles) is None

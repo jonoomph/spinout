@@ -214,7 +214,8 @@ def test_the_same_roads_get_the_same_walls():
 def test_a_car_that_touches_a_wall_has_crashed_into_a_wall():
     world = world_for("interchange", 2)
     obstacles = Obstacles.of(world)
-    assert "wall" in CRASH_PENALTIES and obstacles.box_kind.count("wall") == len(world.wall_boxes) > 0
+    assert "wall" in CRASH_PENALTIES and obstacles.box_kind.count("wall") == len(world.wall_boxes) + len(world.parapet_boxes) \
+        and len(world.wall_boxes) > 0
     wall = next(w for w in world.walls if w.kind == "ramp")
     b = world.built.edges[wall.edge]
     s = 0.5 * (wall.start_s + wall.end_s)

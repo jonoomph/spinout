@@ -724,6 +724,37 @@ def _ground(terrain, x: float, z: float) -> float:
     ))
 
 
+def parapet_boxes(built: BuiltNetwork) -> np.ndarray:
+    """The boxes a car runs into along every bridge's two parapets: ``x z yaw half_len half_wid y0 y1``.
+
+    As solid as a wall beside the road (they were only drawn, and a car went through one and
+    off the bridge); the foot goes well down, so nothing passes under it either.
+    """
+    boxes = []
+    for b in built.edges.values():
+        if not np.any(b.span_code == 1):
+            continue
+        grid = _EdgeGrid(b)
+        for i0, i1 in _runs(grid.span == 1):
+            if i1 <= i0:
+                continue
+            rows = slice(i0, i1 + 1)
+            for side in (1.0, -1.0):
+                mid = grid.line(side * (b.edge.spec.half_width + 0.5 * PARAPET_WIDTH))[rows]
+                run = mid[1:] - mid[:-1]
+                centre = 0.5 * (mid[1:] + mid[:-1])
+                boxes.append(np.column_stack([
+                    centre[:, 0], centre[:, 2], np.arctan2(run[:, 0], run[:, 2]),
+                    0.5 * np.hypot(run[:, 0], run[:, 2]) + 0.05, np.full(len(run), 0.5 * PARAPET_WIDTH),
+                    np.minimum(mid[:-1, 1], mid[1:, 1]) - DECK_DEPTH,
+                    np.maximum(mid[:-1, 1], mid[1:, 1]) + PARAPET_HEIGHT,
+                ]))
+    if not boxes:
+        return np.zeros((0, 7))
+    out = np.vstack(boxes)
+    return out[np.isfinite(out).all(axis=1)]
+
+
 def _bridge(terrain, built: BuiltNetwork, b: BuiltEdge, grid: _EdgeGrid, i0: int, i1: int) -> List[np.ndarray]:
     """Parapets, deck edge, underside, abutments and piers of one bridge."""
     parts: List[np.ndarray] = []

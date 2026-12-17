@@ -142,3 +142,18 @@ def test_the_drone_never_flies_into_a_building(seed, world):
         env.step(None, [])
         eye = shots.view("drone", env.dt).position
         assert not boxes_between(eye, eye + [0.0, 0.01, 0.0], box)
+
+
+def test_flying_the_free_camera_with_w_does_not_turn_on_the_wind_arrows():
+    import pygame
+
+    env = _env()
+    down = lambda key: pygame.event.Event(pygame.KEYDOWN, key=key, mod=0, unicode="", scancode=0)  # noqa: E731
+    env._toggle_free_camera()
+    assert env.flying
+    env.step(None, [down(pygame.K_w)])
+    assert not env.wind_vectors_enabled
+    env._toggle_free_camera()
+    assert not env.flying
+    env.step(None, [down(pygame.K_w)])
+    assert env.wind_vectors_enabled
