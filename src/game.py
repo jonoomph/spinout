@@ -15,6 +15,8 @@ import secrets
 import threading
 import time
 
+from src import one_thread  # noqa: F401  (before numpy)
+
 import numpy as np
 import pygame
 
@@ -107,10 +109,12 @@ def rebuild(env, seed: int) -> bool:
     screen = pygame.Surface(size, pygame.SRCALPHA)
     clock = pygame.time.Clock()
     start, closed = time.monotonic(), False
+    shown = False
     while worker.is_alive():
         closed |= any(e.type == pygame.QUIT for e in pygame.event.get())
-        loading.draw_loading(screen, base, time.monotonic() - start)
-        env.show_picture(screen)
+        turned = loading.draw_loading(screen, base, time.monotonic() - start, again=shown)
+        env.show_picture(screen, changed=turned if shown else None)
+        shown = True
         clock.tick(30)
     worker.join()
     if "error" in result:

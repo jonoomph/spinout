@@ -36,11 +36,13 @@ import time
 from pathlib import Path
 from typing import List, Optional
 
-import numpy as np
-
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from src import one_thread  # noqa: E402,F401  (before numpy)
+
+import numpy as np  # noqa: E402
 
 from src.sim import debug_session as ds  # noqa: E402
 

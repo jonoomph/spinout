@@ -28,7 +28,9 @@ vertex_shader = '''
 #version 330
 in vec3  in_vert;
 in vec4  in_color;
-in vec3  in_normal;   // optional: meshes without it are lit as flat ground
+// Optional: meshes without it are lit as flat ground.  (What a mesh leaves out is read as whatever
+// the card has in that slot: in slot 2, an NVIDIA card has (0, 0, 1), a wall facing north.)
+layout(location = 12) in vec3 in_normal;
 uniform mat4 mvp;
 uniform vec3 cam_pos;
 uniform float point_size;
@@ -190,7 +192,7 @@ void main() {
     // All of the shine is scaled by the wetness, so a dry road skips the work.
     if (wet_mask > 0.0) {
         vec2 shine_uv = v_pos.xz * 0.12;
-        float shiny_seed = valueNoise(shine_uv + vec2(rain_time * 0.15, -rain_time * 0.11));
+        float shiny_seed = valueNoise(shine_uv);
         float shininess = mix(0.25, 1.0, shiny_seed);
 
         // slightly tilt the normal so spec highlights show even with flat geometry
@@ -205,7 +207,8 @@ void main() {
         specular = light_color * spec_term * (0.16 + 0.70 * spec_boost) * wet_mask;
         float fresnel = pow(1.0 - max(dot(normal, view_dir), 0.0), 5.0);
         vec3 sky_tint = mix(fog_color, light_color * (1.05 + 0.35 * sky_brightness), 0.55);
-        float env_intensity = (0.22 + 0.65 * spec_boost) * wet_mask;
+        // Wet grass and earth only gleam.  (Water on the road is a pass of its own: ``wetroad.py``.)
+        float env_intensity = (0.10 + 0.16 * spec_boost) * wet_mask;
         env_reflect = sky_tint * fresnel * env_intensity;
     }
     float ndotl = clamp(dot(normal, L), 0.0, 1.0);

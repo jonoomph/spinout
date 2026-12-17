@@ -88,7 +88,10 @@ EDGING_RANK = 2.2       # the ragged edges of pavement and shoulder: over the ve
 # What each road layer's alpha means to the shader (see roads/paint.py): 1 paint's wear, 2 ground covered.
 PAINT_MODES = {"marks": 1, "lines": 1, "edging": 2}
 SKY_URBAN = {"town": 0.9, "interchange": 0.4, "crossroad": 0.15, "country": 0.03}
-CAMERA_NAMES = ("Follow far", "Follow near", "Windscreen", "Free camera")
+CAMERA_NAMES = ("Follow far", "Follow near", "Windscreen", "Free camera", "Roadside", "Drone", "Wheel", "Top down")
+FREE_CAMERA = 3
+CAR_CAMERAS = (0, 1, 2, 4, 5, 6, 7)                                         # what C goes through, in order
+FILMING = {4: "roadside", 5: "drone", 6: "wheel", 7: "top"}                 # those of ``cinema.py``
 
 # Absolute path to bundled data (e.g. car definitions)
 DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
@@ -452,6 +455,7 @@ class Environment:
             self._exit_free_camera()
         self.camera_mode = 0
         self._last_car_camera_mode = 0
+        self._shots = None
         self.wind_vectors_enabled = False
         self.scenario = None
         self.debris = None
@@ -835,7 +839,9 @@ class Environment:
         shadows.draw(scene.light_dir, cam_pos, forward, casters, hero if middle is not None else None, middle)
         if shadows.on > 0.0:
             shadows.bind()
-            scene.shadow_vp, scene.shadow_on = shadows.matrix, shadows.on
+            # (Under rain cloud the light comes from all over: a shadow is only a hint of one.)
+            raining = float(scene.rain_intensity) if scene.precipitation == "rain" else 0.0
+            scene.shadow_vp, scene.shadow_on = shadows.matrix, shadows.on * (1.0 - 0.85 * min(2.0 * raining, 1.0))
             scene.hero_vp = shadows.hero_matrix
 
     def _ego_box(self):
@@ -1215,9 +1221,11 @@ class Environment:
             return
         car_dir = self.car.body.rot.rotate(np.array([0, 0, 1]))
         car_up_vec = self.car.body.rot.rotate(np.array([0, 1, 0]))
-        cam_pos, forward, _, _ = self._compute_follow_camera_pose(
-            getattr(self, "_last_car_camera_mode", 0), car_dir, car_up_vec
-        )
+        last = getattr(self, "_last_car_camera_mode", 0)
+        if last in FILMING:
+            cam_pos, forward = self._film(last, 0.0)[:2]
+        else:
+            cam_pos, forward, _, _ = self._compute_follow_camera_pose(last, car_dir, car_up_vec)
         self.free_cam_pos = np.array(cam_pos, dtype=float)
         forward_norm = forward / (np.linalg.norm(forward) + 1e-8)
         self.free_cam_yaw = math.atan2(forward_norm[0], forward_norm[2])
@@ -1250,7 +1258,7 @@ class Environment:
                 pass
 
     def _set_camera_mode(self, new_mode: int):
-        new_mode = int(np.clip(new_mode, 0, 3))
+        new_mode = int(np.clip(new_mode, 0, len(CAMERA_NAMES) - 1))
         prev = self.camera_mode
         if prev == new_mode:
             return
@@ -1286,7 +1294,7 @@ class Environment:
 
         global WIDTH, HEIGHT
         self.width, self.height = WIDTH, HEIGHT = int(size[0]), int(size[1])
-        self.render_ctx.set_view_size(self.width, self.height)
+        self.render_ctx.set_view_size(self.width, self.height, self.__dict__.get("_window_fov", 60.0))
         self.hud_surf = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
         old = self.__dict__.get("hud")
         self.hud = Hud((self.width, self.height))
@@ -1310,7 +1318,17 @@ class Environment:
         return f"{str(self.weather).title()} {self.terrain_type}"
 
     def _cycle_camera_mode(self):
-        self._set_camera_mode((self.camera_mode + 1) % 4)
+        # (From the free camera: on from the one it was left for.)
+        now = self.camera_mode if self.camera_mode != FREE_CAMERA else getattr(self, "_last_car_camera_mode", 0)
+        self._set_camera_mode(CAR_CAMERAS[(CAR_CAMERAS.index(now) + 1) % len(CAR_CAMERAS)])
+
+    def _film(self, mode: int, dt: float):
+        """The view of one of the cameras that film the car (``cinema.py``)."""
+        from .cinema import Shots
+
+        if self.__dict__.get("_shots") is None:
+            self._shots = Shots(self)
+        return self._shots.view(FILMING[mode], dt)
 
     def _toggle_free_camera(self):
         if self.camera_mode == 3:
@@ -1789,6 +1807,7 @@ class Environment:
         self._realtime_anchor = None
         # A drive made from a seed has the same sky each time; without one it is left to chance.
         seed = self.cfg.get("seed")
+        self._window_fov = 60.0
         self.render_ctx = RenderContext(self.width, self.height, seed=None if seed is None else [int(seed), 53])
         # Optional: align sun to configured/local time instead of random sample
         if self.cfg.get("sun_use_local_time"):
@@ -1935,23 +1954,33 @@ class Environment:
         car_dir = self.car.body.rot.rotate(np.array([0, 0, 1]))
         car_up_vec = self.car.body.rot.rotate(np.array([0, 1, 0]))
 
-        if self.camera_mode == 3 and self._free_camera_active:
+        fov_deg = 60.0
+        effective_mode = self.camera_mode if self.camera_mode != FREE_CAMERA else getattr(
+            self, "_last_car_camera_mode", 0
+        )
+        # Filmed, the car has no guide line painted in front of it.
+        self._filming = self.camera_mode in FILMING
+        if self.camera_mode == FREE_CAMERA and self._free_camera_active:
             forward, right, up_vec = self._free_camera_axes()
             cam_pos = self.free_cam_pos
+        elif effective_mode in FILMING:
+            cam_pos, forward, right, up_vec, fov_deg, cut = self._film(effective_mode, dt)
+            if cut:
+                self.render_ctx.cut_to(cam_pos)
         else:
-            effective_mode = self.camera_mode if self.camera_mode != 3 else getattr(
-                self, "_last_car_camera_mode", 0
-            )
             cam_pos, forward, right, up_vec = self._compute_follow_camera_pose(
                 effective_mode, car_dir, car_up_vec
             )
-            if self.camera_mode == 3 and not self._free_camera_active:
-                self.free_cam_pos = np.array(cam_pos, dtype=float)
+        if self.camera_mode == FREE_CAMERA and not self._free_camera_active:
+            self.free_cam_pos = np.array(cam_pos, dtype=float)
+        if fov_deg != self.__dict__.get("_window_fov", 60.0):
+            self._window_fov = fov_deg
+            self.render_ctx.set_view_size(self.width, self.height, fov_deg)
 
         # From the windscreen the car is drawn without its glass, to see out.
         self._inside_view = self.camera_mode == 2
         ranging = self._ranging_overlay() if self.show_ranging else None
-        self._draw_scene(cam_pos, forward, right, up_vec, dt)
+        self._draw_scene(cam_pos, forward, right, up_vec, dt, fov_deg=fov_deg)
         if ranging is not None and len(ranging):
             self.render_ctx.render_debug_lines(ranging, self.render_ctx._current_mvp)
         self._draw_hud()
@@ -2112,7 +2141,7 @@ class Environment:
                 draw_layer(name, depth_rank)
         # The green guide is the live driving line: it starts under the car and
         # blends back onto the road line.
-        if not onboard:
+        if not onboard and not self.__dict__.get("_filming"):
             ctx.polygon_offset = (-4.0, -8.0)
             self._render_driving_line(mvp)
         ctx.polygon_offset = (0.0, 0.0)
@@ -2160,6 +2189,14 @@ class Environment:
                             gloss(str(getattr(self.car, "model_name", "")), self.cfg.get("seed"))),
                 )
             self.render_ctx.render_car(car_lines, mvp)
+        # Water on the road mirrors all that is in the picture by now, the car too.
+        if scene.mode != 0 and (scene.wetness > 0.0 or scene.rain_intensity > 0.0):
+            wet = scene.__dict__.get("wet_road")
+            if wet is None or wet.ctx is not ctx:
+                from .wetroad import WetRoad
+
+                wet = scene.wet_road = WetRoad(ctx)
+            wet.draw(self, mvp, scene, with_car=not onboard)
         self.render_ctx.render_weather(mvp, dt)
         # Last of all, the glare of a low sun over the whole picture (``sun_glare = False`` for none).
         scene = self.render_ctx
@@ -2255,14 +2292,17 @@ class Environment:
         data = self.render_ctx.ctx.screen.read(viewport=(0, 0, w, h), components=3)
         return pygame.transform.flip(pygame.image.frombuffer(data, (w, h), "RGB"), False, True)
 
-    def show_picture(self, surf) -> None:
-        """Show a full-screen picture on its own (the scene is not drawn) and put it on screen."""
+    def show_picture(self, surf, changed=None) -> None:
+        """Show a full-screen picture on its own (the scene is not drawn) and put it on screen.
+
+        ``changed``, when given, is the only part of it that is not as it was the last time.
+        """
         import pygame
 
         ctx = self.render_ctx.ctx
         ctx.screen.use()
         ctx.clear(0.0, 0.0, 0.0, 1.0)
-        self.render_ctx.render_overlay(surf)
+        self.render_ctx.render_overlay(surf, changed=changed)
         pygame.display.flip()
 
     def resume(self) -> None:

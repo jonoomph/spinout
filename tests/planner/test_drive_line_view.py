@@ -114,3 +114,24 @@ def test_fast_surface_lookup_is_used_and_falls_back_when_out_of_range():
         stations, points, [0.0] * n, slow, surface=fast, offsets=[0.5] * n, width=0.35, lift=0.07
     ).reshape(-1, 7)
     assert np.allclose(shifted[:, 1], 2.12) and not asked
+
+
+def test_an_arrow_does_not_blink_as_the_samples_slide_along():
+    # The plan is fixed to the road, and crosses an arrow's threshold just by one.
+    from src.sim.drive_line_view import chevron_size
+
+    plan = lambda s: -0.9 - 0.12 * (s - 50.0)              # -1.2 m/s^2 at 52.5 m
+    seen = []
+    for start in np.arange(40.0, 45.0, 0.18):
+        stations = start + np.arange(30.0)
+        seen.append({round(s, 3): chevron_size(s, a) for s, a in chevron_stations(stations, [plan(s) for s in stations])})
+    for mark in (50.0, 52.5, 55.0, 57.5):
+        sizes = [arrows.get(mark, 0.0) for arrows in seen]
+        assert max(sizes) - min(sizes) < 1e-6
+
+
+def test_arrows_grow_past_their_threshold():
+    from src.sim.drive_line_view import chevron_size
+
+    assert chevron_size(52.5, -1.19) == 0.0 and 0.0 < chevron_size(52.5, -1.25) < 1.0 and chevron_size(52.5, -2.0) == 1.0
+    assert chevron_size(50.0, -0.9) == 1.0 and chevron_size(52.5, -0.9) == 0.0

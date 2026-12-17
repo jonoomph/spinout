@@ -320,11 +320,11 @@ def _solve(a: Tuple[np.ndarray, np.ndarray], lo: np.ndarray, hi: np.ndarray, sid
     middle = g.lane_half - g.car_half                    # the line further over than this puts the car over the middle
     w = g.step / (g.over * g.over)
     over = np.zeros(n, dtype=bool)
-    d = None
+    d, at = None, np.zeros(n, dtype=np.int8)             # (what one round holds is where the next starts)
     for _ in range(3):
         hess = h0 + np.diag(np.where(over, w, 0.0))
         lin = q0 + np.where(over, -side * w * middle, 0.0)
-        d = _box_qp(hess, lin, lo, hi)
+        d = _box_qp(hess, lin, lo, hi, at=at)
         now = -side * d > middle + 1e-3
         if np.array_equal(now, over):
             break
@@ -334,60 +334,134 @@ def _solve(a: Tuple[np.ndarray, np.ndarray], lo: np.ndarray, hi: np.ndarray, sid
     return d, cost
 
 
-def _box_qp(hess: np.ndarray, lin: np.ndarray, lo: np.ndarray, hi: np.ndarray, band: int = 3) -> np.ndarray:
-    """``min 1/2 d'Hd - lin'd`` with ``lo <= d <= hi``, H banded: by active sets, each solve a banded one.
+def _box_qp(hess: np.ndarray, lin: np.ndarray, lo: np.ndarray, hi: np.ndarray, band: int = 3,
+            at: Optional[np.ndarray] = None) -> np.ndarray:
+    """``min 1/2 d'Hd - lin'd`` with ``lo <= d <= hi``, H banded.
 
-    Solved for the offsets left free, those that go past a bound are held to it, those held
-    that would rather move back in are let go, until nothing changes.  (H is only ever used by
-    its few diagonals: taken whole, slices of it made each step of a long curve slow.)
+    There is one answer, and it follows from which offsets are held at a bound and at which:
+    the rest is one banded solve.  Those held are looked for one at a time first, which is
+    soon done when they are few; a long curve among many things holds dozens, and for it they
+    are found all together (:func:`_held`).  Either way what is found is checked, and put
+    right, by the same steps (:func:`_settle`), so the answer is the same whichever way it was
+    reached.  ``at``, when given, is where to start from, and is left as what was held.
+    """
+    n = len(lin)
+    bands = [np.diagonal(hess, k).copy() for k in range(band + 1)]
+    if at is None:
+        at = np.zeros(n, dtype=np.int8)
+    d = _settle(bands, lin, lo, hi, at, QUICK, MANY)
+    if d is None:
+        at[:] = _held(bands, lin, lo, hi)
+        d = _settle(bands, lin, lo, hi, at, 60)
+    if d is None:
+        at[:] = 0
+        d = _settle(bands, lin, lo, hi, at, 4 * n, last=True)
+    return d
+
+
+QUICK = 10                  # rounds of holding one more offset before they are looked for all together...
+MANY = 25                   # ...and not even those with this many past their bounds at the start
+CLEAR = 1e-10               # how far the interior-point method's gap closes before it is clear what is held
+
+
+def _times(bands: List[np.ndarray], x: np.ndarray) -> np.ndarray:
+    y = bands[0] * x
+    for k in range(1, len(bands)):
+        y[:-k] += bands[k] * x[k:]
+        y[k:] += bands[k] * x[:-k]
+    return y
+
+
+def _settle(bands: List[np.ndarray], lin: np.ndarray, lo: np.ndarray, hi: np.ndarray, at: np.ndarray, rounds: int,
+            many: Optional[int] = None, last: bool = False) -> Optional[np.ndarray]:
+    """The answer, from a first idea ``at`` of what is held (-1 at lo, +1 at hi, 0 free), which is put right.
+
+    Solved for the offsets left free, the one furthest past a bound is held to it, or the one
+    held that would most rather move back in let go, until nothing changes.  None if that
+    takes more than ``rounds``, or more than ``many`` are past their bounds at once (or, if
+    this is the ``last`` resort, as far as it got).
     """
     from scipy.linalg.lapack import dpbsv        # what ``solveh_banded`` calls, without its checks
 
-    n = len(lin)
-    diagonals = [np.diagonal(hess, k).copy() for k in range(band + 1)]
-
-    def times(x: np.ndarray) -> np.ndarray:
-        y = diagonals[0] * x
-        for k in range(1, band + 1):
-            y[:-k] += diagonals[k] * x[k:]
-            y[k:] += diagonals[k] * x[:-k]
-        return y
-
-    at = np.zeros(n, dtype=np.int8)                  # -1 held at lo, +1 held at hi, 0 free
-    d = clip(np.zeros(n), lo, hi)
-    for _ in range(4 * n):
+    band = len(bands) - 1
+    near = np.zeros((band + 2, len(lin)))                # near[m, i]: what couples i and i + m
+    for m in range(1, band + 1):
+        near[m, :-m] = bands[m]
+    d = clip(np.zeros(len(lin)), lo, hi)
+    for _ in range(rounds):
         free = at == 0
-        held = np.where(at < 0, lo, hi)
-        d = np.where(free, 0.0, held)
-        if free.any():
-            f = np.flatnonzero(free)
-            rhs = lin[f] - times(d)[f]
+        d = np.where(free, 0.0, np.where(at < 0, lo, hi))
+        f = np.flatnonzero(free)
+        if f.size:
+            rhs = (lin - _times(bands, d))[f]
             ab = np.zeros((band + 1, len(f)))
-            ab[band] = diagonals[0][f]
+            ab[band] = bands[0][f]
             for k in range(1, min(band, len(f) - 1) + 1):
                 # (Free offsets k apart among the free are coupled only if within the band.)
-                ab[band - k, k:] = np.where(f[k:] - f[:-k] <= band, hess[f[:-k], f[k:]], 0.0)
+                ab[band - k, k:] = near[np.minimum(f[k:] - f[:-k], band + 1), f[:-k]]
             _, found, failed = dpbsv(ab, rhs)
             if failed:
                 raise np.linalg.LinAlgError("the curve's equations have no single answer")
             d[f] = found
-        changed = False
         below, above = free & (d < lo - 1e-9), free & (d > hi + 1e-9)
         if below.any() or above.any():
+            if many is not None and np.count_nonzero(below | above) > many:
+                return None
             # The furthest past its bound is held there first, then the rest looked at again.
-            over = np.where(below, lo - d, np.where(above, d - hi, 0.0))
-            i = int(np.argmax(over))
+            i = int(np.argmax(np.where(below, lo - d, np.where(above, d - hi, 0.0))))
             at[i] = -1 if below[i] else 1
             continue
-        grad = times(d) - lin
+        grad = _times(bands, d) - lin
         loose = ((at < 0) & (grad < -1e-9)) | ((at > 0) & (grad > 1e-9))
-        if loose.any():
-            i = int(np.argmax(np.abs(np.where(loose, grad, 0.0))))
-            at[i] = 0
-            changed = True
-        if not changed:
+        if not loose.any():
+            return clip(d, lo, hi)
+        at[int(np.argmax(np.abs(np.where(loose, grad, 0.0))))] = 0
+    return clip(d, lo, hi) if last else None
+
+
+def _held(bands: List[np.ndarray], lin: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+    """Which offsets the answer holds at a bound: an interior-point method (Mehrotra's), about a
+    dozen rounds however many there are, stopped once it is clear which they are."""
+    from scipy.linalg.lapack import dpbtrf, dpbtrs
+
+    n, band = len(lin), len(bands) - 1
+    ab0 = np.zeros((band + 1, n))
+    for k in range(band + 1):
+        ab0[band - k, k:] = bands[k]
+    below = 0.5 * (hi - lo)                              # room to each bound, and how hard each pushes back
+    d, above = lo + below, below.copy()
+    grad = _times(bands, d) - lin
+    push = max(1.0, 0.1 * float(np.abs(grad).mean()))
+    up, down = np.maximum(grad, 0.0) + push, np.maximum(-grad, 0.0) + push
+
+    def most(now: np.ndarray, way: np.ndarray) -> float:
+        """How much of ``way`` can be gone with ``now`` staying above nothing."""
+        fastest = float((-way / now).max())
+        return 1.0 / fastest if fastest > 1.0 else 1.0
+
+    for _ in range(30):
+        gap = float(below @ up + above @ down) / (2 * n)
+        if gap < CLEAR:
             break
-    return clip(d, lo, hi)
+        off = lin - _times(bands, d)
+        ab = ab0.copy()
+        ab[band] += up / below + down / above
+        c, failed = dpbtrf(ab)
+        if failed:
+            break
+        # Straight for the answer first, to see how far that gets; then kept off the bounds by as much as that says.
+        dx, _ = dpbtrs(c, off)
+        d_up, d_down = -up - up * dx / below, -down + down * dx / above
+        p, q = min(most(below, dx), most(above, -dx)), min(most(up, d_up), most(down, d_down))
+        after = float((below + p * dx) @ (up + q * d_up) + (above - p * dx) @ (down + q * d_down)) / (2 * n)
+        aim = gap * (after / gap) ** 3
+        to_up, to_down = aim - dx * d_up, aim + dx * d_down
+        dx, _ = dpbtrs(c, off + to_up / below - to_down / above)
+        d_up, d_down = (to_up - up * dx) / below - up, (to_down + down * dx) / above - down
+        p, q = 0.995 * min(most(below, dx), most(above, -dx)), 0.995 * min(most(up, d_up), most(down, d_down))
+        d, below, above = d + p * dx, below + p * dx, above - p * dx
+        up, down = up + q * d_up, down + q * d_down
+    return np.where(up > below * bands[0], -1, np.where(down > above * bands[0], 1, 0)).astype(np.int8)
 
 
 __all__ = ["Block", "Shape", "fit"]

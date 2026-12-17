@@ -27,6 +27,7 @@ _CHEVRON_SPACING = ((1.2, 2.5), (0.6, 5.0), (0.2, 10.0))
 CHEVRON_WIDTH = 1.1      # m across
 CHEVRON_DEPTH = 0.55     # m from the tips to the point
 CHEVRON_THICKNESS = 0.11  # m
+CHEVRON_GROWS = 0.15     # m/s^2 past its threshold by which a chevron is full size
 STOP_BAR_WIDTH = 2.6     # m across the lane
 STOP_BAR_LENGTH = 0.45   # m along the lane
 SIGNAL_COLORS = {
@@ -62,23 +63,32 @@ def chevron_spacing(accel: float) -> Optional[float]:
     return None
 
 
+def chevron_size(station: float, accel: float) -> float:
+    """How large (0 to 1) the chevron at ``station`` is drawn for the planned acceleration there.
+
+    It grows as the acceleration passes what its place asks for, rather than popping up:
+    with the plan made afresh every frame, one just at the limit blinked.
+    """
+    size = 0.0
+    for threshold, spacing in _CHEVRON_SPACING:
+        if abs(station / spacing - round(station / spacing)) < 1e-6:
+            size = max(size, (abs(float(accel)) - threshold) / CHEVRON_GROWS)
+    return min(size, 1.0)
+
+
 def chevron_stations(stations: Sequence[float], accels: Sequence[float]) -> List[Tuple[float, float]]:
     """Where chevrons go: ``(station, accel)`` pairs.
 
     Chevrons sit at fixed stations (multiples of their spacing), so they stay
-    put on the road as the car drives towards them.
+    put on the road as the car drives towards them, and each goes by the plan at
+    its own station (the samples in ``stations`` move along with the car).
     """
-    out: List[Tuple[float, float]] = []
-    for (s0, a0), (s1, a1) in zip(zip(stations[:-1], accels[:-1]), zip(stations[1:], accels[1:])):
-        spacing = chevron_spacing(a0)
-        if spacing is None or s1 <= s0:
-            continue
-        mark = math.ceil(s0 / spacing) * spacing
-        while mark < s1:
-            t = (mark - s0) / (s1 - s0)
-            out.append((mark, a0 + (a1 - a0) * t))
-            mark += spacing
-    return out
+    if len(stations) < 2:
+        return []
+    finest = min(spacing for _, spacing in _CHEVRON_SPACING)
+    marks = np.arange(math.ceil(stations[0] / finest), math.ceil(stations[-1] / finest)) * finest
+    planned = np.interp(marks, stations, accels)
+    return [(float(s), float(a)) for s, a in zip(marks, planned) if chevron_size(s, a) > 0.0]
 
 
 def _quad(out: list, a, b, c, d, color) -> None:
@@ -152,14 +162,15 @@ def build_line_vertices(
         px, pz = x + fx * along + lx * across, z + fz * along + lz * across
         return (px, ground(s + along, off + across, px, pz) + lift + extra, pz)
 
-    half_w = 0.5 * CHEVRON_WIDTH
     for s, accel in chevron_stations(stations, accels[:n]):
         frame = frame_at(s)
         # The point leads when accelerating and trails when braking.
         direction = 1.0 if accel > 0.0 else -1.0
-        tip = direction * 0.5 * CHEVRON_DEPTH
+        size = chevron_size(s, accel)
+        half_w = 0.5 * CHEVRON_WIDTH * size
+        tip = direction * 0.5 * CHEVRON_DEPTH * size
         tail = -tip
-        thick = direction * CHEVRON_THICKNESS
+        thick = direction * CHEVRON_THICKNESS * size
         for side in (1.0, -1.0):
             _quad(
                 verts,

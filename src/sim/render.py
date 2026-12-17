@@ -1063,6 +1063,14 @@ class RenderContext:
             [(self.puddle_vbo, '3f 2f 1f', 'in_vert', 'in_uv', 'in_seed')],
         )
 
+    def cut_to(self, position) -> None:
+        """The next picture is from somewhere else: the rain and mist are round the camera there already."""
+        step = np.asarray(position, dtype='f4') - self.camera_pos
+        for around in (self._rain_anchor, self._fog_center, self._last_camera_pos):
+            if around is not None:
+                around += step
+        self.rain_positions += step
+
     # What moves with the weather, for one viewer.
     _WEATHER = (
         'camera_velocity', '_last_camera_pos', '_rain_anchor', '_rain_anchor_valid', '_rain_time', '_rng',
@@ -1567,18 +1575,24 @@ class RenderContext:
         self.sun_vao.render(moderngl.TRIANGLE_FAN)
         self.ctx.wireframe = was_wire
 
-    def render_overlay(self, surf, upload: bool = True) -> None:
+    def render_overlay(self, surf, upload: bool = True, changed=None) -> None:
         """Draw a full-screen picture (with its own transparency) over everything.
 
-        With ``upload`` false the picture is the one sent last time.
+        With ``upload`` false the picture is the one sent last time; with ``changed``, only
+        that part of it is sent again (a whole one is 33 MB on a 4K screen).
         """
         self.ctx.viewport = (0, 0, self.width, self.height)
         w, h = surf.get_size()
         if self.overlay_tex is None or self.overlay_tex.size != (w, h):
             self.overlay_tex = self.ctx.texture((w, h), 4)
             self.overlay_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
-            upload = True
-        if upload:
+            upload, changed = True, None
+        if upload and changed is not None:
+            r = pygame.Rect(changed).clip(surf.get_rect())
+            if r.width and r.height:
+                self.overlay_tex.write(pygame.image.tostring(surf.subsurface(r), "RGBA", True),
+                                       viewport=(r.x, h - r.y - r.height, r.width, r.height))
+        elif upload:
             self.overlay_tex.write(pygame.image.tostring(surf, "RGBA", True))
         was_wireframe = self.ctx.wireframe
         self.ctx.wireframe = False

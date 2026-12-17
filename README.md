@@ -61,6 +61,8 @@ Every drive is also recorded, exactly, in `debug/sessions/`. When you quit, the 
 
 **Works with openpilot.** comma's openpilot drives the car just as it would a real Toyota Corolla, on its own screen.
 
+**Cameras that film the car.** Press `C` to go round them: behind the car, the windscreen, from the roadside as it drives by, a drone, beside a front wheel, and straight above. `F` flies free.
+
 **Scenario levels.** Quick scripted tests of the driving: cones, people crossing, a crowd, and passing a slow car in heavy traffic.
 
 ## Use it from Python

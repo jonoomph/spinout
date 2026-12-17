@@ -74,11 +74,22 @@ def ring(diameter: int, t: float) -> pygame.Surface:
     return pygame.transform.smoothscale(surf, (diameter, diameter))
 
 
-def draw_loading(surf: pygame.Surface, base: Tuple[pygame.Surface, pygame.Rect], t: float) -> None:
-    """Fill ``surf`` with the backdrop from :func:`backdrop` and the ring as it is at ``t`` [s]."""
+def draw_loading(surf: pygame.Surface, base: Tuple[pygame.Surface, pygame.Rect], t: float, again: bool = False) -> pygame.Rect:
+    """Fill ``surf`` with the backdrop from :func:`backdrop` and the ring as it is at ``t`` [s].
+
+    With ``again``, ``surf`` already holds it from the last time, and only the ring is drawn
+    afresh.  Returns the part the ring is in.  (The world is being made on another thread
+    meanwhile, and Python runs one at a time: on a 4K screen, filling and sending the whole
+    picture 30 times a second made a 6 s wait one of 43.)
+    """
     picture, where = base
-    surf.blit(picture, (0, 0))
+    if again:
+        surf.fill((0, 0, 0, 0), where)
+        surf.blit(picture, where.topleft, where)
+    else:
+        surf.blit(picture, (0, 0))
     surf.blit(ring(where.width, t), where.topleft)
+    return where
 
 
 __all__ = ["backdrop", "draw_loading", "ring"]

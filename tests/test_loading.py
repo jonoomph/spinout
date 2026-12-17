@@ -45,10 +45,20 @@ def test_a_new_world_is_built_while_the_ring_turns(monkeypatch):
     env.init_renderer()
     shown = []
     real = env.show_picture
-    monkeypatch.setattr(env, "show_picture", lambda surf: (shown.append(1), real(surf)))
+    monkeypatch.setattr(env, "show_picture", lambda surf, changed=None: (shown.append(1), real(surf, changed)))
     assert rebuild(env, 222222)
     assert env.cfg["seed"] == 222222 and dict(env.stats())["Seed"] == "222222"
     assert len(shown) >= 2                         # it kept drawing while the world was made
     for _ in range(5):
         env.step(None, [])                         # and the new world drives
     assert env.car is not None
+
+
+def test_only_the_ring_is_drawn_again_and_the_picture_is_the_same():
+    base = loading.backdrop((640, 360), None, "Building a new world", "Seed 1")
+    whole, partly = pygame.Surface((640, 360), pygame.SRCALPHA), pygame.Surface((640, 360), pygame.SRCALPHA)
+    loading.draw_loading(partly, base, 0.1)
+    where = loading.draw_loading(partly, base, 0.4, again=True)
+    loading.draw_loading(whole, base, 0.4)
+    assert np.array_equal(_pixels(whole), _pixels(partly))
+    assert where.width * where.height < 0.02 * 640 * 360
