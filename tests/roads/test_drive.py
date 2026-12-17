@@ -22,7 +22,7 @@ def _drive(template: str, seed: int, seconds: float):
     env = Environment(
         # (An empty road: this is about steering along the route, not round what lies in it.)
         {"seed": seed, "world": template, "weather": "dry", "dt": 0.01, "substeps": 3, "debris": "none",
-         "parked": "none"},
+         "parked": "none", "animals": "none"},
         mode="eval" if VISUALIZE else "train",
     )
     env.reset(seed=seed)

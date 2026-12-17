@@ -87,12 +87,14 @@ def test_a_patch_can_run_a_long_way_but_no_further_than_a_quarter_mile():
         marks = build_surface_marks_of(world, b, _EdgeGrid(b))
         if not len(marks):
             continue
-        # Dark, wide quads are relaid lanes; how far does one colour run?
+        # Dark, wide quads are relaid lanes; how far does one colour run unbroken?  (Two marks far
+        # apart can share a colour, as two clusters of sealed cracks did on seed 7: not one patch.)
         colours, inverse = np.unique(np.round(marks[:, 3:6], 4), axis=0, return_inverse=True)
         for k in range(len(colours)):
             pts = marks[inverse.ravel() == k][::3, :3]
-            stations = np.array([b.edge.locate((x, z))[0] for x, _, z in pts[:: max(1, len(pts) // 60)]])
-            longest = max(longest, float(np.ptp(stations)))
+            stations = np.sort([b.edge.locate((x, z))[0] for x, _, z in pts[:: max(1, len(pts) // 200)]])
+            for run in np.split(stations, np.flatnonzero(np.diff(stations) > 20.0) + 1):
+                longest = max(longest, float(np.ptp(run)))
     assert 40.0 < longest <= LONG_PATCH_MAX + 2.0
 
 
