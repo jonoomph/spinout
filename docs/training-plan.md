@@ -36,7 +36,7 @@ RL from pictures, from scratch, is ruled out: the Zenbook makes about 6 million 
 - Smaller angles and offsets at higher speed, and only where there is free space. A car put against a wall or pointed at the verge at 60 mph teaches nothing.
 - Keep a placement only if the expert gets out of it.
 
-Tested on 100 placements, up to 3 m off, 15° turned and at 70–120% speed, on country, town and interchange roads, 8 s each (measured): 62 were back on the line, 14 crashed, and 24 were still off it. At two spots, which hold 17 of those 24, the untouched car was off its line too.
+Put anywhere without a check, 14 of 100 placements crashed (measured). With the check in `src/sim/place.py`, 1,073 of 1,076 got back with nothing hit, and the other three are refused now (see [Before training](#before-training)). About half the time no spot is offered: the car is standing, coming up to a stop, or part way round something.
 
 ### Branching
 
@@ -117,7 +117,7 @@ Open: the CPU, RAM and disk of the 5070 machine. The sims are likely to be the l
 - [x] **Night:** people, cyclists, animals and things in the road are known only within the headlights, about 38 m (measured: plain at 35 m, all but gone at 45 m). Vehicles are known by their lamps. The expert drives no faster than it can stop in what it sees, about 34 mph, except on highways posted above 55 mph.
 - [x] **The branch score** (`src/sim/score.py`): penalties, seconds lost against the planner's top speed, speeding, harsh braking and cornering, and near misses. In seven short scenes the sensible choice came out cheapest, and the expert was charged no near miss in 3 km of ordinary driving (measured). Leaving the road is not counted yet unless something is hit: add that before branching on sideways choices. The sim's own cost cannot rank branches, because standing still costs no more than driving.
 - [ ] **Rewind** as a part of the sim, with a test that a replay matches exactly (see [Implementation notes](#implementation-notes)).
-- [ ] **Placement** with a free-space check, and limits that tighten with speed.
+- [x] **Placement** (`src/sim/place.py`): `way_back` lays the way back the planner will, and refuses a spot unless it stays on the paving and clear of everyone, the car can be down to the road's speed and its stops, and the turn is one the car can make. `random_spot` finds one and `put` moves the car. Over 36 random worlds 1,073 of 1,076 placements got back with nothing hit (measured); the three that did not are refused now, and 320 more on the road where two of them crashed all got back. Still to do: after every placement, keep it only if the expert does get back (needs rewind).
 - [ ] **Beside the car:** someone who leaves the side of the 120° view is forgotten after 1.5 s. Seed 596: the car turned left across a cyclist riding 7 m to its left.
 - [ ] **Buildings and hills** do not hide road users from the expert yet; only vehicles do.
 - [ ] **The route input** (`Device.route_intent`) also gives the expert's own decision to overtake, which nobody can supply when the model drives.
@@ -297,7 +297,7 @@ Changes to one sim, over two 20-second drives (seeds 9101 and 9102):
 - **Rewind:** walk everything reachable from the `Environment` and its controller, copy each array, list, dict, attribute and random generator, and write the copies back into the same objects. Nothing is pickled, and the GPU objects are left alone.
 - Skipping `world`, `terrain` and `render_ctx` makes the save small, but the town then did not replay exactly. These also change and have to be saved: `BuiltEdge._last` (where the last road lookup was), and the camera, shadow, headlight, puddle and cloud values in `RenderContext` and `SunShadows`. A few arrays in there change too; find them by comparing before and after a drive.
 - `os.fork` also splits a drive, but a forked copy cannot safely use the GPU, so it gives no pictures.
-- **Placing the car:** set `body.pos`, `body.rot`, `body.vel` and each wheel's `ang_vel`, then call the controller's `reset()` and `planner.plan_merge()`.
+- **Placing the car:** `place.put(env, spot)`. It keeps what the driver had seen of the road users about it; a plain `reset()` of the controller leaves it blind for half a second.
 - **The expert cannot simply watch.** While it is not driving, the planner draws its line again from under the car at every step and `PIDDriveController.step` is not called. Save, let it drive, and rewind instead.
 - Set `env.skip_render = True` to stop drawing the window while still taking camera pictures. On four test scenes the pictures differed by at most 1.3 levels out of 255 on average.
 - Set `realtime: False`, or the sim is held to the clock.
@@ -336,7 +336,7 @@ The day before, 32 random two-minute drives, seeds 9000–9031, random traffic, 
 - **Seed 9007:** moved out about 1.5 m, stopped at 29 m to give way, and never set off again.
 - Two failures in 32 is about 6%, but the true rate could be anywhere from 2% to 20%.
 
-Found since: country seed 5 (`--world country --seed 5`): at 60 mph at night it swerved for a bag on the road, hit the bag anyway, then a wall at 47 mph, 31 s in (17 December). Not fixed.
+Found since, and fixed: on country seed 5, at 60 mph at night, it swerved for a bag first seen 21 m ahead, hit the bag anyway, then a wall at 47 mph. It now brakes in a straight line for junk it cannot miss. It still hits the bag: the night speed limit does not apply on roads posted above 55 mph, and this two-lane country road is posted 60. Open: whether that should hold for country roads.
 
 Do not train on the expert's crashes and stuck drives. Put them on its bug list.
 
