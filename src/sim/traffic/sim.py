@@ -12,7 +12,11 @@ a person, a stop line) and from then on follows the nearest with the
 traits.py``) set how fast, how close, how attentive and how law-abiding it is.
 
 People walk the sidewalks of a town, wait for a gap, and cross: over the street they are
-on, or, at the end of a block, over the side street to carry on along the next one.
+on, or, at the end of a block, over the side street to carry on along the next one.  Some
+ride bicycles, scooters, electric scooters, skateboards or one-wheeled boards along them.
+Nobody on the sidewalk changes speed or way at once: they speed up and slow down, slow to a
+stop at the end of a stretch, and turn round where they stand (a rider with a foot down)
+before setting off the other way.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ from typing import Sequence, Dict, List, Optional, Tuple
 import numpy as np
 
 from ..fast import clip
+from ..actors.boards import POWERED, loop_length, random_board_rider
 from ..actors.people import PersonSpec, random_cyclist, random_group, random_motorcyclist, random_person_spec, stride_length
 from ..actors.traits import MIXES, random_cyclist_traits, random_driver, random_walker
 from ..actors.vehicles import CAR_PAINTS, FLEET_PAINTS, VEHICLE_MIX, VehicleSpec, _paint, random_vehicle_spec
@@ -32,8 +37,13 @@ from ..indicators import lit
 from .parked import Parked, park
 from .paths import PathTable, Sidewalks, build_paths, build_sidewalks
 
-# What a thing is, as radar and lidar report it (continuing ``ranging.py``'s kinds).
+# What a thing is, as radar and lidar report it (continuing ``ranging.py``'s kinds).  Someone on a
+# scooter, a skateboard or a one-wheel is a cyclist too: a rider on wheels.
 VEHICLE, PERSON, CYCLIST = 4, 5, 6
+# How those on the sidewalk change speed and turn: on foot, on a bicycle, on a board.
+#   speeding up, slowing down [m/s^2]; turning where they stand [rad/s]; sideways in a bend [m/s^2]
+WALKER_MOVES = {"person": (1.2, 1.6, 2.4, 4.0), "cyclist": (1.0, 1.8, 2.0, 2.2), "board": (0.8, 1.5, 2.4, 2.0)}
+FOOT_DOWN_RATE = 2.5                  # how fast a stopping rider puts a foot down, and lifts it [1/s]
 
 PARKED_AIR = 0.4                      # metres a driver leaves beside a parked vehicle
 PARKED_MOST = 1.1                     # ...and the furthest over in the lane it goes to
@@ -155,6 +165,13 @@ def person_model(seed: int) -> Model:
     return Model("person", PERSON, 0.5, 0.5, person.height, people=(person,), mass_kg=75.0 * person.build)
 
 
+def board_model(seed: int, kind: Optional[str] = None) -> Model:
+    """Someone on a scooter, electric scooter, skateboard or one-wheel (``boards.BOARD_KINDS``)."""
+    spec, person = random_board_rider(seed, kind)
+    return Model("board", CYCLIST, spec.length, 0.5, person.height + spec.deck_top, spec, (person,),
+                 mass_kg=75.0 * person.build + 10.0)
+
+
 def _vehicle_model(seed: int, kind: str) -> Model:
     if kind == "motorcycle":
         spec, rider, passenger = random_motorcyclist(seed)
@@ -262,10 +279,14 @@ class Traffic:
         self.walker_models: List[int] = []
         for k in range(min(walkers, self.config.walker_models)):
             seed = int(rng.integers(1 << 30))
-            # One in four rides a bicycle, where there is paving to ride on.
-            if k % 4 == 3 and not bool(np.all(self.sidewalks.yard)):
+            # One in four rides a bicycle, where there is paving to ride on, and about one in six
+            # a scooter or a board.
+            paving = not bool(np.all(self.sidewalks.yard))
+            if k % 4 == 3 and paving:
                 spec, rider = random_cyclist(seed)
                 model = Model("cyclist", CYCLIST, spec.length, 0.6, 1.75, spec, (rider,), mass_kg=90.0)
+            elif k % 6 == 1 and paving:
+                model = board_model(seed)
             else:
                 person = random_person_spec(seed)
                 model = Model("person", PERSON, 0.5, 0.5, person.height, people=(person,), mass_kg=75.0 * person.build)
@@ -1007,7 +1028,7 @@ class Traffic:
         self.wleader = np.array([p["leader"] for p in people], dtype=np.int64)
         self.woff = np.array([p["off"] for p in people], dtype=float).reshape(n, 2)
         self.wklass = np.array([self.models[k].klass for k in self.wmodel], dtype=np.int64)
-        self.wradius = np.where(self.wklass == CYCLIST, 0.55, 0.32)
+        self._walker_moves()
         self.wstretch = np.zeros(n, dtype=np.int64)
         self.ws, self.wacross, self.wdir, self.wtarget = f(), f(), f(1.0), f()
         self.wstate = np.zeros(n, dtype=np.int64)
@@ -1025,7 +1046,11 @@ class Traffic:
             person = m.people[0]
             seed = int(rng.integers(1 << 30))
             w = self.wtrait
-            if m.klass == CYCLIST:
+            if m.kind == "board":
+                pace = float(m.spec.cruise)
+                values = dict(pace=pace, run=pace, gap=4.0, looks=1.0, hesitates=0.0, runs=0.0, jaywalk=0.0, stands=0.0,
+                              wander=0.08, rate=1.0, run_rate=1.0, waits=1.0)
+            elif m.klass == CYCLIST:
                 c = random_cyclist_traits(seed, person, self.config.mix)
                 values = dict(pace=min(c.cruise_mps, 5.5), run=c.cruise_mps, gap=4.0, looks=1.0, hesitates=0.0, runs=0.0,
                               jaywalk=0.0, stands=0.0, wander=c.wobble_m, rate=min(c.cruise_mps, 5.5) / 5.5, run_rate=1.0, waits=1.0)
@@ -1041,7 +1066,9 @@ class Traffic:
                 w[name][i] = value
             # Clothes: this model's own, or a fresh set on the same body.
             fresh = random_person_spec(seed) if rng.random() < 0.7 else person
-            if m.klass == CYCLIST:
+            if m.kind == "board":
+                self.wtop[i], self.wbottom[i] = m.spec.paint, fresh.top
+            elif m.klass == CYCLIST:
                 self.wtop[i], self.wbottom[i] = _paint(rng, CAR_PAINTS)[1], fresh.top
             else:
                 self.wtop[i], self.wbottom[i] = fresh.top, fresh.bottom
@@ -1061,6 +1088,34 @@ class Traffic:
         self.wcorner = np.zeros((n, 10))        # x0 z0 y0 x1 z1 y1, then the stretch, station, across and way on
         if n:
             self._walk(0.0)
+
+    def _walker_moves(self) -> None:
+        """How each of those on the sidewalk moves: their size, how fast they change speed and turn."""
+        n = len(self.wmodel)
+        kinds = [self.models[k].kind for k in self.wmodel]
+        sort = ["board" if kind == "board" else ("cyclist" if self.models[k].klass == CYCLIST else "person")
+                for kind, k in zip(kinds, self.wmodel)]
+        moves = np.array([WALKER_MOVES[v] for v in sort], dtype=float).reshape(n, 4)
+        self.wacc, self.wdec, self.wturn, self.wbend = (moves[:, k].copy() for k in range(4))
+        board = np.array([v == "board" for v in sort], dtype=bool)
+        self.wboard = board
+        powered = np.array([b and self.models[k].spec.kind in POWERED for b, k in zip(board, self.wmodel)], dtype=bool)
+        self.wacc[powered] = 1.3
+        self.wradius = np.where(board, 0.45, np.where(self.wklass == CYCLIST, 0.55, 0.32))
+        self.whalf = np.array([0.5 * self.models[k].length if b else (0.85 if c == CYCLIST else 0.3)
+                               for b, c, k in zip(board, self.wklass, self.wmodel)], dtype=float).reshape(n)
+        # A board's two loops (a push, a ride) and how far each goes [m].
+        self.wloop = np.ones((n, 2))
+        for i in np.where(board)[0]:
+            spec = self.models[self.wmodel[i]].spec
+            self.wloop[i] = (loop_length(spec, "kick"), loop_length(spec, "ride"))
+        self.wkicks = board & ~powered            # pushes itself along
+        self.wfacing = np.ones(n)                 # how squarely each faces the way it wants to go
+        self.wmove = np.zeros(n)                  # how fast it is actually going
+        self.wgait = np.zeros(n, dtype=np.int64)  # 0 standing, 1 walking (or pushing), 2 running (or riding)
+        self.wdown = np.zeros(n)                  # a rider's foot on the ground (0 up, 1 down); on foot, how settled to standing
+        self.wsway = np.ones(n)                   # how much of their side-to-side wander they show
+        self.waim = np.zeros(n)                   # the way each wanted to go, last step
 
     def _onward(self) -> np.ndarray:
         """For each end of each stretch of sidewalk, the stretch that carries on beyond the side street.
@@ -1117,7 +1172,7 @@ class Traffic:
         self.wmodel = np.array([k for k, _, _ in people], dtype=np.int64)
         self.wleader, self.woff = np.full(n, -1, dtype=np.int64), np.zeros((n, 2))
         self.wklass = np.array([m.klass for _, m, _ in people], dtype=np.int64)
-        self.wradius = np.where(self.wklass == CYCLIST, 0.55, 0.32)
+        self._walker_moves()
         self.wstretch, self.wstate = np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.int64)
         self.ws, self.wacross, self.wdir, self.wtarget = f(), f(), f(1.0), f()
         self.wtimer, self.wspeed, self.wphase, self.wrun, self.wodo = f(), f(), f(), np.zeros(n, dtype=bool), f()
@@ -1143,6 +1198,10 @@ class Traffic:
         self.wrun = (self.wklass != CYCLIST) & (speed > 2.6)
         self.wphase = (self.wphase + self._stride * speed * dt) % 1.0
         self.wodo = (self.wodo + speed * dt) % 1.0e4
+        self.wmove = speed
+        self.wgait = np.where(self.wklass == CYCLIST, 1, np.where(speed > 0.05, np.where(self.wrun, 2, 1), 0))
+        self.wdown = np.clip(self.wdown + np.where(speed < 0.5, 1.0, -1.0) * FOOT_DOWN_RATE * max(dt, 0.0), 0.0, 1.0) \
+            * (self.wklass == CYCLIST)
 
     def _gather(self) -> None:
         """Keep the people where the player is.
@@ -1209,6 +1268,16 @@ class Traffic:
             self.wacross[i] = float(walks.across(k, rng))
             self.wdir[i] = float(rng.choice([-1.0, 1.0]))
             self.wstate[i] = WALK
+            # Put down going along their way, at their pace (or what they can stop from before the
+            # end, the longer way): not turning round on the spot, nor riding fast into the end.
+            ahead = walks.hi[k] - self.ws[i] if self.wdir[i] > 0.0 else self.ws[i] - walks.lo[k]
+            behind = walks.hi[k] - walks.lo[k] - ahead
+            if behind > ahead:
+                self.wdir[i], ahead = -self.wdir[i], behind
+            _, _, dx, dz = walks.point(np.array([k]), np.array([self.ws[i]]), np.array([self.wacross[i]]))
+            self.wyaw[i] = math.atan2(float(dx[0]) * self.wdir[i], float(dz[0]) * self.wdir[i])
+            stop = math.sqrt(1.6 * float(self.wdec[i]) * max(float(ahead) - 0.05, 0.0))
+            self.wfacing[i], self.wmove[i] = 1.0, min(float(self.wtrait["pace"][i]), stop)
             # Where they now are, for whoever is placed next.
             lx = np.append(lx, walks.spot_x[spot])
             lz = np.append(lz, walks.spot_z[spot])
@@ -1222,10 +1291,30 @@ class Traffic:
         walking, crossing = lead & (state == WALK), lead & (state == CROSS)
         waiting, standing = lead & (state == WAIT), lead & (state == STAND)
         pace = np.where(self.wrun, w["run"], w["pace"])
-        self.wspeed = np.where(walking | crossing, pace, 0.0)
+        # How fast each wants to go: its pace while it goes anywhere, slowing to come to a stop
+        # at the end of its stretch (where it turns back, waits or crosses) and at the far kerb;
+        # and slowly while it is not yet facing the way it wants to go (turning round).
+        kerbward = waiting & (np.abs(self.wtarget - self.wacross) > 0.05)
+        # (Stopping in the road, they slow to a stand where they are going.)
+        going = walking | crossing | (lead & (state == CORNER)) | kerbward | (standing & (self.wmove > 0.0))
+        want = np.where(going & ~standing, np.where(kerbward, 0.7 * w["pace"], pace), 0.0)
+        cornering = lead & (state == CORNER)
+        corner_left = np.hypot(self.wcorner[:, 3] - self.wcorner[:, 0], self.wcorner[:, 4] - self.wcorner[:, 1]) - self.wtarget
+        left_to_go = np.where(walking, np.where(self.wdir > 0.0, walks.hi[k] - self.ws, self.ws - walks.lo[k]),
+                              np.where(cornering, corner_left, np.abs(self.wtarget - self.wacross)))
+        # (Over the side street they slow to come up onto the far kerb, and turn along it.)
+        floor = np.where(cornering, 0.3, 0.12)
+        braking = walking | crossing | kerbward | cornering
+        want = np.where(braking, np.minimum(want, np.maximum(np.sqrt(1.6 * self.wdec * np.maximum(left_to_go - 0.05, 0.0)), floor)),
+                        want) * self.wfacing
+        # (Turning sharply, they slow the harder: someone stepping off towards the kerb, or a
+        # rider swinging round, slows quickly but not in an instant.)
+        slowing = self.wdec * (1.0 + 3.0 * (1.0 - self.wfacing))
+        self.wmove = np.maximum(self.wmove + clip(want - self.wmove, -slowing * dt, self.wacc * dt), 0.0)
+        self.wspeed = np.where(going, self.wmove, 0.0)
         self.ws = np.where(walking, self.ws + self.wdir * self.wspeed * dt, self.ws)
         step = clip(self.wtarget - self.wacross, -self.wspeed * dt, self.wspeed * dt)
-        self.wacross = np.where(crossing, self.wacross + step, self.wacross)
+        self.wacross = np.where(crossing | standing, self.wacross + step, self.wacross)
         self.wtimer = self.wtimer + dt
 
         on_foot = self.wklass == PERSON
@@ -1261,7 +1350,7 @@ class Traffic:
                     self.wstate[i], self.wtimer[i] = IDLE, -float(rng.uniform(3.0, 25.0))
         self.wstate = np.where(lead & (state == IDLE) & (self.wtimer >= 0.0), WALK, self.wstate)
         # Waiting: walk to the kerb, look, and go when there is a gap (or without looking).
-        to_kerb = clip(self.wtarget - self.wacross, -w["pace"] * dt, w["pace"] * dt)
+        to_kerb = clip(self.wtarget - self.wacross, -self.wspeed * dt, self.wspeed * dt)
         self.wacross = np.where(waiting, self.wacross + to_kerb, self.wacross)
         for i in np.where(waiting & (np.abs(self.wtarget - self.wacross) < 0.05) & (self.wtimer > 0.6))[0]:
             if self.tick % 12 != i % 12:
@@ -1290,8 +1379,7 @@ class Traffic:
                     self.events.append({"time": self.time, "kind": "stepped_out", "uid": int(self.wuid[i])})
         over = lead & (self.wstate == CORNER)
         length = np.hypot(c[:, 3] - c[:, 0], c[:, 4] - c[:, 1])
-        self.wtarget = np.where(over, np.minimum(self.wtarget + pace * dt, length), self.wtarget)
-        self.wspeed = np.where(over, pace, self.wspeed)
+        self.wtarget = np.where(over, np.minimum(self.wtarget + self.wspeed * dt, length), self.wtarget)
         for i in np.where(over & (self.wtarget >= length - 1e-6))[0]:
             self.wstretch[i], self.ws[i], self.wacross[i], self.wdir[i] = int(c[i, 6]), c[i, 7], c[i, 8], c[i, 9]
             self.wstate[i], self.wrun[i], self.wtarget[i] = WALK, False, 0.0
@@ -1315,10 +1403,13 @@ class Traffic:
 
         # Where that puts everyone.
         k = self.wstretch
-        sway = w["wander"] * np.sin(2.0 * math.pi * self.time / 6.0 + self.wuid)
-        x, z, dx, dz = walks.point(k, self.ws, self.wacross + np.where(state == WALK, sway, 0.0))
+        # A little wandering from side to side as they go along (over eight metres or so: none
+        # where they stand), coming and going gently, not dropped all at once as they stop to cross.
+        self.wsway = np.clip(self.wsway + np.where(self.wstate == WALK, 1.0, -1.0) * 2.0 * dt, 0.0, 1.0)
+        sway = self.wsway * w["wander"] * np.sin(2.0 * math.pi * self.wodo / 8.0 + self.wuid)
+        x, z, dx, dz = walks.point(k, self.ws, self.wacross + sway)
         y = walks.height(k, self.ws, self.wacross)
-        moving_across = (self.wstate == CROSS) | ((self.wstate == WAIT) & (np.abs(self.wtarget - self.wacross) > 0.05))
+        moving_across = (self.wstate == CROSS) | (self.wstate == STAND) | ((self.wstate == WAIT) & (np.abs(self.wtarget - self.wacross) > 0.05))
         sign = np.sign(self.wtarget - self.wacross)
         hx = np.where(moving_across, -dz * sign, dx * self.wdir)
         hz = np.where(moving_across, dx * sign, dz * self.wdir)
@@ -1345,12 +1436,23 @@ class Traffic:
         if held.any():
             x[held], y[held], z[held] = self.wx[held], self.wy[held], self.wz[held]
             self.ws[held], self.wacross[held], self.wtarget[held] = was[0][held], was[1][held], was[2][held]
-            self.wspeed[held] = 0.0
+            self.wspeed[held] = self.wmove[held] = 0.0
         yaw = np.arctan2(hx, hz)
         # Company keeps its place beside its leader.
         follower = ~lead
         if follower.any():
             of = self.wleader[follower]
+            # When the leader turns (about, or towards the kerb), the group turns where it stands:
+            # each keeps the place it has (who was behind is now in front), not walking round the
+            # leader to the place it had.
+            turned = np.abs((yaw[of] - self.waim[of] + math.pi) % (2.0 * math.pi) - math.pi) > 0.5
+            if turned.any() and dt > 0.0:
+                rows, by = np.where(follower)[0][turned], of[turned]
+                ox, oz = np.sin(self.waim[by]), np.cos(self.waim[by])
+                vx = oz * self.woff[rows, 0] + ox * self.woff[rows, 1]
+                vz = -ox * self.woff[rows, 0] + oz * self.woff[rows, 1]
+                nx, nz = np.sin(yaw[by]), np.cos(yaw[by])
+                self.woff[rows, 0], self.woff[rows, 1] = vx * nz - vz * nx, vx * nx + vz * nz
             fx, fz = np.sin(yaw[of]), np.cos(yaw[of])
             want_x = x[of] + fz * self.woff[follower, 0] + fx * self.woff[follower, 1]
             want_z = z[of] - fx * self.woff[follower, 0] + fz * self.woff[follower, 1]
@@ -1370,17 +1472,65 @@ class Traffic:
             # (Nor do they walk into the car, keeping up.)
             held = follower & self._into_ego(x, z)
             x[held], y[held], z[held] = self.wx[held], self.wy[held], self.wz[held]
+        # Turning: on foot, as quick as a step round; on wheels, no tighter than the bend they can
+        # ride at their speed (and slowly where they stand, a foot down, wheeling it round).
         turn = (yaw - self.wyaw + math.pi) % (2.0 * math.pi) - math.pi
-        self.wyaw = self.wyaw + (clip(turn, -5.0 * dt, 5.0 * dt) if dt > 0.0 else turn)
+        rate = np.where(self.wklass == CYCLIST, np.minimum(self.wturn, self.wbend / np.maximum(self.wmove, 0.1)), self.wturn)
+        self.wyaw = self.wyaw + (clip(turn, -rate * dt, rate * dt) if dt > 0.0 else turn)
+        rest = (yaw - self.wyaw + math.pi) % (2.0 * math.pi) - math.pi
+        # How squarely each now faces the way it wants to go: it goes only as fast as that allows,
+        # so the way round is turned before it sets off (never walked or ridden backwards).
+        self.wfacing = np.clip(np.cos(rest), 0.0, 1.0) ** 2
+        self.waim = yaw
+        if follower.any():
+            # A leader sets off once its company faces the way too.
+            np.minimum.at(self.wfacing, self.wleader[follower], self.wfacing[follower])
         if dt > 0.0:
             self.wvx, self.wvz = (x - self.wx) / dt, (z - self.wz) / dt
             fresh = np.hypot(self.wvx, self.wvz) > 15.0
             self.wvx[fresh] = self.wvz[fresh] = 0.0
         self.wx, self.wy, self.wz = x, y, z
-        moving = self.wspeed > 0.05
+        self._limbs(dt, rest, pace)
+
+    def _limbs(self, dt: float, rest: np.ndarray, pace: np.ndarray) -> None:
+        """How each moves its legs (or its wheels): the stride, the push, a foot put down."""
+        w = self.wtrait
+        speed = self.wspeed
+        moving = speed > 0.05
+        turning = np.abs(rest) > 0.25
+        on_foot = self.wklass == PERSON
         rate = np.where(self.wrun, w["run_rate"], w["rate"])
-        self.wphase = np.where(moving, (self.wphase + rate * dt) % 1.0, self.wphase)
-        self.wodo = (self.wodo + self.wspeed * dt) % 1.0e4
+        share = np.clip(speed / np.maximum(pace, 0.1), 0.35, 1.5) ** 0.6
+        # Turning where they stand is stepping round.
+        stepping = on_foot & ~moving & turning
+        stride = np.where(moving, rate * share, np.where(stepping, 0.6 * rate, 0.0))
+        board = self.wboard
+        # A board's loop goes by the distance gone (its wheels turn true): a push or a ride.
+        loop = np.where(self.wgait == 1, self.wloop[:, 0], self.wloop[:, 1])
+        stride = np.where(board, speed / np.maximum(loop, 0.1), stride)
+        phase = self.wphase + stride * dt
+        wrapped = board & (phase >= 1.0)
+        self.wphase = phase % 1.0
+        if wrapped.any():
+            # At the end of each loop a rider who pushes chooses the next: another push while
+            # below their pace (or now and then), else a glide.
+            slow = self.wmove < 0.85 * pace
+            again = self.rng.random(self.wn) < 0.35
+            self.wgait = np.where(wrapped, np.where(self.wkicks & (slow | again), 1, 2), self.wgait)
+        rider = self.wklass == CYCLIST
+        # Someone on foot who stops settles from the stride they are in to standing (``wdown``
+        # going to 1, about a third of a second), and steps off again the quicker.
+        settle = on_foot & ~moving & ~stepping
+        self.wdown = np.where(on_foot, np.clip(self.wdown + np.where(settle, 3.0, -6.0) * dt, 0.0, 1.0), self.wdown)
+        still = settle & (self.wdown >= 1.0)
+        self.wgait = np.where(on_foot, np.where(still, 0, np.where(self.wrun & moving, 2, 1)),
+                              np.where(board & (self.wgait == 0), np.where(self.wkicks, 1, 2), self.wgait))
+        self.wgait = np.where(rider & ~board, 1, self.wgait)
+        # A rider slowing to a stop, or wheeling round, puts a foot down; and lifts it to go.
+        down = rider & ((self.wmove < 0.5) | (turning & (self.wmove < 1.2)))
+        self.wdown = np.where(rider, np.clip(self.wdown + np.where(down, 1.0, -1.0) * FOOT_DOWN_RATE * dt, 0.0, 1.0),
+                              self.wdown)
+        self.wodo = (self.wodo + speed * dt) % 1.0e4
 
     def _ego_from(self, rows: np.ndarray):
         """The player's car as each of vehicles ``rows`` has it, in its own frame: how far its
@@ -1524,7 +1674,7 @@ class Traffic:
         cols = {
             "x": [self.x[on], tx, self.wx, p.x], "z": [self.z[on], tz, self.wz, p.z], "y": [self.y[on], ty, self.wy, p.y],
             "yaw": [self.yaw[on], tyaw, self.wyaw, p.yaw],
-            "half_len": [self.half_len[on], t_len, np.where(self.wklass == CYCLIST, 0.85, 0.3), p.half_len],
+            "half_len": [self.half_len[on], t_len, self.whalf, p.half_len],
             "half_wid": [self.half_wid[on], np.full(len(index), 1.3), np.full(self.wn, 0.3), p.half_wid],
             "top": [tall[self.model[on]] if self.n else np.zeros(0), t_top, np.full(self.wn, 1.8), tall[p.model]],
             "vx": [self.vx[on], self.vx[index], self.wvx, still], "vz": [self.vz[on], self.vz[index], self.wvz, still],
@@ -1547,5 +1697,5 @@ class Traffic:
         return {"vehicles": int(self.active.sum()) if self.n else 0, "people": int(self.wn), "models": len(self.models)}
 
 
-__all__ = ["CYCLIST", "Ego", "Model", "PERSON", "Traffic", "TrafficConfig", "VEHICLE", "person_model", "stride_rate",
-           "traffic_config", "vehicle_model"]
+__all__ = ["CYCLIST", "Ego", "Model", "PERSON", "Traffic", "TrafficConfig", "VEHICLE", "board_model", "person_model",
+           "stride_rate", "traffic_config", "vehicle_model"]

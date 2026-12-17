@@ -657,3 +657,92 @@ def test_a_bicycle_is_reckoned_as_long_as_it_is(town):
     traffic.wx[i], traffic.wz[i], traffic.wyaw[i] = 0.9 + 0.85 + 0.2, 0.0, -0.5 * math.pi
     gap = traffic._person_gap(traffic.wx, traffic.wz, 0.0)[i]
     assert gap < WALKER_CLEAR
+
+
+# -- on the sidewalk: riders, and nobody turning or stopping in an instant --------------------
+
+
+def _sidewalk_steps(world, seconds: float = 90.0, seed: int = 5, walkers: int = 50):
+    """A town's sidewalks run for ``seconds`` near the player, every step kept."""
+    traffic = Traffic(world, TrafficConfig(vehicles=0, walkers=walkers, walker_models=24), seed=seed)
+    pts = np.asarray(world.route.points)
+    p = pts[len(pts) // 3]
+    ego = Ego(np.array([p[0], 0.0, p[1]]), np.zeros(3), 0.0)
+    keep = {k: [] for k in ("wx", "wz", "wyaw", "wspeed", "wstate", "wdir", "wleader", "wdown")}
+
+    def note(_):
+        for k in keep:
+            keep[k].append(np.array(getattr(traffic, k), copy=True))
+
+    run(traffic, seconds, ego, note)
+    return traffic, {k: np.asarray(v) for k, v in keep.items()}
+
+
+def test_some_on_the_sidewalk_ride_scooters_and_boards_and_keep_to_the_paving(town):
+    traffic, _ = _sidewalk_steps(town, 20.0)
+    boards = np.where(traffic.wboard)[0]
+    assert len(boards) >= 2 and all(traffic.wklass[i] == CYCLIST for i in boards)
+    assert not traffic.sidewalks.yard[traffic.wstretch[boards]].any()
+    assert (traffic.wradius[boards] < 0.55).all() and (traffic.whalf[boards] < 0.8).all()
+    boxes = traffic.boxes()
+    mine = np.isin(boxes["uid"], traffic.wuid[boards])
+    assert mine.any() and (boxes["half_len"][mine] < 0.8).all()
+
+
+def test_nobody_on_the_sidewalk_goes_backwards_or_turns_about_in_an_instant(town):
+    traffic, s = _sidewalk_steps(town)
+    vx, vz = np.diff(s["wx"], axis=0) / DT, np.diff(s["wz"], axis=0) / DT
+    speed = np.hypot(vx, vz)
+    real = speed < 15.0                             # (not someone put down again far off)
+    lead = s["wleader"][1:] < 0
+    fx, fz = np.sin(s["wyaw"][1:]), np.cos(s["wyaw"][1:])
+    backwards = real & lead & (speed > 0.25) & ((vx * fx + vz * fz) < -0.3 * speed)
+    assert backwards.sum() <= 0.0005 * backwards.size, int(backwards.sum())
+    # Turning back at the end of a walk, they had come (nearly) to a stand first.
+    flipped = (s["wdir"][1:] != s["wdir"][:-1]) & (s["wstate"][1:] == 0) & (s["wstate"][:-1] == 0) & lead
+    steps, who = np.where(flipped)
+    assert len(steps) >= 3
+    assert (s["wspeed"][steps, who] < 0.2).all()
+    # And they turn round no quicker than a person can step round.
+    turn = np.abs((np.diff(s["wyaw"], axis=0) + np.pi) % (2.0 * np.pi) - np.pi) / DT
+    assert turn[real & lead].max() <= 4.0 + 1e-6
+
+
+def test_speed_comes_and_goes_and_a_stopped_rider_puts_a_foot_down(town):
+    traffic, s = _sidewalk_steps(town)
+    lead = s["wleader"][1:] < 0
+    change = np.abs(np.diff(s["wspeed"], axis=0)) / DT
+    moved = np.hypot(np.diff(s["wx"], axis=0), np.diff(s["wz"], axis=0)) < 0.5
+    # No one jumps from a walk to a stand (or back): a quick step's worth at most.
+    assert np.percentile(change[lead & moved], 99.9) < 7.0
+    riders = traffic.wklass == CYCLIST
+    stopped = (s["wspeed"] < 0.05) & riders
+    assert (s["wdown"][-1][stopped[-1]] > 0.0).all() or not stopped[-1].any()
+    long_stop = stopped[-60:].all(axis=0)
+    assert (s["wdown"][-1][long_stop] > 0.99).all()
+
+
+@pytest.mark.parametrize("kind", ["cyclist", "kick_scooter", "e_scooter", "skateboard", "onewheel"])
+def test_wheels_keep_their_size_however_the_poses_are_blended(kind):
+    """The game draws a pose between two baked ones by blending their matrices: a wheel turned
+    far between the two would shrink and swell (pulse) as it went, or as a foot went down."""
+    from src.sim.actors.people import random_cyclist
+    from src.sim.traffic.sim import Model, board_model
+
+    if kind == "cyclist":
+        spec, rider = random_cyclist(5)
+        model = Model("cyclist", CYCLIST, spec.length, 0.6, 1.75, spec, (rider,), mass_kg=90.0)
+        wheels = [w.bone for w in __import__("src.sim.actors.vehicles", fromlist=["x"]).build_vehicle(spec).wheels]
+    else:
+        model = board_model(3, kind)
+        wheels = [1, 2]
+    mesh, _ = mesh_of(model)
+    travelled = np.linspace(0.0, 7.3, 157)
+    for gait in (1, 2):
+        for down in (0.0, 0.3, 0.5, 0.8, 1.0):
+            rows = pose_rows(mesh, travelled, np.full(len(travelled), gait), np.full(len(travelled), down))
+            for r0, r1, b in rows:
+                m = (1.0 - b) * mesh.poses[int(r0)] + b * mesh.poses[int(r1)]
+                for bone in wheels:
+                    scale = np.linalg.norm(m[bone, :, :3], axis=0)
+                    assert scale.min() > 0.985, (gait, down, r0, r1, b, scale)

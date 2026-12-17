@@ -352,6 +352,29 @@ def _tarp(rng):
     return [(_blob(rng, radii, 0.3, flat=0.6), colour)], False
 
 
+def _ride_on(kind: str, how: str):
+    """A scooter or skateboard (``actors.boards``) dropped somewhere, as it was left:
+
+    ``"side"`` on its side, ``"flipped"`` wheels up, ``"wheels"`` on its wheels, ``"stand"``
+    stood up (an electric scooter on its stand, leaning a little; a kick scooter propped).
+    Its triangles come ready made, with their own normals (see :func:`make`).
+    """
+    def build(rng):
+        from .actors.boards import build_board, random_board_spec
+        from .actors.mesh import rot_z
+
+        sort = kind if kind != "scooter" else ("e_scooter" if rng.random() < 0.45 else "kick_scooter")
+        spec = random_board_spec(int(rng.integers(1 << 30)), sort)
+        rows = np.array(build_board(spec).triangles, dtype=float)
+        turn = {"side": rot_z(float(rng.choice([-1.0, 1.0])) * (0.5 * math.pi - 0.08)), "flipped": rot_z(math.pi),
+                "wheels": np.eye(3), "stand": rot_z(float(rng.choice([-1.0, 1.0])) * float(rng.uniform(0.06, 0.12)))}[how]
+        rows[:, :3] = rows[:, :3] @ turn.T
+        rows[:, 3:6] = rows[:, 3:6] @ turn.T
+        rows[:, 1] -= rows[:, 1].min()
+        return rows, True
+    return build
+
+
 KINDS: Tuple[Kind, ...] = (
     Kind("tyre", 9, _tyre), Kind("tread", 10, _tread), Kind("plank", 8, _plank), Kind("pallet", 3, _pallet),
     Kind("drum", 5, _drum), Kind("bag", 8, _bag), Kind("carton", 7, _carton), Kind("block", 4, _block),
@@ -359,7 +382,18 @@ KINDS: Tuple[Kind, ...] = (
     Kind("bucket", 4, _bucket), Kind("branch", 6, _branch), Kind("rock", 4, _rock), Kind("hubcap", 4, _hubcap),
     Kind("muffler", 3, _muffler), Kind("bumper", 4, _bumper), Kind("cooler", 3, _cooler),
     Kind("suitcase", 3, _suitcase), Kind("sheet", 3, _sheet), Kind("crate", 3, _crate), Kind("tarp", 3, _tarp),
+    # (A scooter or a skateboard in the lane is rare: one dropped, or kicked off the sidewalk.)
+    Kind("scooter", 1, _ride_on("scooter", "side")), Kind("skateboard", 0.7, _ride_on("skateboard", "wheels")),
 )
+
+#: Scooters and skateboards as they are left about the place (see ``_left_about``).
+LEFT_ABOUT = {
+    "scooter_side": Kind("scooter", 0, _ride_on("scooter", "side")),
+    "e_scooter_stand": Kind("scooter", 0, _ride_on("e_scooter", "stand")),
+    "kick_scooter_stand": Kind("scooter", 0, _ride_on("kick_scooter", "stand")),
+    "skateboard": Kind("skateboard", 0, _ride_on("skateboard", "wheels")),
+    "skateboard_flipped": Kind("skateboard", 0, _ride_on("skateboard", "flipped")),
+}
 
 
 #: A cone standing by a pothole (see ``roads.plan.CONED``): not one of the things lying about.
@@ -405,12 +439,25 @@ class Item:
     height: float
     radar: bool                   # whether it gives the radar a return
     mesh: np.ndarray = field(repr=False, default_factory=lambda: np.zeros((0, 10)))
-    where: str = "lane"           # "lane" (the car's own), "edge" of it, "off" the road, or by a "hole" (a cone)
+    where: str = "lane"           # "lane" (the car's own), "edge" of it, "off" the road, by a "hole" (a cone),
+                                  # or (a scooter or skateboard left about) on a "sidewalk", "shoulder" or in a "yard"
 
 
 def make(kind: Kind, rng, at, yaw: float) -> Item:
     """One ``kind`` lying at ``at`` (x, y, z on the road), turned ``yaw``."""
     parts, radar = kind.build(rng)
+    if isinstance(parts, np.ndarray):
+        # Ready made: (n, 10) rows with their own normals and colours.
+        rows = parts
+        lo, hi = rows[:, :3].min(axis=0), rows[:, :3].max(axis=0)
+        middle = 0.5 * (lo + hi)
+        turn = _rot_y(yaw)
+        mesh = rows.copy()
+        mesh[:, :3] = (rows[:, :3] - [middle[0], 0.0, middle[2]]) @ turn.T + np.asarray(at, dtype=float)
+        mesh[:, 3:6] = rows[:, 3:6] @ turn.T
+        mesh[:, 9] = 1.0
+        return Item(kind.name, float(at[0]), float(at[1]), float(at[2]), float(yaw), 0.5 * float(hi[2] - lo[2]),
+                    0.5 * float(hi[0] - lo[0]), float(hi[1] - lo[1]), bool(radar), mesh.astype("f4"))
     points = np.concatenate([np.asarray(p, dtype=float).reshape(-1, 3) for p, _ in parts])
     lo, hi = points.min(axis=0), points.max(axis=0)
     middle = 0.5 * (lo + hi)
@@ -644,11 +691,79 @@ def _hole_cones(world, seed: int) -> List[Item]:
     return out
 
 
+#: Scooters and skateboards left about [per km]: of sidewalk (each side), of road with a
+#: shoulder wide enough to leave one on (not a highway's), and the share of homes with one in the yard.
+LEFT_ON_SIDEWALK, LEFT_ON_SHOULDER, LEFT_IN_YARD = 1.5, 0.4, 0.12
+
+
+def _left_about(world, seed: int) -> List[Item]:
+    """Scooters and skateboards left about, whatever else lies in the road: on the sidewalks
+    (lying, or stood up on a stand), on a wide shoulder (an electric scooter parked), and in
+    front yards (a child's, dropped).  They are not in anybody's way, except on a narrow walk."""
+    rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, 6037])
+    built, terrain = getattr(world, "built", None), getattr(world, "terrain", None)
+    if built is None or terrain is None or not getattr(built, "edges", None):
+        return []
+    from .roads.streetscape import KERB_HEIGHT, sidewalk_stretches
+
+    spots = []                                   # x, y, z, yaw, which, where
+    for b in built.edges.values():
+        edge, spec = b.edge, b.edge.spec
+        half = float(spec.half_width)
+
+        def along(at: float) -> float:
+            a, c = np.asarray(edge.offset_point(max(at - 1.0, 0.0), 0.0)), np.asarray(edge.offset_point(min(at + 1.0, edge.length), 0.0))
+            return math.atan2(float(c[0] - a[0]), float(c[1] - a[1]))
+        for side, lo, hi, width in sidewalk_stretches(built, b):
+            for _ in range(int(rng.poisson(LEFT_ON_SIDEWALK * (hi - lo) / 1000.0))):
+                at = float(rng.uniform(lo + 3.0, max(hi - 3.0, lo + 3.01)))
+                off = side * (half + float(rng.uniform(0.35, max(width - 0.35, 0.4))))
+                x, z = edge.offset_point(at, off)
+                y = b.surface_height(at, side * half) + KERB_HEIGHT
+                if not math.isfinite(y):
+                    continue
+                which = str(rng.choice(["scooter_side", "e_scooter_stand", "kick_scooter_stand", "skateboard",
+                                        "skateboard_flipped"], p=[0.35, 0.3, 0.1, 0.15, 0.1]))
+                # Stood up, it is stood along the walk; dropped, any way.
+                yaw = along(at) + (float(rng.choice([0.0, math.pi])) if which.endswith("stand") else float(rng.uniform(0, 2 * math.pi)))
+                spots.append((float(x), float(y), float(z), yaw, which, "sidewalk"))
+        if (spec.shoulder >= 0.5 and spec.road_class in ("rural", "street", "arterial") and edge.length > 60.0
+                and not sidewalk_stretches(built, b)):
+            for _ in range(int(rng.poisson(LEFT_ON_SHOULDER * edge.length / 1000.0))):
+                at = float(rng.uniform(20.0, edge.length - 20.0))
+                k = int(np.clip(np.searchsorted(b.s, at), 0, len(b.s) - 1))
+                if int(b.span_code[k]) != 0:
+                    continue
+                side = float(rng.choice([-1.0, 1.0]))
+                x, z = edge.offset_point(at, side * (half + 0.55 * float(spec.shoulder)))
+                y = float(terrain.get_height(float(x), float(z)))
+                spots.append((float(x), y, float(z), along(at) + float(rng.choice([0.0, math.pi])), "e_scooter_stand", "shoulder"))
+    homes = (getattr(world, "buildings", None) or {}).get("instances", [])
+    if homes:
+        from .traffic.paths import _yard_paths
+
+        for path in _yard_paths(world, rng):
+            if rng.random() > LEFT_IN_YARD or len(path) < 3:
+                continue
+            p = path[int(rng.integers(1, len(path)))]
+            a = float(rng.uniform(0.0, 2.0 * math.pi))
+            x, z = float(p[0]) + 1.2 * math.cos(a), float(p[2]) + 1.2 * math.sin(a)
+            which = str(rng.choice(["scooter_side", "skateboard", "skateboard_flipped"], p=[0.6, 0.25, 0.15]))
+            spots.append((x, float(terrain.get_height(x, z)), z, float(rng.uniform(0.0, 2.0 * math.pi)), which, "yard"))
+    out: List[Item] = []
+    for x, y, z, yaw, which, where in spots:
+        item = make(LEFT_ABOUT[which], rng, (x, y + 0.004, z), yaw)
+        item.where = where
+        out.append(item)
+    return out
+
+
 def scatter(world, seed: int, amount="random") -> Debris:
     """Things lying about ``world``'s roads (none within 100 m of where the car starts).
 
     ``amount`` is a level of :data:`LEVELS`, or ``"random"`` to draw one; at any level, the
-    cones stood round a few potholes are put out as well (see ``_hole_cones``).  Hands them to
+    cones stood round a few potholes are put out as well (see ``_hole_cones``), and the
+    scooters and skateboards left on sidewalks, shoulders and in yards (``_left_about``).  Hands them to
     ``world`` too: their triangles as ``world.debris`` (drawn with the street furniture),
     with ``world.debris_radar`` saying which the radar sees, and their boxes as
     ``world.debris_boxes`` for the crash check.
@@ -680,6 +795,17 @@ def scatter(world, seed: int, amount="random") -> Debris:
         item.where = where
         items.append(item)
     items += _hole_cones(world, seed)
+    surface = getattr(getattr(world, "built", None), "surface", None)
+    for item in _left_about(world, seed):
+        if math.hypot(item.x - start[0], item.z - start[1]) < 100.0:
+            continue
+        if surface is not None and item.where != "sidewalk":
+            hit = surface.query(item.x, item.z, True, None, item.y)
+            if hit is not None and hit[1]:
+                continue                                       # not stood in another road's lane
+        if any(math.hypot(item.x - i.x, item.z - i.z) < 1.2 for i in items):
+            continue
+        items.append(item)
     debris = Debris(items, level)
     world.debris = debris.mesh()
     world.debris_radar = debris.radar_vertices()
@@ -688,4 +814,7 @@ def scatter(world, seed: int, amount="random") -> Debris:
     return debris
 
 
-__all__ = ["Debris", "Item", "KINDS", "Kind", "LEVELS", "level_of", "make", "scatter", "strike_cost"]
+#: Where a scooter or skateboard is left about (not lying in the road): see ``_left_about``.
+LEFT_WHERE = ("sidewalk", "shoulder", "yard")
+
+__all__ = ["Debris", "Item", "KINDS", "Kind", "LEFT_ABOUT", "LEFT_WHERE", "LEVELS", "level_of", "make", "scatter", "strike_cost"]

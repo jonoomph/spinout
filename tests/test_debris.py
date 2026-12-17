@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from src.sim.debris import KINDS, LEVELS, STRIKE_LEAST, STRIKE_MOST, UID_BASE, level_of, make, scatter, strike_cost
+from src.sim.debris import KINDS, LEFT_ABOUT, LEFT_WHERE, LEVELS, STRIKE_LEAST, STRIKE_MOST, UID_BASE, level_of, make, scatter, strike_cost
 from src.sim.roads.world import build_world
 from src.sim.traffic.collide import CRASH_PENALTIES, Obstacles, find_hit
 from src.sim.truth import THING, boxes_of
@@ -67,10 +67,12 @@ def test_most_drives_have_none_and_a_few_a_great_deal():
 def test_how_many_lie_on_the_route_goes_by_the_level():
     world = build_world(np.random.default_rng(4), template="country")
     for seed in range(6):
-        # (Leaving out the cones by a few potholes: they are the road's, whatever the level.)
-        assert not [i for i in scatter(world, seed, "none").items if i.where != "hole"]
+        # (Leaving out the cones by a few potholes, and the scooters and skateboards left about off
+        # the road: they are there whatever the level.)
+        aside = ("hole",) + LEFT_WHERE
+        assert not [i for i in scatter(world, seed, "none").items if i.where not in aside]
         for level, least, most in (("few", 1, 3), ("some", 4, 6), ("many", 7, 12)):
-            got = [i for i in scatter(world, seed, level).items if i.where != "hole"]
+            got = [i for i in scatter(world, seed, level).items if i.where not in aside]
             assert least <= len(got) <= most and all(i.where in ("lane", "edge") for i in got), level
 
 
@@ -78,7 +80,7 @@ def test_they_lie_in_the_cars_own_lane_or_well_off_the_road_and_clear_of_the_sta
     world, debris = country
     from src.sim.debris import Debris
 
-    debris = Debris([i for i in debris.items if i.where != "hole"], debris.level)   # the cones by holes aside
+    debris = Debris([i for i in debris.items if i.where not in ("hole",) + LEFT_WHERE], debris.level)   # those always there aside
     where = [i.where for i in debris.items]
     assert where.count("lane") + where.count("edge") >= 5 and where.count("off") >= 10
     start = np.asarray(world.route.points[0])
@@ -178,11 +180,14 @@ def test_none_in_a_scenario_and_none_when_turned_off():
 
     env = Environment({"seed": 3, "world": "country", "debris": 0, "traffic": None}, mode="train")
     env.reset(seed=3)
-    # Nothing lying about: only the cones somebody stood round a few potholes, which are the road's.
+    # Nothing lying about: only the cones somebody stood round a few potholes, which are the road's,
+    # and the scooters and skateboards left off the road.
     coned = [p for b in env.world.built.edges.values() for f in b.features for p in f.get("cones", ())]
-    assert (env.debris is None and not coned) or (len(env.debris) == len(coned)
-                                                  and all(i.kind == "cone" and i.height > 0.6 for i in env.debris.items))
-    assert len(getattr(env.world, "debris_boxes", None) if env.debris is not None else ()) == len(coned)
+    items = env.debris.items if env.debris is not None else []
+    cones = [i for i in items if i.where == "hole"]
+    assert len(cones) == len(coned) and all(i.kind == "cone" and i.height > 0.6 for i in cones)
+    assert all(i.where in LEFT_WHERE and i.kind in ("scooter", "skateboard") for i in items if i.where != "hole")
+    assert len(getattr(env.world, "debris_boxes", None) if env.debris is not None else ()) == len(items)
     env = Environment({"seed": 3, "scenario": "cones"}, mode="train")
     env.reset(seed=3)
     assert env.debris is None
@@ -261,3 +266,31 @@ def test_the_radar_sees_a_drum_but_not_a_carton_and_lidar_sees_both(seen):
     assert hard and soft, found
     assert all(r > 0 and l > 0 for r, l, _ in hard), found
     assert all(r == 0 and l > 0 for r, l, _ in soft), found
+
+
+def test_scooters_and_skateboards_are_left_on_sidewalks_shoulders_and_in_yards_never_in_a_lane():
+    town = build_world(np.random.default_rng(2), template="town")
+    items = [i for i in scatter(town, 2, "none").items if i.where in LEFT_WHERE]
+    assert len(items) >= 5 and {i.kind for i in items} == {"scooter", "skateboard"}
+    assert "sidewalk" in {i.where for i in items}
+    country = build_world(np.random.default_rng(3), template="country")
+    got = [i for i in scatter(country, 3, "none").items if i.where in LEFT_WHERE]
+    assert "shoulder" in {i.where for i in got}
+    for world, them in ((town, items), (country, got)):
+        start = np.asarray(world.route.points[0])
+        for item in them:
+            assert math.hypot(item.x - start[0], item.z - start[1]) >= 100.0
+            if item.where != "sidewalk":
+                hit = world.built.surface.query(item.x, item.z, False, None, item.y)
+                assert hit is None or not hit[1], item.where                # not in anyone's lane
+            assert 0.08 < item.height < 1.3 and item.half_len < 0.75
+
+
+def test_a_scooter_lying_down_is_low_and_one_on_its_stand_stands_up():
+    rng = np.random.default_rng(1)
+    for _ in range(4):
+        lying = make(LEFT_ABOUT["scooter_side"], rng, (0.0, 0.0, 0.0), 0.0)
+        standing = make(LEFT_ABOUT["e_scooter_stand"], rng, (0.0, 0.0, 0.0), 0.0)
+        flipped = make(LEFT_ABOUT["skateboard_flipped"], rng, (0.0, 0.0, 0.0), 0.0)
+        assert lying.height < 0.6 and standing.height > 0.75 and flipped.height < 0.2
+        assert lying.mesh[:, 1].min() >= -1e-4 and standing.mesh[:, 1].min() >= -1e-4

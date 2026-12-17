@@ -22,6 +22,7 @@ import numpy as np
 
 from ..actors.mesh import Part, wheel_pose
 from ..actors.animals import CYCLE_ROWS, FUR, GAITS, MARKING, build_animal, pose_animal
+from ..actors.boards import build_board, build_board_rider, pose_board_rider
 from ..actors.people import build_person, build_rider, pose_person, pose_rider
 from ..actors.vehicles import build_vehicle
 from .sim import CYCLIST, VEHICLE, Model, Traffic
@@ -30,7 +31,7 @@ MAX_BONES = 48
 _ANIMAL = 9              # the kind radar and lidar report an animal as (``wildlife.ANIMAL``)
 WHEEL_ROWS = 32          # poses in one turn of a wheel
 STRIDE_ROWS = 24         # poses in one walking or running stride
-PEDAL_ROWS = 48          # poses in one turn of the cranks
+PEDAL_ROWS = 96          # poses in one turn of the cranks (the wheels turn 10 degrees from one to the next)
 PEDAL_GEARING = 3        # turns of a bicycle's wheels to one of its cranks
 INSTANCE_FLOATS = 19
 INSTANCE_FORMAT = "3f 3f 3f 3f 3f 1f 1f 2f /i"
@@ -51,8 +52,9 @@ class ActorMesh:
     ``vertices`` is ``(n, 12)``: x y z, normal, r g b a, tag, bone.
     ``poses`` is ``(rows, bones, 3, 4)``.  ``wheel_radius`` and ``cycle``
     say how the pose advances with distance: ``"wheel"`` meshes turn one row
-    set per wheel turn, ``"pedal"`` ones per turn of the cranks, and
-    ``"stride"`` ones hold a walk, a run and a standing pose.
+    set per wheel turn, ``"pedal"`` ones per turn of the cranks (and a last row
+    with a foot down, stopped), ``"stride"`` ones hold a walk, a run and a
+    standing pose, and ``"board"`` ones a push, a ride and a foot down.
     """
 
     vertices: np.ndarray
@@ -136,11 +138,20 @@ def mesh_of(model: Model) -> Tuple[ActorMesh, Optional[ActorMesh]]:
         poses += [pose_person(body, "run", k / STRIDE_ROWS) for k in range(STRIDE_ROWS)]
         poses.append(pose_person(body, "stand"))
         return ActorMesh(_tagged(body, Part.TOP, Part.BOTTOM), _rows(poses), "stride"), None
+    if model.kind == "board":
+        rider = build_board_rider(build_board(model.spec), model.people[0])
+        poses = [pose_board_rider(rider, loop, k / STRIDE_ROWS) for loop in ("kick", "ride") for k in range(STRIDE_ROWS)]
+        poses.append(pose_board_rider(rider, "stand"))
+        return ActorMesh(_tagged(rider, Part.PAINT, Part.TOP), _rows(poses), "board", float(model.spec.wheel_radius)), None
     vehicle = build_vehicle(model.spec)
     radius = float(model.spec.wheel_radius)
     if model.kind in ("bicycle", "cyclist"):
         rider = build_rider(vehicle, model.people[0])
         poses = [pose_rider(rider, turn * k / PEDAL_ROWS, PEDAL_GEARING * turn * k / PEDAL_ROWS) for k in range(PEDAL_ROWS)]
+        # Stopped with a foot down, at every turn of the cranks and the wheels: blending to it
+        # never turns the wheels (a blend of two turns of a wheel shrinks it).
+        poses += [pose_rider(rider, turn * k / PEDAL_ROWS, PEDAL_GEARING * turn * k / PEDAL_ROWS, foot_down=True)
+                  for k in range(PEDAL_ROWS)]
         return ActorMesh(_lamps(_tagged(rider, Part.PAINT, Part.TOP), model.spec), _rows(poses), "pedal", radius), None
     if model.kind == "motorcycle":
         rider = build_rider(vehicle, *model.people)
@@ -164,13 +175,22 @@ def animal_mesh(spec) -> ActorMesh:
     return ActorMesh(_tagged(model, FUR, MARKING), _rows(poses), "loops")
 
 
-def pose_rows(mesh: ActorMesh, travelled: np.ndarray, gait: Optional[np.ndarray] = None) -> np.ndarray:
+def pose_rows(mesh: ActorMesh, travelled: np.ndarray, gait: Optional[np.ndarray] = None,
+              down: Optional[np.ndarray] = None) -> np.ndarray:
     """``(n, 3)`` first row, second row and blend for instances of ``mesh``.
 
     ``travelled`` is metres rolled for wheels and pedals, and strides walked
     for people, whose ``gait`` is 0 standing, 1 walking, 2 running.  For an
-    animal it is how far through its loop it is, and ``gait`` which loop.
+    animal it is how far through its loop it is, and ``gait`` which loop.  On a
+    board it is how far through its loop, ``gait`` 1 a push and 2 a ride.  A
+    rider stopping puts a foot down: ``down`` (0 to 1) blends to that pose.
     """
+    if mesh.cycle == "board":
+        at = (travelled % 1.0) * STRIDE_ROWS
+        whole = np.floor(at)
+        base = np.where(np.asarray(gait) == 1, 0, STRIDE_ROWS)
+        first, second, blend = base + whole % STRIDE_ROWS, base + (whole + 1) % STRIDE_ROWS, at - whole
+        return _foot_down(first, second, blend, down, 2 * STRIDE_ROWS)
     if mesh.cycle == "loops":
         at = (travelled % 1.0) * CYCLE_ROWS
         whole = np.floor(at)
@@ -182,13 +202,36 @@ def pose_rows(mesh: ActorMesh, travelled: np.ndarray, gait: Optional[np.ndarray]
         base = np.where(gait == 2, STRIDE_ROWS, 0)
         first, second = base + whole % STRIDE_ROWS, base + (whole + 1) % STRIDE_ROWS
         still = gait == 0
-        return np.column_stack([np.where(still, 2 * STRIDE_ROWS, first), np.where(still, 2 * STRIDE_ROWS, second),
+        rows = np.column_stack([np.where(still, 2 * STRIDE_ROWS, first), np.where(still, 2 * STRIDE_ROWS, second),
                                 np.where(still, 0.0, at - whole)])
+        if down is not None:
+            # Coming to a stand: from the stride they are in to standing, as ``down`` goes to 1.
+            settling = ~still & (np.asarray(down) > 1e-3)
+            near = np.where(at - whole < 0.5, first, second)
+            rows[settling] = np.column_stack([near, np.full(len(near), 2 * STRIDE_ROWS),
+                                              np.asarray(down, dtype=float)])[settling]
+        return rows
     rows = PEDAL_ROWS if mesh.cycle == "pedal" else WHEEL_ROWS
     turns = travelled / (2.0 * math.pi * mesh.wheel_radius) / (PEDAL_GEARING if mesh.cycle == "pedal" else 1)
     at = (turns % 1.0) * rows
     whole = np.floor(at)
+    if mesh.cycle == "pedal" and len(mesh.poses) > PEDAL_ROWS:
+        # (Down: from the nearer of the two poses to the same one with a foot down.)
+        near = np.where(at - whole < 0.5, whole % rows, (whole + 1) % rows)
+        return _foot_down(whole % rows, (whole + 1) % rows, at - whole, down, PEDAL_ROWS + near, near)
     return np.column_stack([whole % rows, (whole + 1) % rows, at - whole])
+
+
+def _foot_down(first, second, blend, down, row, start=None) -> np.ndarray:
+    """Rows and blend, going over to the foot-down pose in ``row`` as ``down`` goes from 0 to 1
+    (from the pose ``start``, or ``first``)."""
+    if down is None:
+        return np.column_stack([first, second, blend])
+    down = np.clip(np.asarray(down, dtype=float), 0.0, 1.0)
+    lowered = down > 1e-3
+    start = first if start is None else start
+    return np.column_stack([np.where(lowered, start, first), np.where(lowered, row, second),
+                            np.where(lowered, down, blend)])
 
 
 VERTEX = """
@@ -481,7 +524,7 @@ class TrafficView:
         velocity, kinds = [np.zeros((1, 3))], [np.zeros(1, dtype=np.int64)]
         slot = 1
 
-        def add(mesh_ids, x, y, z, yaw, pitch, roll, paint, second, travelled, gait, brake, klass, vx, vz):
+        def add(mesh_ids, x, y, z, yaw, pitch, roll, paint, second, travelled, gait, brake, klass, vx, vz, down=None):
             nonlocal slot
             n = len(x)
             if not n:
@@ -498,7 +541,8 @@ class TrafficView:
             kinds.append(np.asarray(klass, dtype=np.int64))
             for mesh_id in np.unique(mesh_ids):
                 chosen = mesh_ids == mesh_id
-                rows[chosen, 12:15] = pose_rows(self.meshes[mesh_id], travelled[chosen], None if gait is None else gait[chosen])
+                rows[chosen, 12:15] = pose_rows(self.meshes[mesh_id], travelled[chosen], None if gait is None else gait[chosen],
+                                                None if down is None else down[chosen])
                 out.setdefault(int(mesh_id), []).append(rows[chosen])
 
         w = self.wildlife
@@ -535,13 +579,12 @@ class TrafficView:
         if t.wn:
             near = np.where((np.abs(t.wx - cx) < radius) & (np.abs(t.wz - cz) < radius))[0]
             mesh_ids = np.asarray(self.mesh_index)[t.wmodel[near]]
-            moving = t.wspeed[near] > 0.05
-            gait = np.where(moving, np.where(t.wrun[near], 2, 1), 0)
-            cyclist = t.wklass[near] == CYCLIST
+            gait = t.wgait[near]
+            cyclist = (t.wklass[near] == CYCLIST) & ~t.wboard[near]
             travelled = np.where(cyclist, t.wodo[near], t.wphase[near])
             zeros = np.zeros(len(near))
             add(mesh_ids, t.wx[near], t.wy[near], t.wz[near], t.wyaw[near], zeros, zeros, t.wtop[near], t.wbottom[near],
-                travelled, gait, zeros, t.wklass[near], t.wvx[near], t.wvz[near])
+                travelled, gait, zeros, t.wklass[near], t.wvx[near], t.wvz[near], t.wdown[near])
         self.velocity = np.concatenate(velocity)
         self.kinds = np.concatenate(kinds)
         return {mesh_id: np.concatenate(rows) for mesh_id, rows in out.items()}

@@ -168,6 +168,7 @@ class Wildlife:
         self.annoyed = f()                           # how long a car has stood over it
         self.gone = np.zeros(n, dtype=bool)          # hit by the car: out of the world
         self.next_turn = f()
+        self.jink = f()                              # until when it is jinking: turning its hardest
         self.soar = np.zeros((n, 4))                 # centre x, z, radius, height of a circling bird
         self.coat, self.marking = np.zeros((n, 3)), np.zeros((n, 3))
         self.half_len, self.half_wid, self.height = f(), f(), f()
@@ -513,7 +514,10 @@ class Wildlife:
         # Square off the car's line, on its own side of it, and a little away.
         px, pz = (fz, -fx) if fz * ux - fx * uz > 0.0 else (-fz, fx)
         ax, az = px + 0.5 * ux, pz + 0.5 * uz
-        self.heading[i] = self.yaw[i] = math.atan2(ax, az)
+        # It turns hard, quicker than it ever turns otherwise, but it turns: it does not face the
+        # new way in an instant.
+        self.heading[i] = math.atan2(ax, az)
+        self.jink[i] = self.time + 0.6
         self.state[i] = FLEE
         self.timer[i] = max(float(self.timer[i]), 1.0)
         self.want[i] = max(float(self.want[i]), self.temper[i].run * 0.8)
@@ -684,13 +688,15 @@ class Wildlife:
         spec_rate = self.rate[self.model[idx], self.gait[idx]]
         c = self.cadence[self.model[idx], (self.gait[idx] == GAIT["run"]).astype(int)]
         speedy = isin(self.gait[idx], (GAIT["walk"], GAIT["run"]))
-        rate = np.where(speedy, c[:, 0] * (np.maximum(self.speed[idx], 0.05) / c[:, 2]) ** c[:, 1], spec_rate)
+        # (Stepping round where it stands goes at a slow walk's pace.)
+        least = np.where(self._turning(idx), 0.4 * self.t_walk[idx], 0.05)
+        rate = np.where(speedy, c[:, 0] * (np.maximum(self.speed[idx], least) / c[:, 2]) ** c[:, 1], spec_rate)
         self.phase[idx] = (self.phase[idx] + rate * dt) % 1.0
 
     def _walk(self, idx: np.ndarray, dt: float) -> None:
         # Turn towards where it wants to go, quickly for the small; get up to speed.
         small = self.small[idx]
-        turn_rate = np.where(small, 7.0, 2.5)
+        turn_rate = np.where(small, 7.0, 2.5) * np.where(self.jink[idx] > self.time, 2.5, 1.0)
         err = (self.heading[idx] - self.yaw[idx] + math.pi) % (2.0 * math.pi) - math.pi
         self.yaw[idx] = self.yaw[idx] + clip(err, -turn_rate * dt, turn_rate * dt)
         want = np.where(np.abs(err) > 1.6, 0.3 * self.want[idx], self.want[idx])
@@ -777,6 +783,12 @@ class Wildlife:
         elif state == FLY and self.timer[i] <= 0.0:
             self.timer[i] = 30.0
 
+    def _turning(self, idx: np.ndarray) -> np.ndarray:
+        """Which of ``idx`` are on the ground and still turning to face the way they want."""
+        err = (self.heading[idx] - self.yaw[idx] + math.pi) % (2.0 * math.pi) - math.pi
+        grounded = ~isin(self.state[idx], (FLY, LAND, SOAR, TAKEOFF, PERCH, HIDE, FROZEN))
+        return grounded & (np.abs(err) > 0.3)
+
     def _gait(self, idx: np.ndarray) -> None:
         """Which loop each plays, from what it is doing and how fast."""
         state = self.state[idx]
@@ -788,6 +800,8 @@ class Wildlife:
         g = np.where(state == PERCH, GAIT["idle"], g)
         g = np.where((speed > 0.03) & ~isin(state, (FLY, LAND, SOAR)),
                      np.where(speed > 1.6 * walk, GAIT["run"], GAIT["walk"]), g)
+        # Turning round where it stands, it steps round (not swivelling on the spot).
+        g = np.where(self._turning(idx) & (speed <= 0.03), GAIT["walk"], g)
         g = np.where(isin(state, (FLY, LAND, SOAR)), np.where(self.glide[idx], GAIT["glide"], GAIT["fly"]), g)
         g = np.where((state == TAKEOFF) & (self.timer[idx] < 0.6 * self.t_takeoff[idx]),
                      GAIT["fly"], g)

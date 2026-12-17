@@ -563,12 +563,18 @@ def build_rider(vehicle: ActorModel, person: PersonSpec, passenger: Optional[Per
     return model
 
 
-def pose_rider(model: ActorModel, crank_angle: float = 0.0, spin: Optional[float] = None, steer: float = 0.0) -> np.ndarray:
+FOOT_DOWN_DROP = 0.12      # m a stopped cyclist comes down off the saddle, to put a foot on the ground
+
+
+def pose_rider(model: ActorModel, crank_angle: float = 0.0, spin: Optional[float] = None, steer: float = 0.0,
+               foot_down: bool = False) -> np.ndarray:
     """Bone matrices of a rider and their machine.
 
     On a bicycle ``crank_angle`` turns the pedals and the legs with them, and
     ``spin`` turns the wheels (2.6 times the cranks when left out).  On a
-    motorcycle ``crank_angle`` is how far the wheels have turned.
+    motorcycle ``crank_angle`` is how far the wheels have turned.  ``foot_down``:
+    stopped, the left foot off its pedal and on the ground, the machine leant
+    a little that way.
     """
     vehicle = model.rig["vehicle"]
     anchors = vehicle.anchors
@@ -592,8 +598,20 @@ def pose_rider(model: ActorModel, crank_angle: float = 0.0, spin: Optional[float
         # Knees go out round the tank of a motorcycle, and a little towards the pedals of a bicycle.
         wide = abs(float(on["r"][0])) - float(figure.rig["joints"]["thigh_r"][0])
         straddle = max(0.0, wide * (0.5 if "bb" in anchors else 1.0))
+        if foot_down and where == "seat":
+            # Off the front of the saddle, astride the frame, the left foot out on the ground.
+            seat = np.asarray(seat, dtype=float) + np.array([0.0, -FOOT_DOWN_DROP, 0.13])
+            on = dict(on)
+            on["l"] = np.array([-0.27, 0.02, float(seat[2]) + 0.10])
+            lean = 0.6 * lean
         out.append(pose_seated(figure, seat, grips, on, lean, straddle))
-    return np.concatenate(out)
+    matrices = np.concatenate(out)
+    if foot_down:
+        # Leant over onto the foot: everything turned about the line the tyres touch the ground on.
+        tilt = np.eye(4)
+        tilt[:3, :3] = rot_z(0.12)
+        matrices = np.einsum("ij,njk->nik", tilt, matrices)
+    return matrices
 
 
 def random_cyclist(seed: int) -> Tuple[VehicleSpec, PersonSpec]:
