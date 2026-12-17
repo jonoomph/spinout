@@ -52,6 +52,7 @@ from src.sim.ranging import Radar
 
 WORKER = Path(__file__).with_name("stack_worker.py")
 MODELD = Path(__file__).with_name("stack_modeld.py")
+UI = Path(__file__).with_name("stack_ui.py")
 PREFIX = "spinout"           # keeps this openpilot's files apart from any other
 CAR = "TOYOTA_COROLLA_TSS2"
 # openpilot's numbers for that car (opendbc: toyota/values.py, torque_data).
@@ -65,8 +66,8 @@ ROAD_CAMERA = CameraSpec(1928, 1208, math.degrees(2.0 * math.atan(964.0 / 2648.0
 WIDE_CAMERA = CameraSpec(1928, 1208, math.degrees(2.0 * math.atan(964.0 / 567.0)))
 _GRAVITY = 9.81
 _MPH = 0.44704
-# Processes of openpilot with nothing to do here.
-BLOCKED = "modeld,camerad,loggerd,encoderd,micd,logmessaged,manage_athenad,uploader,deleter,soundd,webrtcd,stream_encoderd"
+# Processes of openpilot with nothing to do here, or started here instead of by its manager.
+BLOCKED = "ui,modeld,camerad,loggerd,encoderd,micd,logmessaged,manage_athenad,uploader,deleter,soundd,webrtcd,stream_encoderd"
 
 
 class OpenpilotStack:
@@ -88,7 +89,7 @@ class OpenpilotStack:
         env = dict(os.environ)
         env.update({
             "OPENPILOT_PREFIX": PREFIX, "PASSIVE": "0", "NOBOARD": "1", "SIMULATION": "1", "SKIP_FW_QUERY": "1",
-            "FINGERPRINT": CAR, "BLOCK": BLOCKED + ("" if screen else ",ui"), "PYTHONPATH": str(self.dir),
+            "FINGERPRINT": CAR, "BLOCK": BLOCKED, "PYTHONPATH": str(self.dir),
             "PATH": f"{python.parent}:{env.get('PATH', '')}", "SPINOUT_TURN_ON_SIGNAL": str(int(turn_on_signal)),
         })
         env.pop("SDL_VIDEODRIVER", None)
@@ -105,6 +106,9 @@ class OpenpilotStack:
         # openpilot's model process, on a faster engine than its PC default (see stack_modeld.py).
         self._modeld = subprocess.Popen([str(python), str(MODELD), str(self.dir)], env=env, cwd=self.dir,
                                         stdout=self._log, stderr=subprocess.STDOUT)
+        # Its screen, in a window that leaves the keyboard to the simulator (see stack_ui.py).
+        self._ui = subprocess.Popen([str(python), str(UI), str(self.dir)], env=env, cwd=self.dir,
+                                    stdout=self._log, stderr=subprocess.STDOUT) if screen else None
         self._tmp = tempfile.mkdtemp(prefix="spinout-openpilot-")
         address = os.path.join(self._tmp, "hardware.sock")
         self._listener = Listener(address, family="AF_UNIX")
@@ -156,13 +160,14 @@ class OpenpilotStack:
             self._connection = None
         else:
             self._listener.close()
-        for process in (self._worker, self._modeld):
+        ours = [p for p in (self._worker, self._modeld, self._ui) if p is not None]
+        for process in ours:
             process.terminate()
         try:
             os.killpg(self._manager.pid, signal.SIGINT)      # the manager stops everything it started
         except ProcessLookupError:
             pass
-        for process in (self._worker, self._modeld, self._manager):
+        for process in (*ours, self._manager):
             try:
                 process.wait(timeout=15)
             except subprocess.TimeoutExpired:
@@ -224,6 +229,41 @@ class OpenpilotStackController(BaseController):
         self._radar_tracks: list = []
         self._was_active = False
         self._alert = ""
+        self._standby: Optional[BaseController] = None      # who drives until openpilot first takes over
+        self._standby_command: Optional[DriverCommand] = None
+        self._standby_time = 0.0
+
+    @property
+    def controls_speed(self) -> bool:
+        """Whether the simulator's speed plan is being followed: only by the driver standing in."""
+        return self._standby is not None
+
+    # -- who drives while openpilot starts -----------------------------------
+
+    def stand_in(self, driver: BaseController) -> None:
+        """Let ``driver`` drive until openpilot engages, or the person steers or brakes.
+
+        openpilot takes a quarter of a minute to start, and the car may be moving.
+        """
+        driver.attach(self._env)
+        driver.enable()
+        driver.reset()
+        self._standby, self._standby_command = driver, None
+        self.preview_rate_hz = driver.preview_rate_hz
+
+    def _stand_down(self) -> None:
+        if self._standby is not None:
+            self._standby.detach()
+            self._standby = self._standby_command = None
+            self.preview_rate_hz = None
+
+    def _stand_in_command(self, telemetry: TelemetrySnapshot, manual: DriverCommand, now: float) -> DriverCommand:
+        """The stand-in driver's command, worked out as often as it asks to be."""
+        period = 1.0 / max(self._standby.control_rate_hz, 1e-3)
+        if self._standby_command is None or not 0.0 <= now - self._standby_time < period - 1e-9:
+            self._standby_time = now
+            self._standby_command = self._standby.step(telemetry, manual)
+        return self._standby_command
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -239,6 +279,7 @@ class OpenpilotStackController(BaseController):
         self._radar_tracks = []
 
     def on_detach(self) -> None:
+        self._stand_down()
         self.cruise_active = self._wanted = False
         if self._override is not None:
             self._env.manual_override = self._override
@@ -249,6 +290,9 @@ class OpenpilotStackController(BaseController):
         self._time = 0.0
         self._frames_time = -1.0
         self._radar_time = -1.0
+        if self._standby is not None:
+            self._standby.reset()
+            self._standby_command = None
 
     def press_cruise(self) -> bool:
         """The cruise control button: engage openpilot, or disengage it.
@@ -258,6 +302,7 @@ class OpenpilotStackController(BaseController):
         """
         if self.cruise_active or self._wanted:
             self.cruise_active = self._wanted = False
+            self._stand_down()
         elif self.status.get("engageable"):
             self.cruise_active = True
         else:
@@ -336,6 +381,8 @@ class OpenpilotStackController(BaseController):
         elif self._wanted and status.get("engageable"):
             self.cruise_active, self._wanted = True, False
         active = self.cruise_active and bool(status.get("active"))
+        if active or brake or abs(manual.steer) > 0.02:
+            self._stand_down()
         set_speed = self._drive_route(float(state.v_ego)) if self.follow_route and active else self.set_speed
         self._report(status, active)
 
@@ -352,6 +399,9 @@ class OpenpilotStackController(BaseController):
         else:
             self._trim = 0.0
             throttle, brake_out = manual.throttle, manual.brake
+        if self._standby is not None:
+            command = self._stand_in_command(telemetry, manual, now)
+            steer, throttle, brake_out = command.steer, command.throttle, command.brake
 
         if self.radar is not None and not 0.0 <= now - self._radar_time < self.radar.period - 1e-6:
             self._radar_time = now

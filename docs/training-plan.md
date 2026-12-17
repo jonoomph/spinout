@@ -220,6 +220,8 @@ Changes to one sim, over two 20-second drives (seeds 9101 and 9102):
 - **Runs are not always exact repeats.** The same model on town seed 2 gave slightly different numbers twice, while country seed 2 matched exactly. Find out why before comparing models drive by drive.
 - The whole of openpilot (the `O` key) runs only in real time, so use the model alone for large batches and the whole of openpilot for spot checks.
 - To test it headless, hold the brake until `status["engageable"]`, release it, call `press_cruise()`, then give some throttle until about 5 m/s. Without the brake the car can roll back down a hill, and engaging while it rolls backwards makes it run away.
+- **Not fixed:** openpilot often warns "locationd Temporary Error" in the sim. The game also drops to 12–15 frames a second on the Zenbook some way into a drive with all of openpilot running, and then falls behind real time. Find the cause of both before scoring the whole of openpilot.
+- openpilot does not know the route. On seed 672924 (fog, wet road, faint paint) it stays on the highway where the route takes the exit, which the sim scores as leaving the lane. Score exits separately.
 - comma's models are on Hugging Face (`commaai/openpilot_driving_models`, MIT). The folders are not labelled with model names.
 - A 180° view and turn distance need a small openpilot fork, because its warp and inputs are fixed.
 

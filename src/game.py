@@ -323,12 +323,17 @@ def main(argv=None) -> None:
                         drive.not_replayable("driven by openpilot")
                         if controller is not openpilot:
                             # The car stays connected to openpilot from here on;
-                            # until it engages, the driver drives.
+                            # until it engages, whoever was driving drives.
+                            driving = controller is builtin and auto_steer_enabled
                             controller = openpilot
                             env.attach_controller(controller)
                             controller.enable()
+                            if driving:
+                                # The built-in driver was driving: it goes on until openpilot is ready.
+                                controller.stand_in(builtin)
                         auto_steer_enabled = controller.press_cruise()
-                        env.hud_note("openpilot", "engaged" if auto_steer_enabled else "standing by")
+                        env.hud_note("openpilot", "standing by" if not auto_steer_enabled
+                                     else "engaged" if controller.cruise_active else "starting")
                     else:
                         env.hud_note("openpilot", "not available")
                 elif event.key == pygame.K_s:
