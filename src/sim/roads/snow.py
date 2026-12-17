@@ -16,7 +16,8 @@ drifted, where the sun has cleared it, where nobody has driven yet.
 The wheel tracks are wet: slush, shining even on a dry day, holding water when
 it rains (``wetroad.py``); the snow itself is dry.  Lines and marks are under
 the snow; it is drawn over them.  Snow takes grip away, by how much lies where
-the wheels run (see :func:`SnowRoad.grip`).  The banks are soft: a wheel that
+the wheels run (see :func:`SnowRoad.grip`).  A pothole the snow covers is
+filled with it, level with the road (:func:`fill_holes`).  The banks are soft: a wheel that
 runs into one rides partway up it, sinks through the rest, slips on it and is
 held back by the snow it ploughs (see :meth:`SnowRoad.bank_at`), so a car that
 drifts into a bank is slowed and pulled round into it.  No bank lies on another
@@ -151,6 +152,28 @@ class SnowRoad:
         snow = tall * math.sin(math.pi * u ** 0.7) ** 0.8
         hold = min(BANK_SUPPORT * tall, BANK_SUPPORT_MAX) * math.sin(math.pi * u) ** 2
         return snow, hold
+
+    def alpha(self, spec, s, offset, tracks: bool = False):
+        """How thickly the snow covers the road at stations ``s`` and offsets ``offset`` (arrays of
+        one shape): 0 none (the pavement shows), 1 all.  With ``tracks``, also how near each point
+        is to a wheel track (1 in it, 0 clear of it)."""
+        from .trails import track_offsets
+
+        s, oo = np.broadcast_arrays(np.asarray(s, dtype=float), np.asarray(offset, dtype=float))
+        cover, worn, drift = self.at(s, self.cover), self.at(s, self.worn), self.at(s, self.drift)
+        near = np.zeros(oo.shape)
+        for c in track_offsets(spec):
+            d = np.abs(oo - (c + drift)) / TRACK_HALF_WIDTH
+            near = np.maximum(near, np.clip(1.0 - d, 0.0, 1.0) ** 0.6)
+        # Snow lies thicker towards the edges, where nothing drives and the plow leaves it.
+        edge = np.clip((np.abs(oo) - (spec.half_road - 0.5)) / 0.9, 0.0, 1.0)
+        # ...and down the middle of a two-way road, between the tracks of its two directions.
+        middle = 0.0 if spec.one_way else np.clip(1.0 - np.abs(oo - drift) / 0.55, 0.0, 1.0) * MIDDLE[self.kind]
+        alpha = np.clip(cover + 0.45 * edge * (0.4 + cover) + middle, 0.0, 1.0) * (1.0 - EXPOSE[self.kind] * worn * near)
+        # Beyond the road the ground is snow anyway: the snow on it fades into it.
+        alpha = alpha * np.clip((spec.half_width + 0.5 - np.abs(oo)) / 0.3, 0.0, 1.0)
+        alpha = alpha * np.clip(np.minimum(s - self.stations[0], self.stations[-1] - s) / 2.0, 0.0, 1.0)
+        return (alpha, near) if tracks else alpha
 
     def iced(self, s, offset=None) -> np.ndarray:
         """Whether there is ice at stations ``s`` (anywhere across, or at ``offset``)."""
@@ -314,6 +337,20 @@ def lay_banks(built, snow: Optional[Dict[int, SnowRoad]]) -> None:
         b.surface.last_bank = (0.0, 0.0)
 
 
+def fill_holes(built, snow: Optional[Dict[int, SnowRoad]]) -> None:
+    """Fill with snow the potholes it covers: packed in level with the road, they are no holes,
+    neither drawn, felt nor known of (``holes.under_snow``).  With no snow, every one is back."""
+    from ..holes import under_snow
+
+    for edge_id, b in built.edges.items():
+        every = b.__dict__.setdefault("all_features", list(b.features or ()))
+        road = snow.get(edge_id) if snow else None
+        keep = [f for f in every if road is None or f["kind"] != "pothole" or not under_snow(b, road, f)]
+        if len(keep) != len(b.features or ()):
+            b.features = keep
+            b.surface.set_features(keep)
+
+
 def stamp_grip(terrain, built, snow: Dict[int, SnowRoad], road_grip: float) -> None:
     """Write the grip of the snowy roads into the terrain's road friction map.
 
@@ -395,21 +432,8 @@ def snow_mesh(b, grid, road: SnowRoad, seed: int) -> np.ndarray:
 
     cover = road.at(stations, road.cover)[:, None]
     worn = road.at(stations, road.worn)[:, None]
-    drift = road.at(stations, road.drift)[:, None]
-    # How near each point is to a wheel track: 1 in it, 0 clear of it.
-    near = np.zeros(oo.shape)
-    for c in centres:
-        d = np.abs(oo - (c + drift)) / TRACK_HALF_WIDTH
-        near = np.maximum(near, np.clip(1.0 - d, 0.0, 1.0) ** 0.6)
-    # Snow lies thicker towards the edges, where nothing drives and the plow leaves it.
-    edge = np.clip((np.abs(oo) - (spec.half_road - 0.5)) / 0.9, 0.0, 1.0)
-    # ...and down the middle of a two-way road, between the tracks of its two directions.
-    middle = 0.0 if spec.one_way else np.clip(1.0 - np.abs(oo - drift) / 0.55, 0.0, 1.0) * MIDDLE[road.kind]
-    alpha = np.clip(cover + 0.45 * edge * (0.4 + cover) + middle, 0.0, 1.0) * (1.0 - EXPOSE[road.kind] * worn * near)
-    # Beyond the road the ground is snow anyway: the snow on it fades into it.
-    alpha *= np.clip((spec.half_width + 0.5 - np.abs(oo)) / 0.3, 0.0, 1.0)
+    alpha, near = road.alpha(spec, ss, oo, tracks=True)
     ends = np.clip(np.minimum(stations - stations[0], stations[-1] - stations) / 2.0, 0.0, 1.0)[:, None]
-    alpha *= ends
     # Clean white away from the tracks, greyer and grittier by them (less so on new snow).
     white = np.asarray(WHITE[road.kind])
     grit = (0.25 if road.kind == "fresh" else 0.7) * np.clip(near * 1.6, 0.0, 1.0) * worn
@@ -531,5 +555,5 @@ def bank_mesh(b, grid, road: SnowRoad, seed: int, terrain=None) -> np.ndarray:
     return np.vstack(parts) if parts else np.zeros((0, 10))
 
 
-__all__ = ["FROZEN_SHARE", "GRIP", "ICE_GRIP", "KINDS", "Snow", "SnowRoad", "bank_mesh", "ice_mesh", "lay_banks", "lowest_grip",
+__all__ = ["FROZEN_SHARE", "GRIP", "ICE_GRIP", "KINDS", "Snow", "SnowRoad", "bank_mesh", "fill_holes", "ice_mesh", "lay_banks", "lowest_grip",
            "plan_snow", "snow_mesh", "stamp_grip"]

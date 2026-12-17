@@ -73,6 +73,8 @@ class PlannerPreviewer:
         #: Grip at a point of the ground ``(x, z)``, a share of dry asphalt's, where it changes
         #: along the road (snow, ice, trails); None where it is the road's everywhere.
         self.grip_at: Callable[[float, float], float] | None = None
+        #: What the tyres hold sideways on this road [m/s^2], for the moves round things in it; None, not known.
+        self.tyres: float | None = None
         self.speed_coast: np.ndarray | None = None
         self.stops: List[StopPoint] = []
         self._time: float = 0.0

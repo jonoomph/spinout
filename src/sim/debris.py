@@ -245,6 +245,14 @@ def _fallen_cone(rng):
     return [(_lay(p), c) for p, c in cone], False
 
 
+def _standing_cone(rng):
+    """A cone stood up by somebody to mark a hole in the road."""
+    orange, white = _jitter(rng, (0.95, 0.38, 0.05), 0.05), (0.92, 0.92, 0.9)
+    return [(_revolve([(0.0, 0.0), (0.14, 0.0), (0.09, 0.36)], 10), orange), (_revolve([(0.09, 0.36), (0.07, 0.5)], 10), white),
+            (_revolve([(0.07, 0.5), (0.03, 0.72), (0.0, 0.72)], 10), orange),
+            (_box([0.0, 0.02, 0.0], [0.38, 0.04, 0.38]), (0.1, 0.1, 0.1))], False
+
+
 def _ladder(rng):
     length, wide = rng.uniform(1.8, 3.6), rng.uniform(0.36, 0.46)
     colour = _pick(rng, [(0.72, 0.73, 0.75), (0.85, 0.65, 0.08), (0.80, 0.35, 0.08)])
@@ -354,6 +362,10 @@ KINDS: Tuple[Kind, ...] = (
 )
 
 
+#: A cone standing by a pothole (see ``roads.plan.CONED``): not one of the things lying about.
+STANDING_CONE = Kind("cone", 0, _standing_cone)
+
+
 # -- one thing, and all of them ------------------------------------------------------------
 
 
@@ -393,7 +405,7 @@ class Item:
     height: float
     radar: bool                   # whether it gives the radar a return
     mesh: np.ndarray = field(repr=False, default_factory=lambda: np.zeros((0, 10)))
-    where: str = "lane"           # "lane" (the car's own), "edge" of it, or "off" the road
+    where: str = "lane"           # "lane" (the car's own), "edge" of it, "off" the road, or by a "hole" (a cone)
 
 
 def make(kind: Kind, rng, at, yaw: float) -> Item:
@@ -613,10 +625,30 @@ def _off_spots(world, rng) -> List[Spot]:
     return out
 
 
+def _hole_cones(world, seed: int) -> List[Item]:
+    """The cones somebody stood round a few of the potholes (``cones`` of a road's features):
+    whatever else lies about, for they are part of the road.  Hitting one costs, as any thing."""
+    rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, 6031])
+    built = getattr(world, "built", None)
+    surface = getattr(built, "surface", None)
+    out: List[Item] = []
+    for b in (getattr(built, "edges", None) or {}).values():
+        for f in getattr(b, "features", None) or ():
+            for s, off in f.get("cones", ()):
+                x, z = b.edge.offset_point(float(s), float(off))
+                hit = surface.query(x, z, True) if surface is not None else None
+                y = float(hit[0]) if hit is not None else float(world.terrain.get_height(x, z))
+                item = make(STANDING_CONE, rng, (x, y + 0.005, z), float(rng.uniform(0.0, 2.0 * math.pi)))
+                item.where = "hole"
+                out.append(item)
+    return out
+
+
 def scatter(world, seed: int, amount="random") -> Debris:
     """Things lying about ``world``'s roads (none within 100 m of where the car starts).
 
-    ``amount`` is a level of :data:`LEVELS`, or ``"random"`` to draw one.  Hands them to
+    ``amount`` is a level of :data:`LEVELS`, or ``"random"`` to draw one; at any level, the
+    cones stood round a few potholes are put out as well (see ``_hole_cones``).  Hands them to
     ``world`` too: their triangles as ``world.debris`` (drawn with the street furniture),
     with ``world.debris_radar`` saying which the radar sees, and their boxes as
     ``world.debris_boxes`` for the crash check.
@@ -647,6 +679,7 @@ def scatter(world, seed: int, amount="random") -> Debris:
         item = make(by_name[kind] if kind else _choose(rng), rng, (x, y + 0.005, z), float(rng.uniform(0.0, 2.0 * math.pi)))
         item.where = where
         items.append(item)
+    items += _hole_cones(world, seed)
     debris = Debris(items, level)
     world.debris = debris.mesh()
     world.debris_radar = debris.radar_vertices()

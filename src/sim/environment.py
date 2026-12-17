@@ -604,15 +604,21 @@ class Environment:
 
             if is_trail(self.road_type) and amount == "random":
                 amount = "none"     # a track one lane wide has no room to go round what lies in it
-            if not scenario and amount not in (0, 0.0, False, None, "none"):
+            if not scenario:
                 # Things lying in the road (on most drives none): their own stream of chance, so
                 # the rest is as it was.  ``debris`` is a level (see ``debris.LEVELS``) or "random".
+                # With none, the cones by a few potholes are still put out: they are the road's.
                 from .debris import scatter
 
+                if amount in (0, 0.0, False, None, "none"):
+                    amount = "none"
                 self.debris = scatter(self.world, int(self.world.look_seed), amount)
+                if not len(self.debris):
+                    self.debris = None
             from .holes import Holes
 
             self.holes = Holes.of(self.world)
+            self._see_holes()
             if scenario:
                 # A scene's own junk and potholes.
                 self.debris = self.scenario.debris
@@ -1030,12 +1036,24 @@ class Environment:
             if UID_BASE + i in done:
                 continue
             done.add(UID_BASE + i)
-            strike = {"kind": "pothole", "penalty": round(drop_cost(float(holes.depth[i]), speed), 1), "speed": speed,
+            strike = {"kind": "pothole", "penalty": round(drop_cost(float(holes.depth[i]), speed, 2.0 * float(min(holes.half_len[i], holes.half_wid[i]))), 1), "speed": speed,
                       "position": (float(holes.x[i]), float(holes.z[i])), "uid": UID_BASE + i}
             self.struck.append(strike)
             out.append(strike)
             self.hud_note("Hit a pothole", f"+{strike['penalty']:.0f}")
         return out
+
+    def _see_holes(self) -> None:
+        """Which potholes can be seen, under the snow and the water lying on the road now (see
+        ``holes.Holes.see``): those that cannot are not told of."""
+        holes = getattr(self, "holes", None)
+        if holes is None or not len(holes) or not getattr(holes, "where", None):
+            return
+        from .roads.trails import is_trail
+
+        rain = float(getattr(self, "precipitation_strength", 0.0)) if getattr(self, "precipitation", "none") == "rain" else 0.0
+        holes.see(self.world, 1.0 if getattr(self, "weather", "dry") == "wet" else 0.0, rain,
+                  is_trail(getattr(self, "road_type", "")))
 
     def _set_surface(self, weather: str, terrain_type: str) -> None:
         """Update terrain/weather without regenerating the world."""
@@ -1098,13 +1116,19 @@ class Environment:
                 world.snow = plan_snow(world.built, network_seed(world.network), self.cfg.get("frozen"))
             elif terrain_type != "snow":
                 world.snow = None
-            from .roads.snow import lay_banks
+            from .roads.snow import fill_holes, lay_banks
 
             lay_banks(world.built, world.snow)
+            fill_holes(world.built, world.snow)
+            from .holes import Holes
+
+            if not getattr(self, "scenario", None):
+                self.holes = Holes.of(world)        # (with the holes the snow fills or leaves)
             if world.snow:
                 from .roads.snow import stamp_grip
 
                 stamp_grip(self.terrain, world.built, world.snow, road_mu)
+            self._see_holes()
             self._plan_for_grip()
             if len(self._planner.s) >= 2:
                 self._planner._build_speed_route()     # the cap along the road, for the new grip
@@ -1176,6 +1200,15 @@ class Environment:
         self._planner.grip_at = None
         world = getattr(self, "world", None) if not self.cfg.get("flat") else None
         snow = getattr(world, "snow", None) if world is not None else None
+        # What the tyres hold sideways here [m/s^2] (``physics.py`` grips at 1.2 times the road's
+        # friction): every move round something in the road is kept within a share of it
+        # (``hazards.for_grip``), wet roads too.
+        grip = road_grip(self.road_type, self.weather) if getattr(self, "road_type", None) in ROAD_TYPES else 1.0
+        if snow and world is not None:
+            from .roads.snow import lowest_grip
+
+            grip = lowest_grip(snow, world.built, grip)
+        self._planner.tyres = 9.81 * 1.2 * grip
         if not snow and not is_trail(getattr(self, "road_type", None)):
             return
         # Where the grip changes along the road (snow, ice), the plan reads it off the ground.

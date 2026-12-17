@@ -249,7 +249,36 @@ def face_cards():
     return cards
 
 
+HOLE_WORLDS = (("country", 1), ("country", 3), ("country", 5), ("crossroad", 2), ("town", 2), ("country", 14))
+HOLE_SORTS = ("dip", "pit", "patch", "hole", "big", "cut", "crater", "manhole", "coned")
+
+
+def hole_cards(game: Game, done=set()):
+    """One of each kind of pothole (``roads.plan.POTHOLE_KINDS``), a manhole cover and a coned
+    hole, the first found in any world: from 4 m back at a driver's eye, and from just above."""
+    cards = []
+    for b in game.world.built.edges.values():
+        for f in b.features or ():
+            sort = "coned" if f.get("cones") else ("manhole" if f["kind"] == "manhole" and f.get("pattern")
+                                                     else f.get("sort"))
+            if sort not in HOLE_SORTS or sort in done or not 10.0 < f["s"] < b.edge.length - 10.0:
+                continue
+            done.add(sort)
+            s, off = float(f["s"]), float(f["offset"])
+            what = (f"{sort}: {f['length']:.2f} x {f['width']:.2f} m, {100 * f['height']:+.1f} cm, "
+                    f"edge {f.get('edge', 1):.2f}, shape {f.get('shape', 2):.1f}")
+            cards.append(_card(f"{game.name}_hole_{sort}_driver",
+                               game.shot(game.on_road(b, s - 5.0, off + 0.6, 1.3), game.on_road(b, s, off, 0.0), 50.0), what))
+            cards.append(_card(f"{game.name}_hole_{sort}_above",
+                               game.shot(game.on_road(b, s - 2.5, off, 3.2), game.on_road(b, s, off, 0.0), 45.0), what))
+    return cards
+
+
 SECTIONS = (
+    ("Potholes and covers", HOLE_WORLDS, hole_cards,
+     "One of each kind: a shallow dip, a hole smaller than a tyre (rolled over), a raised patch, the ordinary "
+     "ragged pothole, a big sharp one, a square saw cut, a crater most of a lane wide (very rare), a manhole "
+     "cover, and a hole somebody has coned. From a driver's eye 5 m back, and from just above."),
     ("Road surface", SURFACE_WORLDS, surface_cards,
      "Patches from a square metre to a lane relaid for up to a quarter of a mile (one lane, one direction or every "
      "lane), utility cuts, cracks sealed with tar, and old lane lines beside the real ones: faded, or painted over "

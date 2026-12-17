@@ -47,7 +47,7 @@ a vehicle moving over into the path is followed from the moment it is seen to be
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Dict, Optional, Set, Tuple
 
 import numpy as np
@@ -197,6 +197,7 @@ class Gains:
       low_shift: the most the line is moved for a pothole: a small correction inside the lane,
         or it is rolled over [m]
       weave_step: spacing of the offsets of the curve fitted through junk (``weave.py``) [m]
+      weave_lat_most: sideways acceleration that curve may peak at (``weave.Shape.lat_most``) [m/s^2]
       weave_spare: air the curve keeps over what is asked, so that looked at a step at a time it still has it [m]
     Going round something lying in the road (junk: it does not move, so the car need not move
     early): slowing a little as it comes, a short firm jog out that is done just before it, and
@@ -289,6 +290,7 @@ class Gains:
     back_spare: float = 4.0
     pull_out_bend: float = 0.15
     weave_step: float = 1.0
+    weave_lat_most: float = 2.5
     weave_spare: float = 0.1
     thing_lat_accel: float = 2.0
     thing_lead: float = 2.0
@@ -362,15 +364,38 @@ class _Scene:
     flat: Optional[np.ndarray] = None   # junk low enough to be rolled over at a crawl, failing any way round
 
 
+#: The most of what the tyres can hold sideways [m/s^2] each move round something takes: a
+#: nudge in the lane, a jog round junk, the curve through it, and a swerve that cannot stop.
+#: On dry asphalt (the tyres hold about 11.8) none is less than its gain; on snow or ice,
+#: and a little in the wet, the moves are gentler, so that the car does not slide off them.
+GRIP_SHARE = {"lat_accel": 0.1, "thing_lat_accel": 0.17, "weave_lat_most": 0.22, "swerve_lat_accel": 0.7}
+
+
+def for_grip(gains: Gains, tyres: Optional[float]) -> Gains:
+    """``gains`` with each move round something no sharper than the tyres allow (``GRIP_SHARE``):
+    ``tyres`` the sideways acceleration they can hold on this road [m/s^2]; None, as they are."""
+    if tyres is None:
+        return gains
+    return replace(gains, **{name: min(getattr(gains, name), share * tyres) for name, share in GRIP_SHARE.items()})
+
+
 class Decider:
     """Decides, once a control period, what the car does about everything else on the road."""
 
     def __init__(self, gains: Optional[Gains] = None) -> None:
         self.gains = gains or Gains()
+        self.base = self.gains                               # as given: ``grip`` keeps to the road's grip
+        self._tyres: Optional[float] = None
         self._t = np.arange(0.0, self.gains.horizon + 1e-9, self.gains.tick)
         # ...and on a little, for where whatever is crossing will be a moment after.
         self._long = np.arange(0.0, self.gains.horizon + self.gains.before + 1e-9, self.gains.tick)
         self.reset()
+
+    def grip(self, tyres: Optional[float]) -> None:
+        """Keep each move round something within what the tyres can hold, ``tyres`` [m/s^2]."""
+        if tyres != self._tyres:
+            self._tyres = tyres
+            self.gains = for_grip(self.base, tyres)
 
     def reset(self) -> None:
         self.nudge: Optional[Nudge] = None
@@ -1234,7 +1259,8 @@ class Decider:
         near = max(float(np.min(near_end[tall] if tall.size else near_end[rows])), 0.0)
         slowest = math.sqrt(max(v * v - 2.0 * g.ease_decel * max(near - g.thing_lead, 0.0), 0.0))
         speed = max(min(pace, max(g.thing_pass_least, g.thing_pass * pace)), slowest) if tall.size else pace
-        shape = Shape(step=g.weave_step, car_half=g.car_half, car_len=g.car_len, track_inner=g.track_inner)
+        shape = Shape(step=g.weave_step, car_half=g.car_half, car_len=g.car_len, track_inner=g.track_inner,
+                      lat_most=g.weave_lat_most)
         stretch = float(np.max(far_end[rows])) + g.car_len + 8.0
         # (The road as far as the curve runs: a junction well beyond it takes no room from it.)
         cross = self._across(far, s, v, sc.ego, reach=stretch)

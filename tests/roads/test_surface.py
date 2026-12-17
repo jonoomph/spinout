@@ -119,11 +119,16 @@ def test_surface_features_are_deterministic():
 
 
 def test_road_wear_sets_how_many_features():
-    """A pristine road is clean; highways are less worn than rural roads."""
+    """A pristine road is clean (but for its manhole covers, which are not wear); highways are
+    less worn than rural roads."""
     _, path, _ = _build_road(3)
-    assert generate_surface_features(path, 2, 3.2, "asphalt", 0.0, 0.0) == []
-    rural = generate_surface_features(path, 2, 3.2, "asphalt", road_cfg.BUMP_MAX, road_cfg.HOLE_MAX)
-    highway = generate_surface_features(path, 6, 3.2, "asphalt", road_cfg.BUMP_MAX, road_cfg.HOLE_MAX)
+
+    def worn(*args):
+        return [f for f in generate_surface_features(path, *args) if f["kind"] != "manhole"]
+
+    assert worn(2, 3.2, "asphalt", 0.0, 0.0) == []
+    rural = worn(2, 3.2, "asphalt", road_cfg.BUMP_MAX, road_cfg.HOLE_MAX)
+    highway = worn(6, 3.2, "asphalt", road_cfg.BUMP_MAX, road_cfg.HOLE_MAX)
     assert len(rural) > len(highway) > 0
 
 

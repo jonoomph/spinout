@@ -157,9 +157,28 @@ FEATURE_DENSITY = {
 FEATURE_ROAD_TYPE_SCALE = {"asphalt": 1.0, "concrete": 0.6, "gravel": 1.8, "dirt_trail": 1.6, "gravel_trail": 1.4}
 FEATURE_WEAR_MIN = 0.12        # roads less worn than this are left clean
 FEATURE_CLEAR_START = 40.0     # m of clean road where the car starts
-POTHOLE_SIZE = (0.25, 0.9)     # m across
-POTHOLE_DEPTH = (0.025, 0.09)  # m
 POTHOLE_CLUSTER_CHANCE = 0.3
+# What each pothole drawn is, and how often (see ``generate_surface_features``).  About half are
+# the minor kind a driver hardly notices: a shallow dip, a hole smaller than a tyre's footprint
+# (rolled over with barely a jolt), a patch sealed over an old one.  Then the ordinary ragged
+# hole a wheel is steered a little to miss, inside the lane; the odd big one, sharp-edged; a
+# square cut sawn out of the pavement (utility work); and, very rarely, a crater most of a lane
+# wide, that a car goes round through the next lane.
+POTHOLE_KINDS = (("dip", 0.20), ("pit", 0.15), ("patch", 0.15), ("hole", 0.355), ("big", 0.12),
+                 ("cut", 0.03), ("crater", 0.005))
+# (The driver goes round a hole too wide to straddle or too deep to roll over as round anything
+# standing in the road, out over the middle if it must: ``hazards.Gains.huge_width``.  Only the
+# crater, and the odd long cut turned across, are that.)
+# On a trail, only these.
+TRAIL_HOLE_KINDS = ("dip", "pit", "hole", "big")
+TRAIL_HOLE_KINDS_ON = ("dirt_trail", "gravel_trail")
+# Some of the big ones are marked with a cone or a few, by somebody, until they are mended.
+CONED = {"big": 0.05, "cut": 0.2, "crater": 0.5}
+CONE_COUNT = {"big": (1, 2), "cut": (1, 3), "crater": (2, 3)}
+# Manhole covers in the lanes, per km by class of road (none on a highway, a ramp or a trail):
+# an iron disc, flush or sunk a centimetre or two, now and then in a ring of broken asphalt.
+MANHOLES_KM = {"street": 6.0, "arterial": 3.0, "rural": 0.6}
+MANHOLE_SIZE = (0.6, 0.8)      # m across
 BUMP_LENGTH = (1.0, 4.0)       # m along the road
 BUMP_WIDTH = (0.8, 2.5)        # m across
 BUMP_HEIGHT = (0.015, 0.05)    # m
@@ -632,15 +651,20 @@ def generate_surface_features(
     road_type: str,
     bump_amp: float,
     hole_amp: float,
+    road_class: Optional[str] = None,
 ) -> List[dict]:
-    """Place potholes, bumps and cross-road ridges along the road.
+    """Place potholes, patches, manhole covers, bumps and cross-road ridges along the road.
 
-    Each feature is an ellipse on the road surface: ``s`` (m along the road),
-    ``offset`` (m left of the centreline), ``length`` and ``width`` (m),
-    ``height`` (m, negative for holes) and ``edge`` (the share of the radius
-    over which it blends into the road: small is a sharp-edged hole, 1 is a
-    smooth swell).  The layout depends only on the road, so the same seed
-    always gives the same potholes.
+    Each feature is a shape on the road surface: ``s`` (m along the road), ``offset`` (m left
+    of the centreline), ``length`` and ``width`` (m, along and across it before it is turned
+    by ``yaw``), ``height`` (m, negative for holes), ``edge`` (the share of the radius over
+    which it blends into the road: small is a sheer wall, 1 a smooth swell), ``shape`` (2 an
+    ellipse, more and more square-cornered above that), ``rough`` (how ragged its rim) and
+    ``broken`` (whether the pavement is broken through, showing the base under it).  A
+    ``shade`` colours it (a patch darker or lighter than the road, a cover's iron), and
+    ``cones`` are where cones stand round it, ``(s, offset)``.  ``kind`` is ``pothole``
+    (with ``sort``, its kind of ``POTHOLE_KINDS``), ``patch``, ``manhole``, ``bump`` or
+    ``ridge``.  The layout depends only on the road, so the same seed always gives the same.
     """
 
     from .alignment import path_rng, road_class_for_lanes
@@ -654,6 +678,7 @@ def generate_surface_features(
         return []
 
     rng = path_rng(path_arr, 7001)
+    look = path_rng(path_arr, 7003)          # what each is like: apart from where they lie
     holes_km, bumps_km, ridges_km = FEATURE_DENSITY[road_class_for_lanes(lanes)]
     type_scale = FEATURE_ROAD_TYPE_SCALE.get(road_type, 1.0)
     hole_wear = hole_amp / HOLE_MAX if HOLE_MAX > 0 else 0.0
@@ -677,33 +702,107 @@ def generate_surface_features(
         return float(lane_center + side * 0.27 * lane_width + rng.normal(0.0, 0.2))
 
     features: List[dict] = []
+    kinds = POTHOLE_KINDS
+    if road_type in TRAIL_HOLE_KINDS_ON:
+        # A trail one lane wide has no patches or saw cuts, and nowhere to go round a crater.
+        kinds = tuple((k, w) for k, w in POTHOLE_KINDS if k in TRAIL_HOLE_KINDS)
+    sorts, shares = zip(*kinds)
+    shares = np.asarray(shares) / np.sum(shares)
 
-    def add_pothole(s: float, offset: float) -> None:
-        size = float(rng.uniform(*POTHOLE_SIZE))
-        t = (size - POTHOLE_SIZE[0]) / (POTHOLE_SIZE[1] - POTHOLE_SIZE[0])
-        depth = POTHOLE_DEPTH[0] + (POTHOLE_DEPTH[1] - POTHOLE_DEPTH[0]) * float(
-            np.clip(0.6 * t + 0.4 * rng.random(), 0.0, 1.0)
-        )
-        limit = max(half_road - 0.5 * size, 0.0)
-        features.append({
-            "kind": "pothole",
-            "s": float(s),
-            "offset": float(np.clip(offset, -limit, limit)),
-            "length": size * float(rng.uniform(1.0, 1.5)),
-            "width": size,
-            "height": -depth,
-            "edge": float(rng.uniform(0.2, 0.4)),
-            # Ragged outline: how far the rim pulls in, and where around it.
-            "rough": float(rng.uniform(0.15, 0.45)),
-            "phase": float(rng.uniform(0.0, 2.0 * math.pi)),
-        })
+    def add_pothole(s: float, offset: float, sort: Optional[str] = None) -> str:
+        sort = sort or str(look.choice(sorts, p=shares))
+        u = look.uniform
+        yaw = float(u(-math.pi, math.pi))
+        f = {"kind": "pothole", "sort": sort, "shape": 2.0, "rough": 0.0, "broken": True,
+             "phase": float(u(0.0, 2.0 * math.pi))}
+        if sort == "dip":                      # a shallow, smooth hollow: felt as a sway, if at all
+            size = float(u(0.5, 1.6))
+            # (Seen only as the dirt and damp that collect in it: a faint darker stain.)
+            f.update(length=size * float(u(1.0, 1.8)), width=size, height=-float(u(0.008, 0.018)), edge=1.0,
+                     broken=False, shape=float(u(2.0, 2.6)), shade=float(u(0.84, 0.93)))
+        elif sort == "pit":                    # smaller than a tyre's footprint: it rolls over
+            size = float(u(0.08, 0.22))
+            f.update(length=size * float(u(1.0, 1.4)), width=size, height=-float(u(0.02, 0.04)),
+                     edge=float(u(0.2, 0.35)), rough=float(u(0.2, 0.5)), shape=float(u(2.0, 3.0)))
+        elif sort == "patch":                  # a square of new asphalt over an old hole
+            f.update(kind="patch", length=float(u(0.5, 1.8)), width=float(u(0.4, 1.2)),
+                     height=float(u(0.003, 0.008)), edge=float(u(0.08, 0.15)), broken=False,
+                     shape=float(u(4.0, 10.0)), yaw=float(look.normal(0.0, 0.08)),
+                     shade=float(u(0.68, 0.85)) if look.random() < 0.65 else float(u(1.1, 1.22)))
+            yaw = f["yaw"]
+        elif sort == "hole":                   # the ordinary ragged pothole
+            size = float(u(0.25, 0.7))
+            f.update(length=size * float(u(1.0, 1.5)), width=size,
+                     height=-float(0.025 + 0.035 * np.clip(0.6 * (size - 0.25) / 0.45 + 0.4 * look.random(), 0.0, 1.0)),
+                     edge=float(u(0.2, 0.4)), rough=float(u(0.15, 0.45)), shape=float(u(2.0, 3.5)))
+        elif sort == "big":                    # wide, deep and sharp, drawn out along the wheel track
+            size = float(u(0.6, 0.95))
+            f.update(length=size * float(u(1.1, 1.6)), width=size, height=-float(u(0.05, 0.11)),
+                     edge=float(u(0.08, 0.25)), rough=float(u(0.25, 0.55)), shape=float(u(2.0, 4.0)))
+            # (Never turned so far as to be too wide to straddle: ``hazards.Gains.huge_width``.)
+            yaw = float(np.clip(look.normal(0.0, 0.2), -0.15, 0.15))
+        elif sort == "cut":                    # sawn square, sheer-sided, lined up with the road
+            f.update(length=float(u(0.6, 1.8)), width=float(u(0.5, 1.0)), height=-float(u(0.06, 0.11)),
+                     edge=0.03, shape=12.0, phase=0.0)
+            yaw = float(look.normal(0.0, 0.03)) + (0.5 * math.pi if f["length"] < 1.0 and look.random() < 0.4 else 0.0)
+        else:                                  # a crater most of a lane wide, in the middle of it
+            lane = int(np.clip(round((offset + half_road) / lane_width - 0.5), 0, lanes - 1))
+            offset = -half_road + (lane + 0.5) * lane_width
+            f.update(length=float(u(1.5, 3.0)), width=float(min(u(0.65, 0.85) * lane_width, 2.8)),
+                     height=-float(u(0.08, 0.15)), edge=float(u(0.1, 0.2)), rough=float(u(0.3, 0.5)),
+                     shape=float(u(2.0, 3.0)))
+            yaw = float(look.normal(0.0, 0.1))
+        f["yaw"] = yaw
+        # The space it takes, turned: an ordinary or a big hole never so wide across as to be gone
+        # round rather than straddled or steered past (``hazards.Gains.huge_width``)...
+        c, sn = abs(math.cos(yaw)), abs(math.sin(yaw))
+        wide = f["length"] * sn + f["width"] * c
+        if sort in ("hole", "big") and wide > 1.1:
+            f["length"], f["width"] = f["length"] * 1.1 / wide, f["width"] * 1.1 / wide
+        # ...and its offset limited to keep it all on the road.
+        across = 0.5 * (f["length"] * sn + f["width"] * c)
+        limit = max(half_road - across, 0.0)
+        f["s"], f["offset"] = float(s), float(np.clip(offset, -limit, limit))
+        if look.random() < CONED.get(sort, 0.0) and road_type not in TRAIL_HOLE_KINDS_ON:   # (no way round them there)
+            f["cones"] = _cones_round(f, int(look.integers(CONE_COUNT[sort][0], CONE_COUNT[sort][1] + 1)),
+                                      look, half_road)
+        features.append(f)
+        return sort
 
     for _ in range(count(holes_km, hole_wear)):
         s, offset = station(), wheel_track_offset()
-        add_pothole(s, offset)
+        sort = add_pothole(s, offset)
         if rng.random() < POTHOLE_CLUSTER_CHANCE:
+            # More of the same kind near it (where the road is failing); a cut or a crater alone.
             for _ in range(int(rng.integers(1, 4))):
-                add_pothole(s + float(rng.normal(0.0, 2.5)), offset + float(rng.normal(0.0, 0.5)))
+                near = s + float(rng.normal(0.0, 2.5)), offset + float(rng.normal(0.0, 0.5))
+                if sort not in ("cut", "crater"):
+                    add_pothole(*near, sort=sort)
+
+    # Manhole covers: not wear, but what is under the road (no trail, highway or ramp has any).
+    kind_of_road = road_class or road_class_for_lanes(lanes)
+    if road_type in ("asphalt", "concrete"):
+        for _ in range(int(look.poisson(MANHOLES_KM.get(kind_of_road, 0.0) * km))):
+            size = float(look.uniform(*MANHOLE_SIZE))
+            lane = int(look.integers(0, lanes))
+            offset = -half_road + (lane + 0.5) * lane_width + float(look.normal(0.0, 0.3))
+            s = float(look.uniform(FEATURE_CLEAR_START, total - FEATURE_CLEAR_START))
+            sunk = look.random() < 0.4
+            features.append({
+                "kind": "manhole", "s": s, "offset": offset, "length": size, "width": size, "yaw": 0.0,
+                "height": -float(look.uniform(0.01, 0.02) if sunk else look.uniform(0.002, 0.006)),
+                "edge": 0.04, "shape": 2.0, "rough": 0.0, "broken": False, "shade": 0.42, "pattern": "manhole",
+                "phase": float(look.uniform(0.0, 2.0 * math.pi)),
+            })
+            if sunk and look.random() < 0.35:
+                # The asphalt round it broken away: a ragged ring a little lower than the road.
+                ring = size + float(look.uniform(0.15, 0.35))
+                features.append({
+                    "kind": "manhole", "s": s, "offset": offset, "length": ring, "width": ring, "yaw": 0.0,
+                    "height": -float(look.uniform(0.006, 0.012)), "edge": 0.25, "shape": 2.0,
+                    "rough": float(look.uniform(0.15, 0.35)), "broken": True,
+                    "phase": float(look.uniform(0.0, 2.0 * math.pi)),
+                })
 
     for _ in range(count(bumps_km, bump_wear)):
         width = float(rng.uniform(*BUMP_WIDTH))
@@ -734,6 +833,21 @@ def generate_surface_features(
     features = [f for f in features if FEATURE_CLEAR_START <= f["s"] <= total - FEATURE_CLEAR_START]
     features.sort(key=lambda f: f["s"])
     return features
+
+
+def _cones_round(f: dict, n: int, rng, half_road: float) -> List[Tuple[float, float]]:
+    """Where ``n`` cones stand round the hole ``f``: one before it, then after, then beside it
+    (towards the middle of its lane), a little clear of its rim; all on the road."""
+    c, sn = abs(math.cos(f["yaw"])), abs(math.sin(f["yaw"]))
+    along = 0.5 * (f["length"] * c + f["width"] * sn) + 0.35
+    across = 0.5 * (f["length"] * sn + f["width"] * c) + 0.35
+    s0, o0 = f["s"], f["offset"]
+    side = -1.0 if o0 > 0.0 else 1.0
+    spots = [(s0 - along, o0), (s0 + along, o0), (s0, o0 + side * across)]
+    if n == 1 and rng.random() < 0.3:
+        spots = [(s0, o0)]                      # stood in the hole itself
+    limit = half_road - 0.25
+    return [(float(a), float(np.clip(b, -limit, limit))) for a, b in spots[:n]]
 
 
 def generate_plan(

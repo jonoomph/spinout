@@ -67,14 +67,18 @@ def test_most_drives_have_none_and_a_few_a_great_deal():
 def test_how_many_lie_on_the_route_goes_by_the_level():
     world = build_world(np.random.default_rng(4), template="country")
     for seed in range(6):
-        assert len(scatter(world, seed, "none")) == 0
+        # (Leaving out the cones by a few potholes: they are the road's, whatever the level.)
+        assert not [i for i in scatter(world, seed, "none").items if i.where != "hole"]
         for level, least, most in (("few", 1, 3), ("some", 4, 6), ("many", 7, 12)):
-            got = scatter(world, seed, level)
-            assert least <= len(got) <= most and all(i.where in ("lane", "edge") for i in got.items), level
+            got = [i for i in scatter(world, seed, level).items if i.where != "hole"]
+            assert least <= len(got) <= most and all(i.where in ("lane", "edge") for i in got), level
 
 
 def test_they_lie_in_the_cars_own_lane_or_well_off_the_road_and_clear_of_the_start(country):
     world, debris = country
+    from src.sim.debris import Debris
+
+    debris = Debris([i for i in debris.items if i.where != "hole"], debris.level)   # the cones by holes aside
     where = [i.where for i in debris.items]
     assert where.count("lane") + where.count("edge") >= 5 and where.count("off") >= 10
     start = np.asarray(world.route.points[0])
@@ -99,7 +103,7 @@ def test_they_lie_in_the_cars_own_lane_or_well_off_the_road_and_clear_of_the_sta
     gaps = np.hypot(*(xz[:, None, :] - xz[None, :, :]).transpose(2, 0, 1)) + np.eye(len(xz)) * 1e9
     assert gaps.min() >= 1.2                                             # none on top of another
     # The world takes them in: drawn with its structures, and the radar told which it sees.
-    assert len(world.debris) == len(world.debris_radar) == sum(len(i.mesh) for i in debris.items)
+    assert len(world.debris) == len(world.debris_radar) == sum(len(i.mesh) for i in country[1].items)
     structures = world.road_vertices()["structures"].reshape(-1, 10)
     assert np.allclose(structures[-len(world.debris):], world.debris)
 
@@ -174,7 +178,11 @@ def test_none_in_a_scenario_and_none_when_turned_off():
 
     env = Environment({"seed": 3, "world": "country", "debris": 0, "traffic": None}, mode="train")
     env.reset(seed=3)
-    assert env.debris is None and len(getattr(env.world, "debris_boxes", ())) == 0
+    # Nothing lying about: only the cones somebody stood round a few potholes, which are the road's.
+    coned = [p for b in env.world.built.edges.values() for f in b.features for p in f.get("cones", ())]
+    assert (env.debris is None and not coned) or (len(env.debris) == len(coned)
+                                                  and all(i.kind == "cone" and i.height > 0.6 for i in env.debris.items))
+    assert len(getattr(env.world, "debris_boxes", None) if env.debris is not None else ()) == len(coned)
     env = Environment({"seed": 3, "scenario": "cones"}, mode="train")
     env.reset(seed=3)
     assert env.debris is None

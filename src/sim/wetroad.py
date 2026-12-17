@@ -44,7 +44,7 @@ FRAGMENT = """
 #define BOXES %d
 in vec3 v_pos;
 in float v_cover;             // a trail's tracks: how much of the ground they cover (2 and over: worn ground)
-uniform int tracks;           // 1 when drawn on a trail's tracks, 2 on snow, 3 on ice, 0 on pavement
+uniform int tracks;           // 1 when drawn on a trail's tracks, 2 on snow, 3 on ice, 0 on pavement, 4 on its holes
 uniform mat4 mvp;
 uniform sampler2D scene;      // the picture so far
 uniform vec4 view_rect;       // this view's place in it: x, y, width, height as shares
@@ -155,9 +155,10 @@ void main() {
     // Where water stands: hollows metres across with ragged shores, on the level.
     float hollow = 0.40 * noise(P * 0.16 + 3.7) + 0.42 * noise(P * 0.36 - 8.2) + 0.18 * noise(P * 1.3 + 1.9);
     hollow += 0.035 * (mix(noise(P * 7.0), 0.5, clamp(px * 7.0, 0.0, 1.0)) - 0.5);
-    float steep = sqrt(max(1.0 - level * level, 0.0)) / max(level, 1e-3);
+    // (Not in a hole in the road: water fills it to the brim, walls and all, where a puddle lies.)
+    float steep = tracks == 4 ? 0.0 : sqrt(max(1.0 - level * level, 0.0)) / max(level, 1e-3);
     float shore = mix(0.69, 0.59, clamp(rain_strength, 0.0, 1.0)) + 0.25 * smoothstep(0.05, 0.13, steep);
-    shore -= 0.09 * float(tracks != 0);
+    shore -= 0.09 * float(tracks == 1 || tracks == 2 || tracks == 3);
     float soft = 0.012 + 0.02 * clamp(px * 2.0, 0.0, 1.0);
     float pool = smoothstep(shore - soft, shore + soft, hollow) * wet;
     // Damp round the shore: darker, and shinier than the rest.
@@ -298,7 +299,7 @@ class WetRoad:
         elif tracks:
             roads = [(tracks, "3f 12x f", 1)]
         else:
-            roads = [(env.road_layers.get("deck"), "3f 12x f", 0), (env.road_layers.get("relief"), "3f 12x f 12x", 0)]
+            roads = [(env.road_layers.get("deck"), "3f 12x f", 0), (env.road_layers.get("relief"), "3f 12x f 12x", 4)]
         if wet <= 0.02 or not any(layer for layer, _, _ in roads):
             return
         ctx, program = self.ctx, self.program

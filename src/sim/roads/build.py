@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_right
-from typing import List, Optional, Sequence, Tuple
+from typing import List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
@@ -449,6 +449,26 @@ def _collect_profile(
     }
 
 
+class _FeatureEntry(NamedTuple):
+    """A pothole, patch, cover or bump as ``RoadSurface`` keeps it (see ``generate_surface_features``)."""
+
+    s: float
+    offset: float
+    inv_len: float          # 1 / half its length
+    inv_wid: float          # 1 / half its width
+    height: float
+    edge: float
+    rough: float
+    phase: float
+    cos: float              # of its yaw
+    sin: float
+    shape: float            # 2 an ellipse, higher more square
+    bound: float            # m: how far it reaches from its middle, along or across
+    broken: bool
+    shade: float
+    pattern: int            # 1 a manhole cover's cast face
+
+
 class RoadSurface:
     """Collision helper that evaluates the procedural road surface."""
 
@@ -606,6 +626,10 @@ class RoadSurface:
         self._last_index = -1
         self._walk_radius2 = 8.0 * 8.0
 
+        self.set_features(features)
+
+    def set_features(self, features: Optional[Sequence[dict]]) -> None:
+        """The potholes, patches, covers and bumps in it (see ``generate_surface_features``)."""
         self.features: list[dict] = [dict(f) for f in (features or [])]
         self._bins: dict[int, list[tuple]] = {}
         reach = cfg.TYRE_ENVELOPE_REACH + 0.1
@@ -614,18 +638,31 @@ class RoadSurface:
             half_wid = 0.5 * float(feature["width"])
             if half_len <= 1e-6 or half_wid <= 1e-6:
                 continue
-            entry = (
+            yaw = float(feature.get("yaw", 0.0))
+            rough = min(max(float(feature.get("rough", 0.0)), 0.0), 0.9)
+            height = float(feature["height"])
+            # How far from its middle it can reach, along or across: turned, a long one reaches
+            # across the road; its ragged rim never further out than its own outline.
+            bound = math.hypot(half_len, half_wid) if yaw else max(half_len, half_wid)
+            entry = _FeatureEntry(
                 float(feature["s"]),
                 float(feature["offset"]),
                 1.0 / half_len,
                 1.0 / half_wid,
-                float(feature["height"]),
+                height,
                 min(max(float(feature.get("edge", 1.0)), 1e-3), 1.0),
-                min(max(float(feature.get("rough", 0.0)), 0.0), 0.9),
+                rough,
                 float(feature.get("phase", 0.0)),
+                math.cos(yaw),
+                math.sin(yaw),
+                max(float(feature.get("shape", 2.0)), 1.0),
+                bound,
+                bool(feature.get("broken", rough > 0.0 and height < 0.0)),
+                float(feature.get("shade", 1.0)),
+                1 if feature.get("pattern") == "manhole" else 0,
             )
-            lo = int(math.floor((entry[0] - half_len - reach) / cfg.FEATURE_BIN))
-            hi = int(math.floor((entry[0] + half_len + reach) / cfg.FEATURE_BIN))
+            lo = int(math.floor((entry.s - bound - reach) / cfg.FEATURE_BIN))
+            hi = int(math.floor((entry.s + bound + reach) / cfg.FEATURE_BIN))
             for key in range(lo, hi + 1):
                 self._bins.setdefault(key, []).append(entry)
 
@@ -774,18 +811,35 @@ class RoadSurface:
     @staticmethod
     def _feature_height(s: float, offset: float, entries) -> float:
         total = 0.0
-        for f_s, f_off, inv_len, inv_wid, height, edge, rough, phase in entries:
-            u = (s - f_s) * inv_len
-            if u >= 1.0 or u <= -1.0:
+        for e in entries:
+            ds = s - e.s
+            bound = e.bound
+            if ds >= bound or ds <= -bound:
                 continue
-            v = (offset - f_off) * inv_wid
-            r2 = u * u + v * v
-            if r2 >= 1.0:
+            do = offset - e.offset
+            if do >= bound or do <= -bound:
                 continue
-            r = math.sqrt(r2)
+            # In its own frame (turned by its yaw), as shares of its half length and width.
+            u = (ds * e.cos + do * e.sin) * e.inv_len
+            v = (do * e.cos - ds * e.sin) * e.inv_wid
+            if u >= 1.0 or u <= -1.0 or v >= 1.0 or v <= -1.0:
+                continue
+            n = e.shape
+            if n == 2.0:
+                r2 = u * u + v * v
+                if r2 >= 1.0:
+                    continue
+                r = math.sqrt(r2)
+            else:
+                # A superellipse: square-cornered the higher ``n``.
+                r = (abs(u) ** n + abs(v) ** n) ** (1.0 / n)
+                if r >= 1.0:
+                    continue
+            rough = e.rough
             if rough > 0.0 and r > 1e-6:
                 # A ragged rim: the outline pulls in unevenly around the hole.
                 ang = math.atan2(v, u)
+                phase = e.phase
                 r *= 1.0 + rough * (
                     0.5
                     + 0.25 * math.sin(2.0 * ang + phase)
@@ -794,17 +848,20 @@ class RoadSurface:
                 )
                 if r >= 1.0:
                     continue
-            q = (1.0 - r) / edge
+            q = (1.0 - r) / e.edge
+            height = e.height
             total += height if q >= 1.0 else height * q * q * (3.0 - 2.0 * q)
         return total
 
-    def feature_heights(self, s: np.ndarray, offset: np.ndarray, holes: bool = False):
+    def feature_heights(self, s: np.ndarray, offset: np.ndarray, holes: bool = False, shade: bool = False):
         """Array form of the feature height, for building the mesh.
 
         Returns ``(height, depth)`` where ``depth`` is 0 on untouched road and
         1 at the full depth (or height) of a feature.  With ``holes``, a third
         array: how far down the surface is broken through (a pothole, with its
         ragged rim; not a place where the whole road has merely sunk a little).
+        With ``shade`` as well, a fourth: what the road's colour is multiplied by
+        (a patch's new or faded asphalt, a manhole cover's iron and its pattern).
         """
 
         s = np.asarray(s, dtype=float)
@@ -812,20 +869,35 @@ class RoadSurface:
         total = np.zeros(s.shape, dtype=float)
         depth = np.zeros(s.shape, dtype=float)
         broken = np.zeros(s.shape, dtype=float)
+        tone = np.ones(s.shape, dtype=float)
+
+        def out(fade=1.0):
+            got = (total * fade, depth * fade)
+            if holes:
+                got += (broken * fade,)
+                if shade:
+                    got += (1.0 - (1.0 - tone) * fade,)
+            return got
+
         if not self._bins or s.size == 0:
-            return (total, depth, broken) if holes else (total, depth)
+            return out()
         lo = int(math.floor(float(s.min()) / cfg.FEATURE_BIN))
         hi = int(math.floor(float(s.max()) / cfg.FEATURE_BIN))
         entries = {e for key in range(lo, hi + 1) for e in self._bins.get(key, ())}
-        for f_s, f_off, inv_len, inv_wid, height, edge, rough, phase in sorted(entries):
-            u = (s - f_s) * inv_len
-            v = (offset - f_off) * inv_wid
-            r = np.sqrt(u * u + v * v)
-            if rough > 0.0:
+        for e in sorted(entries):
+            ds, do = s - e.s, offset - e.offset
+            u = (ds * e.cos + do * e.sin) * e.inv_len
+            v = (do * e.cos - ds * e.sin) * e.inv_wid
+            if e.shape == 2.0:
+                r = np.sqrt(u * u + v * v)
+            else:
+                r = (np.abs(u) ** e.shape + np.abs(v) ** e.shape) ** (1.0 / e.shape)
+            if e.rough > 0.0:
                 ang = np.arctan2(v, u)
+                phase = e.phase
                 r = r * (
                     1.0
-                    + rough
+                    + e.rough
                     * (
                         0.5
                         + 0.25 * np.sin(2.0 * ang + phase)
@@ -833,15 +905,30 @@ class RoadSurface:
                         + 0.10 * np.sin(5.0 * ang + 4.1 * phase)
                     )
                 )
-            q = np.clip((1.0 - r) / edge, 0.0, 1.0)
-            q = np.where(np.abs(u) < 1.0, q, 0.0)
+            q = np.clip((1.0 - r) / e.edge, 0.0, 1.0)
+            q = np.where((np.abs(u) < 1.0) & (np.abs(v) < 1.0), q, 0.0)
             w = q * q * (3.0 - 2.0 * q)
-            total += height * w
+            total += e.height * w
             depth = np.maximum(depth, w)
-            if rough > 0.0 and height < 0.0:
-                broken += -height * w
+            if e.broken and e.height < 0.0:
+                broken += -e.height * w
+            if shade and (e.shade != 1.0 or e.pattern):
+                # Its colour has a fairly crisp edge; a smooth hollow's fades in as it does.
+                inside = np.clip((1.0 - r) / max(0.06, 0.8 * e.edge if e.edge >= 0.5 else 0.06), 0.0, 1.0)
+                colour = np.full(s.shape, e.shade)
+                if e.pattern == 1:
+                    # A cover's cast face: a lighter steel frame round it, a dark gap inside that,
+                    # and on the lid two rings and a cross of raised bars catching the light.
+                    a = np.abs(ds * e.cos + do * e.sin) * e.inv_len
+                    b = np.abs(do * e.cos - ds * e.sin) * e.inv_wid
+                    bars = (np.minimum(a, b) < 0.07) & (r < 0.78)
+                    rings = (np.abs(r - 0.42) < 0.05) | (np.abs(r - 0.72) < 0.04)
+                    colour = colour * np.where(bars | rings, 1.5, 1.0)
+                    colour = np.where(r > 0.86, 1.25 * e.shade, colour)          # the frame
+                    colour = np.where((r > 0.8) & (r <= 0.86), 0.45 * e.shade, colour)   # the gap
+                tone = tone * (1.0 - inside * (1.0 - colour))
         fade = np.clip(1.0 - (np.abs(offset) - self.half_road) / 0.5, 0.0, 1.0)
-        return (total * fade, depth * fade, broken * fade) if holes else (total * fade, depth * fade)
+        return out(fade)
 
     def _feature_fade(self, offset: float) -> float:
         """Features cover the lanes and fade out across the first of the shoulder."""
@@ -1057,6 +1144,13 @@ def _relief_cells(surface, features, stations: np.ndarray, offsets: np.ndarray) 
         s0, o0 = float(feature["s"]), float(feature["offset"])
         wall = float(feature.get("edge", 1.0)) * min(half_len, half_wid)
         spacing = min(max(0.5 * wall, cfg.RELIEF_CELL_MIN), cfg.RELIEF_CELL_MAX)
+        if feature.get("pattern"):
+            spacing = 0.5 * cfg.RELIEF_CELL_MIN    # a cover's cast face is fine work
+        yaw = float(feature.get("yaw", 0.0))
+        if yaw:
+            # Turned, it reaches this far along the road and across it.
+            c, sn = abs(math.cos(yaw)), abs(math.sin(yaw))
+            half_len, half_wid = half_len * c + half_wid * sn, half_len * sn + half_wid * c
         o_lo, o_hi = max(o0 - half_wid, -reach), min(o0 + half_wid, reach)
         i_lo = max(int(np.searchsorted(stations, s0 - half_len, side="right")) - 1, 0)
         i_hi = min(int(np.searchsorted(stations, s0 + half_len, side="left")), len(stations) - 1)
@@ -1090,7 +1184,7 @@ def _relief_cell_vertices(
     pos = (1 - u) * (1 - v) * a + (1 - u) * v * b + u * (1 - v) * c + u * v * d
     s_grid = np.broadcast_to(s0 + (s1 - s0) * u[..., 0], (nu + 1, nv + 1))
     o_grid = np.broadcast_to(o0 + (o1 - o0) * v[..., 0], (nu + 1, nv + 1))
-    height, depth, broken = surface.feature_heights(s_grid, o_grid, holes=True)
+    height, depth, broken, tone = surface.feature_heights(s_grid, o_grid, holes=True, shade=True)
     pos = pos.copy()
     pos[..., 1] += height
 
@@ -1123,6 +1217,7 @@ def _relief_cell_vertices(
     tint = np.array(cfg.POTHOLE_FLOOR_TINT, dtype=float)
     rgb = base[None, None, :] * (1.0 - hole[..., None] * (1.0 - tint[None, None, :]))
     rgb = rgb * (1.0 - cfg.BUMP_PATCH_SHADE * (swell * steep)[..., None])
+    rgb = np.clip(rgb * tone[..., None], 0.0, 1.0)      # a patch's asphalt, a cover's iron
     alpha = np.full(height.shape + (1,), float(base_col[3]) if len(base_col) > 3 else 1.0)
     grid = np.concatenate([pos, rgb, alpha, normal], axis=-1)
 

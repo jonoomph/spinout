@@ -530,6 +530,35 @@ def _mark_spans(built: BuiltEdge) -> None:
 # Terrain
 
 
+def _under_holes(terrain, built: Dict[int, BuiltEdge]) -> None:
+    """Lower the ground under each deep hole in a road to below its floor, or it shows through.
+
+    Only the ground under the pavement there: what is beside the road is as it was graded.
+    """
+    for b in built.values():
+        holes = [f for f in getattr(b, "features", None) or () if float(f["height"]) < -cfg.GRADE_MIN_BED]
+        if not holes:
+            continue
+        half = b.edge.spec.half_road
+        reach = math.hypot(terrain.cell_size_x, terrain.cell_size_z)
+        for f in holes:
+            s = float(f["s"])
+            i = int(np.clip(np.searchsorted(b.s, s), 0, len(b.s) - 1))
+            if b.span_code[i] != 0:
+                continue                                      # on a bridge, in a tunnel: no ground under it
+            floor = float(np.interp(s, b.s, b.surface_y)) + float(f["height"]) - cfg.GRADE_MIN_BED - 0.03
+            x, z = b.edge.offset_point(s, float(f["offset"]))
+            size = 0.5 * math.hypot(float(f["length"]), float(f["width"])) + reach
+            ix = np.arange(max(int((x - size) / terrain.cell_size_x), 0), min(int((x + size) / terrain.cell_size_x) + 2, terrain.res_x))
+            iz = np.arange(max(int((z - size) / terrain.cell_size_z), 0), min(int((z + size) / terrain.cell_size_z) + 2, terrain.res_z))
+            for a in ix:
+                for c in iz:
+                    px, pz = a * terrain.cell_size_x, c * terrain.cell_size_z
+                    st, off = b.edge.locate((px, pz))
+                    if abs(off) <= half and abs(st - s) <= size:
+                        terrain.heights[a, c] = min(terrain.heights[a, c], floor)
+
+
 def _grade_terrain(terrain, built: Dict[int, BuiltEdge], beside: float = 0.0) -> None:
     """Cut and fill the ground to meet every road at once.
 
@@ -682,12 +711,22 @@ def build_network(
             _find_spans(network, b)
         _mark_spans(b)
 
+    from .plan import generate_surface_features
+
+    # The potholes and the like, before the ground is graded: it is cut low enough for the deepest.
+    for b in built.values():
+        spec = b.edge.spec
+        if spec.road_class == "ramp":
+            b.features = []
+        else:
+            b.features = generate_surface_features(
+                b.edge.path, spec.lanes, spec.lane_width, road_type, wear[0], wear[1], spec.road_class
+            )
     _grade_terrain(terrain, built, TOWN_SIDEWALK + 0.5 if network.template == "town" else 0.0)
+    _under_holes(terrain, built)
     for b in built.values():
         _stamp_friction(terrain, b, road_friction)
     _line_gaps(network, built)
-
-    from .plan import generate_surface_features
 
     parts: List[RoadSurface] = []
     order = [eid for eid in built if eid not in tied] + [eid for eid in built if eid in tied]
@@ -734,12 +773,6 @@ def build_network(
                 reach, fade = min(junction.taper, total), RAMP_CONFORM_FADE
             zone = (0.0, reach) if direction < 0 else (total - reach, total)
             conform.append((zone[0], zone[1], fade, plane))
-        if spec.road_class == "ramp":
-            b.features = []
-        else:
-            b.features = generate_surface_features(
-                b.edge.path, spec.lanes, spec.lane_width, road_type, wear[0], wear[1]
-            )
         b.surface = RoadSurface(
             terrain, profile, b.features, use_mask=False, flares=flares, conform=conform
         )

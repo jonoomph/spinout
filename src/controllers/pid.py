@@ -660,6 +660,7 @@ class PIDDriveController(PIDSteeringController):
         if path is not None and speed.ready:
             ahead = np.arange(0.0, self.decider.gains.reach + 1e-9, 2.0)
             pace = (ahead, np.interp(s + ahead, speed.s, speed.cap))
+        self.decider.grip(getattr(planner, "tyres", None))
         decision = self.decider.step(known, path, s, v, want, side, dt, kerb=self._kerb_room, far=self._far_room,
                                      stop_ahead=stop, line_ahead=line, lines=self._lines(now) if path is not None else None,
                                      pace=pace)
