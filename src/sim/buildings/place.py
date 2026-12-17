@@ -180,8 +180,29 @@ def generate_buildings(terrain, road_points: Optional[Sequence[Tuple[float, floa
     return _result(models, out)
 
 
-def _road_clearance(built, margin: float = 1.5):
-    """A test for "is this footprint clear of every road?"."""
+SIGHT_CLEAR = 1.5           # m kept clear about a stop sign, a traffic light, and the way one looks to it
+
+
+def _sights(built, furniture) -> np.ndarray:
+    """Points ``(n, 2)`` no building may stand on: every stop sign and traffic light, and the straight
+    line to each light from where the cars it is for stop.  (Across from the foot of a T the light
+    stands where a house would like to.)"""
+    if furniture is None:
+        return np.zeros((0, 2))
+    from ..roads.junctions import approach_for
+
+    points = [np.array([[sign.position[0], sign.position[2]]]) for sign in furniture.signs if sign.ref is not None]
+    network = built.network
+    for head in furniture.heads:
+        at = np.array([head.position[0], head.position[2]])
+        approach = approach_for(network, network.junctions[head.ref[1]], head.ref[2], head.ref[3])
+        line = np.asarray(network.edges[approach.edge].point_at(approach.line_s), dtype=float)[:2]
+        points.append(line + np.linspace(0.0, 1.0, max(int(np.hypot(*(at - line))), 1) + 1)[:, None] * (at - line))
+    return np.vstack(points) if points else np.zeros((0, 2))
+
+
+def _road_clearance(built, margin: float = 1.5, sights: Optional[np.ndarray] = None):
+    """A test for "is this footprint clear of every road?", and of ``sights`` (see :func:`_sights`)."""
     from scipy.spatial import cKDTree
 
     points, reach = [], []
@@ -190,8 +211,11 @@ def _road_clearance(built, margin: float = 1.5):
         pts = b.centers[::step]
         points.append(pts)
         reach.append(np.full(len(pts), b.edge.spec.half_width + margin + b.edge.spec.sidewalk))
-    points = np.vstack(points)
     reach = np.concatenate(reach) + 1.0
+    if sights is not None and len(sights):
+        points.append(sights)
+        reach = np.concatenate([reach, np.full(len(sights), SIGHT_CLEAR)])
+    points = np.vstack(points)
     tree = cKDTree(points)
     widest = float(reach.max())
 
@@ -212,18 +236,20 @@ def _road_clearance(built, margin: float = 1.5):
     return clear
 
 
-def generate_network_buildings(terrain, built, rng: Optional[np.random.Generator] = None) -> Dict[str, object]:
+def generate_network_buildings(terrain, built, rng: Optional[np.random.Generator] = None,
+                               furniture=None) -> Dict[str, object]:
     """Buildings for a road network.
 
     Country roads get scattered homes, farms and roadside businesses.  A
     town's streets are lined closely on both sides, so buildings hide what is
-    round the corner.  Nothing is placed on, or right beside, any road.
+    round the corner.  Nothing is placed on, or right beside, any road, nor where it would
+    hide a traffic light of ``furniture`` from those it is for.
     """
     rng = rng or np.random.default_rng()
     models = make_models(rng)
     network = built.network
     occupied: Occupied = []
-    clear = _road_clearance(built)
+    clear = _road_clearance(built, sights=_sights(built, furniture))
     out: List[Building] = []
     town = network.template == "town"
     for edge_built in built.edges.values():

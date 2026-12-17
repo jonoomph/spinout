@@ -35,8 +35,12 @@ class ComfortLimits:
       jerk_blend: length of the second smoothing stage, which rounds the
         corners of the jerk itself [s]
       limit_factor: share of the posted limit the car cruises at
-      yellow_decel: a yellow light is run when stopping for it would need more
+      yellow_decel: a yellow light is stopped for when that needs no more
         braking than this [m/s^2]
+      yellow_firm: ...nor, where the car would reach the line too late to carry on
+        (see ``yellow_seconds``), than this many times as much
+      yellow_seconds: a yellow is carried on through only if the line is reached within
+        this long of seeing it: the shortest (3.2 s), less a reaction time and a little [s]
       signal_reaction: pause between a light turning green and pulling away [s]
     """
 
@@ -51,6 +55,8 @@ class ComfortLimits:
     jerk_blend: float = 0.4
     limit_factor: float = 1.0
     yellow_decel: float = 2.6
+    yellow_firm: float = 1.5
+    yellow_seconds: float = 2.4
     signal_reaction: float = 0.6
 
     @property
@@ -71,6 +77,10 @@ class StopPoint:
       state_fn: for a signal, ``state_fn(time)`` returns ``"red"``,
         ``"yellow"`` or ``"green"``
       ref: whatever the world uses to identify the sign or signal
+      watched: whether the driver has to have seen it for it to count (see
+        ``sightline.py``): if so, ``looks`` is what it showed when last seen
+        (None: not seen yet), and ``state_fn`` is not what the plan goes by
+      late: how long after it showed that is [s]
     """
 
     s: float
@@ -78,12 +88,26 @@ class StopPoint:
     dwell: float = 1.0
     state_fn: Optional[Callable[[float], str]] = None
     ref: object = None
+    watched: bool = False
+    looks: Optional[str] = None
+    late: float = 0.0
     # Live state, managed by :class:`SpeedPlanner`.
     cleared: bool = False
     committed: bool = False   # decided to drive through (green, or late yellow)
     stopping: bool = False    # decided to stop for this yellow: kept to, not thought again every metre
     arrived_at: Optional[float] = None
     ran: bool = False         # passed without stopping
+
+    @property
+    def known(self) -> bool:
+        """Whether the driver knows of it at all."""
+        return not self.watched or self.looks is not None
+
+    def shows(self, time: float) -> str:
+        """The colour the driver takes a signal to show."""
+        if self.watched:
+            return self.looks or "green"
+        return self.state_fn(time) if self.state_fn else "green"
 
 
 class SpeedProfile:
@@ -512,7 +536,7 @@ class SpeedPlanner:
     # ------------------------------------------------------------------
 
     def _signal_wants_stop(self, p: StopPoint, s_now: float, v_now: float, time: float) -> bool:
-        state = p.state_fn(time) if p.state_fn else "green"
+        state = p.shows(time)
         if state == "green":
             p.committed = p.stopping = False
             return False
@@ -523,11 +547,22 @@ class SpeedPlanner:
             # Too close to stop comfortably: carry on through.  Decided once, when the light is
             # first seen yellow: a car that began to brake for it and then, the line nearer and the
             # sum a shade the other way, let go again would reach the line late, at red.
-            if dist <= 0.0 or v_now * v_now / (2.0 * max(dist, 0.1)) > self.limits.yellow_decel:
+            # A car too close for a gentle stop but slowing anyway (for a turn, say) would reach the
+            # line at red as well: it stops more firmly instead, if it can.
+            needs, gentle = v_now * v_now / (2.0 * max(dist, 0.1)), self.limits.yellow_decel
+            in_time = self._seconds_to(p.s, s_now, v_now) <= self.limits.yellow_seconds
+            if dist <= 0.0 or needs > gentle * (1.0 if in_time else self.limits.yellow_firm):
                 p.committed = True
                 return False
         p.stopping = True
         return True
+
+    def _seconds_to(self, s: float, s_now: float, v_now: float) -> float:
+        """How long the car takes to get to station ``s`` as it is planned to drive now [s]."""
+        steady = (s - s_now) / max(v_now, 0.1)
+        if self.profile.empty or s > self.profile.end_s:
+            return steady
+        return max(self.profile.time_at(s) - self.profile.time_at(s_now), 0.0)
 
     def _active_stops(self, s_now: float, v_now: float, time: float) -> List[StopPoint]:
         active = []
@@ -541,6 +576,8 @@ class SpeedPlanner:
                 continue
             if p.s > s_now + self.HORIZON_M:
                 break
+            if not p.known:
+                continue
             if p.kind == "signal" and not self._signal_wants_stop(p, s_now, v_now, time):
                 continue
             active.append(p)
@@ -596,7 +633,8 @@ class SpeedPlanner:
             ):
                 if getattr(p, "_green_at", None) is None:
                     p._green_at = time  # type: ignore[attr-defined]
-                if time - p._green_at < self.limits.signal_reaction:  # type: ignore[attr-defined]
+                # (Its turning green was itself seen ``late``: that is part of the pause.)
+                if time - p._green_at < self.limits.signal_reaction - p.late:  # type: ignore[attr-defined]
                     active.append(p)
                 else:
                     p.cleared = True
@@ -677,11 +715,11 @@ class SpeedPlanner:
             if nxt.arrived_at is not None and nxt.kind == "stop_sign":
                 status.wait_remaining = max(nxt.dwell - (time - nxt.arrived_at), 0.0)
         upcoming = next(
-            (p for p in self.stops if p.kind == "signal" and not p.cleared and p.s >= s_now - 2.0),
+            (p for p in self.stops if p.kind == "signal" and p.known and not p.cleared and p.s >= s_now - 2.0),
             None,
         )
         if upcoming is not None and upcoming.state_fn is not None:
-            status.signal_state = upcoming.state_fn(time)
+            status.signal_state = upcoming.shows(time)
         self.status = status
 
     # ------------------------------------------------------------------

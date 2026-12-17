@@ -224,9 +224,9 @@ class Traffic:
                  for r in range(self.paths.count) for stop in self.paths.stops[r] if stop.kind == "stop_sign"
                  for x, z, _, yaw in [self.paths.sample(np.array(r), np.array(stop.s))]]
         self.lines = np.unique(np.round(np.array(lines, dtype=float).reshape(-1, 6), 1), axis=0)
-        # Every stop line of the map, signs and signals: where it is, the way it faces, and what
-        # its light shows (nothing, for a sign).  The map's, not the traffic's: anyone may read it.
-        seen, self.control_lines, self.control_states = set(), [], []
+        # Every stop line of the map, signs and signals: where it is, the way it faces, and which
+        # approach it is for.  What the car's driver knows of each is for ``sightline.py`` to say.
+        seen, self.control_lines, self.control_refs = set(), [], []
         for r in range(self.paths.count):
             for stop in self.paths.stops[r]:
                 x, z, _, yaw = self.paths.sample(np.array(r), np.array(stop.s))
@@ -234,7 +234,7 @@ class Traffic:
                 if row not in seen:
                     seen.add(row)
                     self.control_lines.append(row)
-                    self.control_states.append(stop.state if stop.kind == "signal" else None)
+                    self.control_refs.append(stop.ref)
         self.control_lines = np.array(self.control_lines, dtype=float).reshape(-1, 4)
         self.queue: Dict[int, List[int]] = {}
         self.queue_since: Dict[int, float] = {}
@@ -1510,20 +1510,23 @@ class Traffic:
         """Everything that can be hit, as boxes on the ground.
 
         ``x, z`` centre, ``y`` height of the ground under it, ``yaw``,
-        ``half_len``, ``half_wid``, ``vx, vz``, ``klass`` (:data:`VEHICLE`,
+        ``half_len``, ``half_wid``, ``top`` how tall [m], ``vx, vz``, ``klass`` (:data:`VEHICLE`,
         :data:`PERSON`, :data:`CYCLIST`), ``uid`` and ``parked`` (see
         :mod:`.parked`).  A semi is two boxes.
         """
         on = self.active if self.n else np.zeros(0, dtype=bool)
         index, tx, ty, tz, tyaw, _ = self.trailers()
         t_len = np.array([0.5 * self.models[self.model[i]].trailer.length for i in index])
+        t_top = np.array([self.models[self.model[i]].trailer.height for i in index])
         p = self.parked
+        tall = self._tall()
         still, moving = np.zeros(len(p)), np.zeros(int(on.sum()) + len(index) + self.wn)
         cols = {
             "x": [self.x[on], tx, self.wx, p.x], "z": [self.z[on], tz, self.wz, p.z], "y": [self.y[on], ty, self.wy, p.y],
             "yaw": [self.yaw[on], tyaw, self.wyaw, p.yaw],
             "half_len": [self.half_len[on], t_len, np.where(self.wklass == CYCLIST, 0.85, 0.3), p.half_len],
             "half_wid": [self.half_wid[on], np.full(len(index), 1.3), np.full(self.wn, 0.3), p.half_wid],
+            "top": [tall[self.model[on]] if self.n else np.zeros(0), t_top, np.full(self.wn, 1.8), tall[p.model]],
             "vx": [self.vx[on], self.vx[index], self.wvx, still], "vz": [self.vz[on], self.vz[index], self.wvz, still],
             "klass": [self.klass[on], np.full(len(index), VEHICLE), self.wklass, np.full(len(p), VEHICLE)],
             "uid": [self.uid[on], self.uid[index], self.wuid, p.uid],
@@ -1533,6 +1536,12 @@ class Traffic:
             "parked": [moving, np.where(p.hazard, 2.0, 1.0)],
         }
         return {name: np.concatenate(parts) for name, parts in cols.items()}
+
+    def _tall(self) -> np.ndarray:
+        """How tall each model is [m]."""
+        if getattr(self, "_tall_of", None) is None or len(self._tall_of) != len(self.models):
+            self._tall_of = np.array([m.height for m in self.models], dtype=float)
+        return self._tall_of
 
     def summary(self) -> Dict[str, int]:
         return {"vehicles": int(self.active.sum()) if self.n else 0, "people": int(self.wn), "models": len(self.models)}

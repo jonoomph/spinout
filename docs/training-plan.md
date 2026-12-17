@@ -1,6 +1,6 @@
 # Driving model: training plan and notes
 
-Planning notes from 16 December 2026. Nothing here is built yet. Each number is marked as one of:
+Planning notes from 16 December 2026, revised on 17 December. There is no trainer and no training data yet. Each number is marked as one of:
 
 - **measured**: run on the Zenbook (Ryzen 7 8840HS, Radeon 780M) that day
 - **published**: from comma's or LEAD's own pages, linked at the end
@@ -16,31 +16,78 @@ Train a small vision model in the simulator that can take over from the built-in
 | Zenbook | Testing inference, and extra sims |
 | comma 3X | Final target, and the limit on model size |
 
-## Decisions and open questions
+## The plan
+
+Copy the expert first. Think about RL only once that levels off.
+
+1. **See.** Train the vision part on random snapshots: put the car anywhere, at any angle, take the pictures, and label lanes, road edges, road users, signs and lights. No driving. Snapshots have no motion, so speed and timing come from step 2.
+2. **Drive with an instructor.** The model drives in many sims at once. The expert labels every moment and takes over when it must (DAgger). The expert does most of the driving at first. Recent drives sit in a rolling buffer.
+3. **Redo the mistakes.** When a drive goes wrong, the model's or the expert's, go back 5–10 s, try about 10 other moves, and train on the best. This is how the model can beat the expert. A move counts only if it still works when the things the cameras could not see are changed.
+
+RL from pictures, from scratch, is ruled out: the Zenbook makes about 6 million moments a day, far too few. If step 3 levels off, try RL on the sim's true state with no pictures, then have the vision model copy that driver.
+
+### First experiment: which way of teaching is best
+
+The same small model, the same training time, empty roads:
+
+| | Method |
+|---|---|
+| **A** | Recorded expert drives only |
+| **B** | Recorded drives, then DAgger |
+| **C** | Snapshots, then driving with the instructor |
+
+Whichever finishes the most unseen routes becomes the plan. Keep a small fixed set of recorded drives either way, for comparing model designs fairly.
+
+### Steps and pass marks
+
+The pass marks are guesses.
+
+1. Fix what the expert knows and what is recorded (see [Before recording](#before-recording)).
+2. Build the sim runner, the trainer and the leaderboard. Time an untrained model on the comma 3X.
+3. Memorize 10 drives and drive them again. This proves the whole loop.
+4. Empty roads: finish at least 95% as many unseen routes as the expert. The 4-hour training target is for this step, not for full driving.
+5. Add turns, stop signs and lights, to the same mark.
+6. Add traffic, people and weather.
+7. Move past copying when two rounds of correction in a row bring no real gain and the model is within about 3 points of the expert on 1,000 unseen seeds.
+
+## Decisions
 
 Agreed with Jonathan:
 
 - Train on the 5070, test on the Zenbook, and deploy to the comma 3X.
-- Use more of the wide camera than openpilot does, plus the long-range camera.
-- Make a starting block of drives on the SSD, then run sims, inference and training in parallel.
-- Aim for a mostly working model after about 4 hours of training.
+- Copy the expert first; RL, if ever, after that.
+- Compare the three ways of teaching above before settling on one.
+- The expert may act only on what the windscreen camera could see.
+- Running a stop sign or a red light costs, whether or not it could be seen.
 
-Recommended, not yet confirmed:
+Working choices, to change if the tests say so:
 
-- Keep openpilot's input and output format where possible, so one ONNX file runs in the sim, on the laptop and in an openpilot fork.
-- Write our own PyTorch trainer, using openpilot's model shape and LEAD's training settings.
-- Take pictures 10 times a second instead of 20.
-- The picture layout, model sizes, loss weights and clip mix below.
+| Topic | Choice |
+|---|---|
+| First model | Our own (option A below), about 12M parameters (guess). Grow it only if it cannot fit the data. |
+| Pictures | Long range 512×192 at 910 px focal length, and today's 120° view bent to 512×192, as sharp in the middle as the 768-wide 180° row below. Try 180° later. |
+| Rate | 10 a second |
+| Memory | The last 2 s at 10 Hz, and about 14 s before that at 1 Hz. Taking turns at an all-way stop can take the expert 13 s. |
+| Inputs | Pictures, speed, the route's next turn and its distance, blind spots, the speed limit |
+| Outputs | Steering and acceleration drive the car. Path, lanes, road users, signs and lights are extra training signals. |
+| openpilot's format | Keep its output conventions, drop its input format: our inputs need a fork anyway. |
+| First data | No overtaking and no snow. Add both later. |
 
-## Order of work
+Open: the CPU, RAM and disk of the 5070 machine.
 
-1. Speed up the simulator.
-2. Build the shared sim runner and the leaderboard.
-3. Fix the expert's worst failures (see [The expert today](#the-expert-today)).
-4. Compare picture layouts, and time an untrained model on the comma 3X.
-5. Train option B as a cheap test of the whole pipeline.
-6. Train option A: copy the expert, then learn recovery.
-7. Add RL if the model levels off near the expert. Then the comma 3X.
+## Before recording
+
+- [x] **Stop signs and lights** count only once the windscreen camera could see them (`src/sim/sightline.py`): in the picture, facing the car, near enough for the weather, not behind hills, buildings, trees or vehicles, and half a second late. Other roads' lights are worked out from the car's own.
+- [x] **Rain** shortens how far off anything is known (`truth.sight_in`).
+- [x] **Running a stop sign or a red light** costs up to 120 or 200 (`src/sim/rules.py`), by what it really showed.
+- [ ] **Night:** an unlit person all but vanishes from the picture past about 45 m (measured), but the expert knows of them to 160 m. The expert should also slow down for this.
+- [ ] **Buildings and hills** do not hide road users from the expert yet; only vehicles do.
+- [ ] **The route input** (`Device.route_intent`) also gives the expert's own decision to overtake, which nobody can supply when the model drives.
+- [ ] **Overtaking** reads the route's coming stops, seen or not.
+- [ ] **Grip** on snow and ice is read off the ground ahead, seen or not.
+- [ ] **Labels not recorded yet:** the expert's steering and acceleration, light colours as seen, road users, the speed limit.
+- [ ] **Picture size:** the recorder's 0.25 scale gives a 662 px focal length at long range. Use about 0.35 for long range and 0.45 for wide. That is roughly 5 GB an hour (estimate).
+- [ ] **Pushes:** nudge the car off its line while recording, and leave the push itself out of the labels.
 
 ## Options
 
@@ -50,14 +97,14 @@ Recommended, not yet confirmed:
 | **B** | openpilot's vision part, frozen, plus our own small driving part | Quick to train; has seen real roads | Limited to openpilot's 59° wide view |
 | **C** | Fine-tune all of openpilot's model | Strong start | No published training code; may forget real roads |
 
-Do B first, then A. Skip C for now.
+Do A. B is no longer the cheap test it looked: it needs an expert narrowed to 59° and drives of its own. Skip C for now.
 
 ## Model A
 
-About 24M parameters (guess). Scarab, openpilot's small 1.0 model, is the ceiling: 27.9M parameters in its first training stage, plus 6.4M trained in its RL stage (published). Its file is 70 MB, which fits about 34M at 16 bits each. Its vision part is a 7.1M FastViT-T12. Speed depends on picture size as well as parameters, so time an untrained model on the 3X first.
+About 24M parameters at full size (guess); start at about 12M. Scarab, openpilot's small 1.0 model, is the ceiling: 27.9M parameters in its first training stage, plus 6.4M trained in its RL stage (published). Its file is 70 MB, which fits about 34M at 16 bits each. Its vision part is a 7.1M FastViT-T12. Speed depends on picture size as well as parameters, so time an untrained model on the 3X first.
 
 - **Vision:** one network for long range and one for wide, about 7M each, joined afterwards. Do not stack the two pictures as layers of one image: the same pixel points in a different direction in each.
-- **Memory:** a 4-layer transformer over the last 2 seconds, about 8M. Also takes speed, the next turn and its distance, and blind spots.
+- **Memory:** a 4-layer transformer over the last 2 seconds and a sparser 14 before them, about 8M. Also takes speed, the next turn and its distance, and blind spots.
 - **Outputs, about 2M:** path, steering, acceleration, lanes, road edges, road users and lights.
 - **Do not feed in its own past commands.** It tends to learn "keep doing what I was doing".
 - Start vision from weights trained on ordinary photos. FastViT has Apple's own licence, not MIT: read it before releasing anything.
@@ -80,7 +127,7 @@ The fisheye rows assume pixels spread evenly by angle.
 - **Long range has to be sharp.** A comfortable stop from 45 mph takes about 90 m.
 - **Small pictures suit close work**, and hide sim detail a model might wrongly rely on.
 
-**First layout to try:** long range 512×192 with the horizon about two thirds of the way down, plus a 180° fisheye at 512×192. That is 25% fewer pixels than openpilot. Overhead lights stay in the long-range view until about 28 m; openpilot's long-range view loses them at about 75 m, and its wide view takes over.
+**A later layout to try:** long range 512×192 with the horizon about two thirds of the way down, plus a 180° fisheye at 512×192. That is 25% fewer pixels than openpilot. Overhead lights stay in the long-range view until about 28 m; openpilot's long-range view loses them at about 75 m, and its wide view takes over.
 
 **How to choose:** record one set of drives in large, sharp pictures. Make about six layouts from it, train the same small network on each, and compare red-light distance, people at the sides, lane accuracy and speed. Put the best two or three through the leaderboard.
 
@@ -88,7 +135,6 @@ The fisheye rows assume pixels spread evenly by angle.
 
 - A fisheye camera in the sim. It draws flat pictures only, so draw two or three views and bend them together.
 - `FairPlay.fov_deg` in `src/sim/truth.py` widened from 120 in the same change. The expert must never react to something the model cannot see.
-- The same rule the other way for option B: its wide view is 59°, so its training drives need an expert narrowed to match.
 - Real measurements of the 3X wide lens. openpilot uses a focal length of 567 px on a 1928 px picture, which fits about 195° if pixels are spread evenly. Its own comment says the number is "probably wrong".
 - The car's pillars and roof, which will hide part of the sides.
 
@@ -167,7 +213,13 @@ Use the SSD as the link, so either side can crash and restart:
 
 ## Simulator speed
 
-All measured on the Zenbook, with both cameras:
+Measured again on 17 December, after the sim was made faster:
+
+- 4 sims recording both cameras at 10 Hz: **7.4x** real time in total, 74 moments a second.
+- Snapshots: one sim puts the car in random places and takes about **80 picture pairs a second**.
+- Branching: a running drive can be split (`os.fork`) into copies that each play out another future. 5 s of future takes about 0.8 s, without pictures, and on both seeds tried the copies matched the original exactly.
+
+Measured on 16 December, before that. All on the Zenbook, with both cameras:
 
 | Setup | Speed |
 |---|---|
@@ -193,7 +245,7 @@ Changes to one sim, over two 20-second drives (seeds 9101 and 9102):
 - Guess: 5–8x per sim with everything done, and 40–80x in total with 8–12 sims on the 5070 machine.
 - Loading a world takes 1–10 s, with towns slowest. Take several clips from each world.
 - A 512×256 long-range and wide pair is about 43 KB as JPEG at quality 90. That is 3 GB per hour at 20 Hz, so 20 hours is about 60 GB.
-- The Zenbook had 27 GB free. Keep no more than 4 sims on it.
+- The Zenbook had 27 GB free. Keep no more than 4 sims on it, and nothing else heavy beside them: it has 14 GB of RAM and ran out on 17 December.
 
 ## Implementation notes
 
@@ -227,7 +279,9 @@ Changes to one sim, over two 20-second drives (seeds 9101 and 9102):
 
 ## The expert today
 
-32 random two-minute drives, seeds 9000–9031, random traffic, 28 km (measured):
+1,000 whole routes on 17 December, before the sight fixes: 88.5% finished, 9.4% got stuck, 1.7% had a crash that was the expert's fault (measured).
+
+The day before, 32 random two-minute drives, seeds 9000–9031, random traffic, 28 km (measured):
 
 - 30 had no crash and did not get stuck.
 - **Seed 9018:** hit a wall at about 11 mph after a highway exit, about 1.8 m off its line. Cause not found.

@@ -103,6 +103,9 @@ class SpeedGains:
         coasting rather than touching the brake [m/s^2]
       hold_brake: brake applied to keep the car still at a stop
       hold_speed: the car counts as stopped below this speed [m/s]
+      line_speed, line_seconds: ...or has been below this one for this long, at or over the
+        line it should have stopped at: so slow a roll asks for less braking than is worth
+        touching the pedal for, and the car crept on over the line [m/s], [s]
       hold_rate: how fast the holding brake comes on [1/s]
       lead_seconds: how far ahead the planned acceleration is read, to cover
         the time the pedals and powertrain take to respond [s]
@@ -127,6 +130,8 @@ class SpeedGains:
     coast_band: float = 0.12
     hold_brake: float = 0.3
     hold_speed: float = 0.06
+    line_speed: float = 0.5
+    line_seconds: float = 1.0
     hold_rate: float = 0.5
     lead_seconds: float = 0.2
     release_seconds: float = 1.0
@@ -158,6 +163,7 @@ class SpeedController:
         self.last_request = 0.0
         self.last_speed_error = 0.0
         self.holding = False
+        self._crept = 0.0
 
     def model_for(self, car) -> PedalModel:
         if car is None:
@@ -193,7 +199,11 @@ class SpeedController:
         soon = max(2, int(round(g.release_seconds / max(fut.dt, 1e-6))))
         plan_moving = bool(fut.speed) and max(fut.speed[:soon]) > 0.05
         at_stop = telemetry.target.stop_distance < g.stop_window
-        if abs(v) < g.hold_speed and (at_stop or (not plan_moving and v_plan < 0.15)):
+        creeping = 0.0 < v < g.line_speed and telemetry.target.stop_distance < 0.05
+        self._crept = self._crept + dt if creeping else 0.0
+        if self._crept > g.line_seconds:
+            self.holding = True
+        elif abs(v) < g.hold_speed and (at_stop or (not plan_moving and v_plan < 0.15)):
             self.holding = True
         elif plan_moving and not at_stop:
             self.holding = False

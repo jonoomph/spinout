@@ -284,6 +284,9 @@ class DriveTrace:
         for strike in info.get("struck") or ():
             events.append(self._emit(env, "struck", struck={k: (v if isinstance(v, str) else _num(v))
                                                             for k, v in strike.items() if isinstance(v, (str, int, float))}))
+        for ran in info.get("violations") or ():
+            events.append(self._emit(env, "violation", violation={k: (v if isinstance(v, (str, bool)) else _num(v))
+                                                                  for k, v in ran.items()}))
         if info.get("realtime_steps_dropped"):
             events.append(self._emit(env, "hitch", dropped_steps=int(info["realtime_steps_dropped"])))
         if env.time >= self._next_sample:

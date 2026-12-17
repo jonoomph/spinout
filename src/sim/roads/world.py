@@ -322,7 +322,7 @@ def build_world(
     if buildings:
         from ..buildings import generate_network_buildings
 
-        world.buildings = generate_network_buildings(terrain, built, rng)
+        world.buildings = generate_network_buildings(terrain, built, rng, furniture)
         world.plants = _plant(terrain, built, world.buildings, world.look_seed)
     # Walls keep clear of the buildings, so they come after them.
     homes = [b.center for b in (world.buildings or {}).get("instances", [])]

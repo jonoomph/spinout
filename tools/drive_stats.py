@@ -104,6 +104,7 @@ def drive_one(seed: int, render: bool = True, longest: float = LONGEST) -> dict:
         "route_m": round(route_len, 1), "progress": None if proj is None else round(float(proj[0]) / route_len, 3),
         "struck": dict(struck), "wall_s": round(time.perf_counter() - began, 1),
         "traffic": info.get("traffic"),
+        "stops": stops_made(env), "violations": env.violations,
     }
     if ended == "crash" and getattr(env, "crash", None):
         crash = dict(env.crash)
@@ -116,6 +117,15 @@ def drive_one(seed: int, render: bool = True, longest: float = LONGEST) -> dict:
         out["last"] = list(recent)
         out["around"] = around(env)
         out["road"] = road_here(env)
+    return out
+
+
+def stops_made(env) -> dict:
+    """The stop signs and lights of the route the car has passed, and how many of each it ran."""
+    out = {}
+    for kind in ("stop_sign", "signal"):
+        passed = [p for p in env._planner.stops if p.kind == kind and p.cleared]
+        out[kind] = {"passed": len(passed), "ran": sum(1 for p in passed if p.ran)}
     return out
 
 
@@ -247,6 +257,13 @@ def summarize(results) -> str:
     lines.append("crashes by kind and fault:")
     for (k, f), v in kinds.most_common():
         lines.append(f"  {k:<10}{f:<14}{v:>5}")
+    for kind, name in (("stop_sign", "stop signs"), ("signal", "lights")):
+        made = [r["stops"][kind] for r in results if r.get("stops")]
+        lines.append(f"{name}: {sum(m['passed'] for m in made)} passed, {sum(m['ran'] for m in made)} run")
+    ran = [v for r in results for v in r.get("violations") or ()]
+    for kind, name in (("stop_sign", "stop signs"), ("red_light", "red lights")):
+        mine = [v for v in ran if v["kind"] == kind]
+        lines.append(f"{name} charged: {len(mine)} ({sum(not v['seen'] for v in mine)} never seen), cost {sum(v['penalty'] for v in mine):.0f}")
     miles = sum(r.get("distance_m", 0.0) for r in results) / 1609.344
     hours = sum(r.get("time", 0.0) for r in results) / 3600.0
     lines.append(f"{miles:.0f} miles, {hours:.1f} h driven")

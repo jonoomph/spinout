@@ -37,6 +37,7 @@ class Stop:
     state: Optional[Callable[[float], str]] = None
     junction: int = -1                          # which junction it is at
     all_way: bool = False                       # a stop sign where every road stops: take turns
+    ref: Optional[tuple] = None                 # the approach it is for, as the route's stops name it
 
 
 @dataclass
@@ -125,7 +126,8 @@ def build_paths(world, seed: int, per_start: int = 2) -> PathTable:
                 base.append(at)
                 length.append(float(s[-1]))
                 at += len(s) + 1
-                stops.append([Stop(float(item["s"]), item["kind"], item.get("state_fn"), *_junction_of(net, item))
+                stops.append([Stop(float(item["s"]), item["kind"], item.get("state_fn"), *_junction_of(net, item),
+                                   item.get("ref"))
                               for item in route.stops if item.get("kind") in ("stop_sign", "signal")])
                 margin = 25.0
                 border.append(not (margin < x[0] < width - margin and margin < z[0] < height - margin))

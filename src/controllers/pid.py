@@ -56,7 +56,7 @@ def stops_ahead(stops, s_now: float, will_stop=None):
     """
     stop, line = math.inf, math.inf
     for p in stops:
-        if p.kind not in ("stop_sign", "signal", "end"):
+        if p.kind not in ("stop_sign", "signal", "end") or not p.known:
             continue
         if p.cleared:
             # Free to go, but still standing at the line: that is where it waits for a gap.
@@ -713,14 +713,16 @@ class PIDDriveController(PIDSteeringController):
         return Path(np.column_stack([rel @ fw, -(rel @ rt)]), np.column_stack([normal @ fw, -(normal @ rt)]))
 
     def _lines(self, now: float) -> Optional[np.ndarray]:
-        """The map's stop lines that must be stopped at now (signs, lights not green), about the car."""
+        """The stop lines others must stop at now, as far as the driver can tell (see
+        ``RoadSigns.must_stop``), about the car."""
         traffic = getattr(self._env, "traffic", None)
         where = getattr(traffic, "control_lines", None)
-        if where is None or not len(where):
+        signs = getattr(self._env, "road_signs", None)
+        if where is None or not len(where) or signs is None:
             return None
         nose, forward, right, _ = mount_pose(self._env.car, "radar")
         near = np.flatnonzero(np.hypot(where[:, 0] - nose[0], where[:, 1] - nose[2]) < self.decider.gains.reach)
-        near = np.array([j for j in near if traffic.control_states[j] is None or traffic.control_states[j](now) != "green"], dtype=int)
+        near = np.array([j for j in near if signs.must_stop(traffic.control_refs[j], now)], dtype=int)
         if not near.size:
             return None
         fw = np.array([forward[0], forward[2]])

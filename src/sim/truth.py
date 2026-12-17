@@ -6,7 +6,8 @@ know too, or the model, seeing just the cameras, would learn to brake for
 nothing:
 
 - Only what is in view: inside the wide camera's field of view and not hidden
-  behind another vehicle.
+  behind another vehicle, and no further off than the weather lets it be seen
+  (:func:`sight_in`).
 - A driver's reaction time: everything is known as it was ``reaction_s`` ago,
   carried on to now at the speed it had then.  Something that steps out, or
   comes from behind a van, is reacted to that much later, as a person would.
@@ -58,6 +59,30 @@ class FairPlay:
     memory_s: float = 1.5
     reach_m: float = 160.0
     occlude: bool = True
+
+
+#: How far off things are lost in rain or mist, as a share of 1 / the fog's density (what is left
+#: of a thing is ``exp(-(density * metres) ** 2)``, see ``render.py``): 0.3 of a person, a car or a
+#: sign, which are dull; a lamp that is lit still shows with 0.06.
+DULL_FADES, LAMP_FADES = 1.1, 1.7
+
+
+def sight_in(env, reach: float, lit: bool = False) -> float:
+    """How far off the camera can make a thing out in this weather [m], ``reach`` at most.
+
+    From the weather itself, not from the renderer, so that the driver knows the same
+    with and without pictures.
+    """
+    from .render import MIST_FOG, RAIN_FOG
+
+    if getattr(env, "precipitation", "none") == "rain":
+        strength = float(clip(getattr(env, "precipitation_strength", 0.0), 0.0, 1.0))
+        density = RAIN_FOG[0] + (RAIN_FOG[1] - RAIN_FOG[0]) * strength
+    elif getattr(env, "weather", "dry") == "wet":
+        density = 1.5 * MIST_FOG             # (as thick as mist gets on any day, see ``sky.py``)
+    else:
+        return reach
+    return min(reach, (LAMP_FADES if lit else DULL_FADES) / density)
 
 
 #: The height taken for whatever does not say: well above any car's underside [m].
@@ -151,6 +176,7 @@ def boxes_of(env) -> Optional[Dict[str, np.ndarray]]:
         p.setdefault("signal", np.zeros(len(p["x"])))
         p.setdefault("height", np.full(len(p["x"]), TALL))         # (anyone, any vehicle: taller than a car's underside)
         p.setdefault("parked", np.zeros(len(p["x"])))
+        p.setdefault("top", np.full(len(p["x"]), TALL))
         p.setdefault("flies", np.zeros(len(p["x"])))
     if len(parts) == 1:
         return parts[0]
@@ -216,7 +242,7 @@ class TruthView:
         x, z = boxes["x"], boxes["z"]
         rel = np.column_stack([x - e[0], z - e[1]])
         dist = np.hypot(rel[:, 0], rel[:, 1])
-        near = np.flatnonzero(dist < f.reach_m)
+        near = np.flatnonzero(dist < sight_in(env, f.reach_m))
         if near.size:
             cos = (rel[near] @ fw) / np.maximum(dist[near], 1e-6)
             # Anything touching the car is known whatever the angle.
@@ -336,4 +362,4 @@ class TruthView:
                      parked=a[:, 13] if a.shape[1] > 13 else None, flies=a[:, 14] if a.shape[1] > 14 else None)
 
 
-__all__ = ["ANIMAL", "FairPlay", "Known", "ROAD_USERS", "THING", "TruthView", "boxes_of"]
+__all__ = ["ANIMAL", "FairPlay", "Known", "ROAD_USERS", "THING", "TruthView", "boxes_of", "sight_in"]

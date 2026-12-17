@@ -269,6 +269,7 @@ class Environment:
         self.plan: Dict = {}
         self.termination_reason: Optional[str] = None
         self._planner = PlannerPreviewer()
+        self.road_signs = None          # what the driver has seen of the stop signs and lights (see sightline.py)
         self._telemetry = TelemetrySnapshot()
         self._prev_velocity = np.zeros(3, dtype=float)
         self._controller: Optional[BaseController] = None
@@ -695,6 +696,11 @@ class Environment:
         self.termination_reason = None
         self._realtime_anchor = None
         self._setup_traffic()
+        self.road_signs = None
+        if getattr(self, "world", None) is not None:
+            from .sightline import RoadSigns
+
+            self.road_signs = RoadSigns(self)
 
     def _setup_traffic(self) -> None:
         """Other road users, and everything the car can crash into.
@@ -708,8 +714,12 @@ class Environment:
         from .traffic import Traffic, traffic_config
         from .traffic.collide import CRASH_PENALTIES, Obstacles
 
+        from .rules import StopJudge
+
         self.crash = None
         self.struck: List[dict] = []                     # what lying in the road has been hit, and its cost
+        self.violations: List[dict] = []                 # stop signs and red lights run, and what each cost (see rules.py)
+        self._stop_judge = StopJudge()
         self.traffic = None
         self.props = None
         self.wildlife = None
@@ -1015,6 +1025,18 @@ class Environment:
             out.append(strike)
             self.hud_note(f"Hit a {item.kind}", f"+{strike['penalty']:.0f}")
         return out
+
+    def _judge_stops(self, speed: float) -> List[dict]:
+        """Stop signs and red lights the car has just gone through: each costs once, seen or not, and
+        the drive goes on."""
+        where, judge = self._planner._last_projection, self.__dict__.get("_stop_judge")
+        if where is None or judge is None or not self._planner.stops:
+            return []
+        ran = judge.step(self._planner.stops, float(where[0]), float(where[1]), speed, self.time)
+        for one in ran:
+            self.violations.append(one)
+            self.hud_note("Ran a red light" if one["kind"] == "red_light" else "Ran a stop sign", f"+{one['penalty']:.0f}")
+        return ran
 
     def _wheel_points(self) -> np.ndarray:
         """Where each wheel meets the road, ``(x, z)``."""
@@ -1592,11 +1614,11 @@ class Environment:
         setback = float(self._planner.config.stop_setback_m)
         bars = []
         for stop in self._planner.stops:
-            if stop.cleared or stop.kind == "end":
+            if stop.cleared or stop.kind == "end" or not stop.known:
                 continue
             kind = "stop"
             if stop.kind == "signal" and stop.state_fn is not None:
-                kind = stop.state_fn(self.time)
+                kind = stop.shows(self.time)
                 if kind == "green":
                     continue
             bars.append((stop.s + setback, kind))
@@ -2444,7 +2466,8 @@ class Environment:
         rows: List[Tuple[str, str]] = []
         penalties = float(self.crash["penalty"]) if getattr(self, "crash", None) else 0.0
         struck = getattr(self, "struck", None) or []
-        penalties += sum(float(s["penalty"]) for s in struck)
+        ran = getattr(self, "violations", None) or []
+        penalties += sum(float(s["penalty"]) for s in struck + ran)
         rows.append(("Score (cost, lower is better)", f"{self.episode_cost:,.0f}"))
         rows.append(("  time", f"{self.episode_cost - penalties:,.0f}"))
         rows.append(("  penalties", f"{penalties:,.0f}"))
@@ -2464,11 +2487,14 @@ class Environment:
         stops = getattr(stops, "stops", []) or []
         signs = [p for p in stops if p.kind == "stop_sign" and p.cleared]
         if signs:
-            ran = sum(1 for p in signs if p.ran)
-            rows.append(("Stop signs", f"{len(signs) - ran} stopped, {ran} run"))
+            missed = [v for v in ran if v["kind"] == "stop_sign"]
+            cost = f" ({sum(v['penalty'] for v in missed):,.0f})" if missed else ""
+            rows.append(("Stop signs", f"{max(len(signs) - len(missed), 0)} stopped, {len(missed)} run{cost}"))
         lights = [p for p in stops if p.kind == "signal" and p.cleared]
         if lights:
-            rows.append(("Red lights run", f"{sum(1 for p in lights if p.ran)} of {len(lights)}"))
+            missed = [v for v in ran if v["kind"] == "red_light"]
+            cost = f" ({sum(v['penalty'] for v in missed):,.0f})" if missed else ""
+            rows.append(("Red lights run", f"{len(missed)} of {len(lights)}{cost}"))
         if struck:
             rows.append(("Junk hit", f"{len(struck)} ({sum(float(s['penalty']) for s in struck):,.0f})"))
         crash = getattr(self, "crash", None)
@@ -2792,6 +2818,8 @@ class Environment:
             and manual_cmd.throttle <= 0.02
             and manual_cmd.brake <= 0.02
         )
+        if self.road_signs is not None:
+            self.road_signs.look(self._planner.stops, self.time)
         self._planner.update_speed_plan(
             self.car.body.pos,
             state_now.v_ego,
@@ -2898,7 +2926,8 @@ class Environment:
         self.top_speed = max(self.top_speed, speed_now)
         hit = self._step_traffic()
         struck = self._strike_debris() + self._strike_holes() + self._strike_animals()
-        for strike in struck:
+        ran = self._judge_stops(speed_now)
+        for strike in struck + ran:
             step_cost += strike["penalty"]
         if speed_now >= 0.3 or self.__dict__.get("_moving_at", math.inf) > self.time:
             self._moving_at = self.time               # (the last time the car was moving)
@@ -2956,6 +2985,8 @@ class Environment:
             info["crash"] = dict(self.crash)
         if struck:
             info["struck"] = struck
+        if ran:
+            info["violations"] = ran
         if self.traffic is not None:
             info["traffic"] = self.traffic.summary()
         if getattr(self, "wildlife", None) is not None:

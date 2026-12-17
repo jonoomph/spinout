@@ -165,3 +165,39 @@ def test_pulling_away_downhill_lets_go_of_the_brake():
     for _ in range(40):
         _, brake = speed.step(telemetry, car, 0.1)
     assert speed.last_request > 0.0 and brake == 0.0
+
+
+def test_a_car_rolling_slowly_over_its_line_is_braked_to_a_stand():
+    """So slow a roll asked for less braking than was worth touching the pedal for: cars crept
+    two metres over the line at red lights."""
+    from types import SimpleNamespace
+
+    from src.controllers.longitudinal import SpeedController
+    from src.sim.control_api import FuturePreview, PlannerTarget, TelemetrySnapshot, VehicleState
+
+    still = FuturePreview(speed=(0.0,) * 12, long_accel=(0.0,) * 12, dt=0.1)
+    telemetry = TelemetrySnapshot(state=VehicleState(v_ego=0.15, pitch=0.0),
+                                  target=PlannerTarget(speed=0.0, long_accel=0.0, stop_distance=0.0), future=still)
+    speed, brake = SpeedController(), 0.0
+    for _ in range(20):
+        _, brake = speed.step(telemetry, SimpleNamespace(), 0.1)
+    assert speed.holding and brake == speed.gains.hold_brake
+
+
+def test_a_yellow_is_carried_on_through_only_if_the_line_is_reached_in_time():
+    """A car too near for a gentle stop, but slowing for a turn, reached the line at red."""
+    from src.sim.speed_plan import SpeedPlanner, StopPoint
+
+    def stops(cap_at_line, ahead, v):
+        light = StopPoint(100.0, kind="signal", state_fn=lambda t: "yellow" if t > 0.05 else "green")
+        planner = SpeedPlanner()
+        s = np.arange(0.0, 301.0, 1.0)
+        planner.set_route(s, np.where(s < 95.0, 20.0, cap_at_line), [light])
+        planner.update(100.0 - ahead, v, 0.0, 0.0, following=False)          # green: the plan is to drive on
+        planner.update(100.0 - ahead, v, 0.0, 0.1, following=True)
+        return light.stopping
+
+    assert not stops(20.0, 33.0, 14.0)       # 2.4 s away, and 3 m/s^2 to stop: on through
+    assert stops(5.0, 33.0, 14.0)            # the same, but slowing to 5 m/s for a turn: it stops
+    assert not stops(5.0, 15.0, 14.0)        # 6.5 m/s^2: too near to stop, whatever the light will do
+    assert stops(20.0, 60.0, 14.0)           # far enough to stop gently

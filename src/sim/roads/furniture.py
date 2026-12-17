@@ -57,6 +57,8 @@ class Sign:
     size: Tuple[float, float]
     # Hung over the road from a gantry: nothing stands under it, and it reads from further off.
     overhead: bool = False
+    # The approach a stop sign is for, as the route's stops name it: ``("junction", id, edge, direction)``.
+    ref: Optional[tuple] = None
 
     @property
     def texture_key(self) -> Tuple[str, int, Optional[str]]:
@@ -72,6 +74,8 @@ class SignalHead:
     spec: signals.SignalHeadSpec
     lamps: List[dict]
     position: Tuple[float, float, float]
+    # The approach it is for, as the route's stops name it: ``("junction", id, edge, direction)``.
+    ref: Optional[tuple] = None
 
 
 @dataclass
@@ -417,7 +421,8 @@ class _Placer:
         return direction * self.convention.side_sign * (b.edge.spec.half_width + extra)
 
     def sign(self, b: BuiltEdge, s: float, direction: int, kind: str, seed: int,
-             text: Optional[str] = None, offset: Optional[float] = None, stack: float = 0.0) -> None:
+             text: Optional[str] = None, offset: Optional[float] = None, stack: float = 0.0,
+             ref: Optional[tuple] = None) -> None:
         """A sign beside ``b`` at station ``s`` facing traffic going ``direction``."""
         edge = b.edge
         s = float(np.clip(s, 0.0, edge.length))
@@ -439,10 +444,12 @@ class _Placer:
             return
         travel = edge.direction_at(s) * direction
         place = "town" if self.net.template == "town" else edge.spec.road_class
-        self.sign_at(xz, travel, kind, seed, text, level=b.height_at(s), stack=stack, lean=LEAN_DEG.get(place, 1.5))
+        self.sign_at(xz, travel, kind, seed, text, level=b.height_at(s), stack=stack, lean=LEAN_DEG.get(place, 1.5),
+                     ref=ref)
 
     def sign_at(self, xz, travel, kind: str, seed: int, text: Optional[str] = None,
-                level: Optional[float] = None, stack: float = 0.0, lean: float = 0.0) -> None:
+                level: Optional[float] = None, stack: float = 0.0, lean: float = 0.0,
+                ref: Optional[tuple] = None) -> None:
         """A sign on a post at ``xz``, facing traffic going ``travel``.
 
         ``lean`` is how far from upright posts here usually stand, in degrees.
@@ -467,7 +474,7 @@ class _Placer:
             [*a, 0.0, 1.0, *b_, 1.0, 1.0, *c, 0.0, 0.0, *b_, 1.0, 1.0, *d, 1.0, 0.0, *c, 0.0, 0.0],
             dtype="f4",
         )
-        self.signs.append(Sign(kind, int(seed), text, tuple(centre), verts, (width, height)))
+        self.signs.append(Sign(kind, int(seed), text, tuple(centre), verts, (width, height), ref=ref))
         if stack == 0.0:
             # The post stands just behind the face.
             back = np.array([travel[0], 0.0, travel[1]]) * 0.03
@@ -533,7 +540,8 @@ def _signal_heads(placer: _Placer, furniture: Furniture, junction, static: List[
             span_to = (float(other[0]), placer.ground(other[0], other[1], level + 1.0), float(other[1]))
             furniture.poles.append(span_to)
         static.append(np.asarray(signals.build_signal_mount(spec, base, [origin3], span_to=span_to), dtype="f4"))
-        furniture.heads.append(SignalHead(junction.id, approach.group, spec, head["lamps"], origin3))
+        furniture.heads.append(SignalHead(junction.id, approach.group, spec, head["lamps"], origin3,
+                                          ref=("junction", junction.id, approach.edge, approach.direction)))
 
 
 def place_furniture(terrain, built: BuiltNetwork, convention: Convention = US) -> Furniture:
@@ -574,7 +582,8 @@ def place_furniture(terrain, built: BuiltNetwork, convention: Convention = US) -
             d = approach.direction
             if approach.control == "stop_sign":
                 kind = "stop_all_way" if junction.control == "all_way" else "stop"
-                placer.sign(b, approach.line_s - d * 0.5, d, kind, seed + 11 * k)
+                placer.sign(b, approach.line_s - d * 0.5, d, kind, seed + 11 * k,
+                            ref=("junction", junction.id, approach.edge, approach.direction))
             ahead = approach.line_s - d * WARNING_LEAD
             long_enough = 0.0 < ahead < b.edge.length and b.edge.spec.road_class != "street"
             if long_enough and approach.control == "stop_sign":
