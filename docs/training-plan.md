@@ -1,8 +1,8 @@
 # Driving model: training plan and notes
 
-Planning notes from 16 December 2026, revised on 17 December. There is no trainer and no training data yet. Each number is marked as one of:
+Planning notes from 16 December 2026, revised twice on 17 December, the second time around one live training loop. There is no trainer yet. Each number is marked as one of:
 
-- **measured**: run on the Zenbook (Ryzen 7 8840HS, Radeon 780M) that day
+- **measured**: run on the Zenbook (Ryzen 7 8840HS, Radeon 780M) on one of those days
 - **published**: from comma's or LEAD's own pages, linked at the end
 - **guess**: a starting point to test
 
@@ -18,37 +18,69 @@ Train a small vision model in the simulator that can take over from the built-in
 
 ## The plan
 
-Copy the expert first. Think about RL only once that levels off.
+One live loop. The sims drive while the model trains, and old moments are thrown away. There is no big recorded dataset. The sim can save any moment, try something, see how it ends and go back, and the loop is built on that.
 
-1. **See.** Train the vision part on random snapshots: put the car anywhere, at any angle, take the pictures, and label lanes, road edges, road users, signs and lights. No driving. Snapshots have no motion, so speed and timing come from step 2.
-2. **Drive with an instructor.** The model drives in many sims at once. The expert labels every moment and takes over when it must (DAgger). The expert does most of the driving at first. Recent drives sit in a rolling buffer.
-3. **Redo the mistakes.** When a drive goes wrong, the model's or the expert's, go back 5–10 s, try about 10 other moves, and train on the best. This is how the model can beat the expert. A move counts only if it still works when the things the cameras could not see are changed.
+1. **Place** the car somewhere: on its line, or off it, turned, too fast or too slow. The expert drives the first 2 s or so, so the model has some history to look at.
+2. **The model drives.** About once a second: save, let the expert drive 5 s from there, rewind. What the expert did is the label, and it is right wherever the model has got itself. (This is DAgger.) Early on the expert does most of the driving.
+3. **Branch** where the model and the expert disagree: try about 5 choices from the same moment, let the expert finish each, and score them all.
+4. **After a failure,** go back to the last moment from which the expert could still save it, and practise from just before. If the expert cannot save it from 8 s before either, it is the expert's fault or the world's: put it on the bug list and do not train on it.
+5. **Train** from the rolling buffer, send the new model to the sims, and repeat.
 
-RL from pictures, from scratch, is ruled out: the Zenbook makes about 6 million moments a day, far too few. If step 3 levels off, try RL on the sim's true state with no pictures, then have the vision model copy that driver.
+Snapshots (the car put anywhere, pictures taken, nothing driven) can give the vision part a start. They are optional, and tested like every other part.
 
-### First experiment: which way of teaching is best
+RL from pictures, from scratch, is ruled out: the Zenbook makes about 6 million moments a day, far too few. The branch scores already tell the model what each choice leads to, which is much of what RL would have to find out by trying. RL stays the last resort.
 
-The same small model, the same training time, empty roads:
+### Placing the car
 
-| | Method |
+- Off its line, at an angle, and at the wrong speed, with the road's real traffic and weather around it.
+- Smaller angles and offsets at higher speed, and only where there is free space. A car put against a wall or pointed at the verge at 60 mph teaches nothing.
+- Keep a placement only if the expert gets out of it.
+
+Tested on 100 placements, up to 3 m off, 15° turned and at 70–120% speed, on country, town and interchange roads, 8 s each (measured): 62 were back on the line, 14 crashed, and 24 were still off it. At two spots, which hold 17 of those 24, the untouched car was off its line too.
+
+### Branching
+
+Someone walks out 45 m ahead of a car doing 13 m/s. Each choice is held for 2 s, then the expert takes over, 8 s in all. Costs are penalties plus seconds lost (measured):
+
+| Distance to them | Brake hard | Brake | Coast | Hold speed | Speed up |
+|---|---|---|---|---|---|
+| 57 m | 5.8 | 5.1 | 4.1 | 4.1 | 1000 |
+| 50 m | 6.0 | 5.2 | 4.6 | 4.6 | 1000 |
+| 44 m | 6.1 | 5.5 | 5.1 | 1000 | 1000 |
+| 37 m | 6.3 | 5.8 | 1000 | 1000 | 1000 |
+
+So branches say which moments matter, by how much, and when it is too late. Two rules:
+
+- **Learn the cost of every choice; do not copy the winner.** Someone at the kerb looks the same whether or not they are about to step out. Copying the winner teaches hindsight. Costs average out over many such moments to the right amount of caution, with no need to work out what the cameras could not see.
+- **Do not let failures fill the buffer.** Moments picked because they ended badly make people seem to step out more often than they do, and the model will brake for nothing. Pick moments by what could be seen at the time, count replayed failures for less, and mix in lookalikes where nothing happens.
+
+Start with speed choices only: brake hard, brake, coast, hold, speed up. Add moving left and right later. The costs are a little hopeful, because the expert finishes each branch, not the model.
+
+### What each part is worth
+
+Build the loop once and switch parts off: same small model, same training time, same unseen routes. This replaces the earlier comparison of three ways of teaching.
+
+| Run | Where it is tested |
 |---|---|
-| **A** | Recorded expert drives only |
-| **B** | Recorded drives, then DAgger |
-| **C** | Snapshots, then driving with the instructor |
-
-Whichever finishes the most unseen routes becomes the plan. Keep a small fixed set of recorded drives either way, for comparing model designs fairly.
+| Expert drives only, nothing else | Empty roads |
+| Full loop without branching | Empty roads |
+| The same, without placement | Empty roads |
+| The same, with snapshots first | Empty roads |
+| Full loop, with and without branching | Traffic |
 
 ### Steps and pass marks
 
 The pass marks are guesses.
 
-1. Fix what the expert knows and what is recorded (see [Before recording](#before-recording)).
-2. Build the sim runner, the trainer and the leaderboard. Time an untrained model on the comma 3X.
-3. Memorize 10 drives and drive them again. This proves the whole loop.
-4. Empty roads: finish at least 95% as many unseen routes as the expert. The 4-hour training target is for this step, not for full driving.
-5. Add turns, stop signs and lights, to the same mark.
-6. Add traffic, people and weather.
-7. Move past copying when two rounds of correction in a row bring no real gain and the model is within about 3 points of the expert on 1,000 unseen seeds.
+1. A branch score that can be trusted (see [Before training](#before-training)).
+2. Rewind and placement as proper parts of the sim, with tests.
+3. Fix the rest of what the expert should not know.
+4. Build the loop, a small model and the leaderboard. Time an untrained model on the comma 3X.
+5. Memorize 10 drives and drive them again. This proves the whole loop.
+6. Empty roads, with placement and no branching: finish at least 95% as many unseen routes as the expert. The 4-hour training target is for this step, not for full driving.
+7. Add turns, stop signs and lights, to the same mark.
+8. Add traffic, people and weather, and turn branching on.
+9. Consider RL only when two rounds in a row bring no real gain and the model is within about 3 points of the expert on 1,000 unseen seeds.
 
 ## Decisions
 
@@ -56,7 +88,9 @@ Agreed with Jonathan:
 
 - Train on the 5070, test on the Zenbook, and deploy to the comma 3X.
 - Copy the expert first; RL, if ever, after that.
-- Compare the three ways of teaching above before settling on one.
+- Train live: no large set of drives saved up front.
+- Place the car anywhere and let the expert bring it back to its line.
+- One loop with parts that switch off, in place of the A/B/C comparison.
 - The expert may act only on what the windscreen camera could see.
 - Running a stop sign or a red light costs, whether or not it could be seen.
 
@@ -69,26 +103,30 @@ Working choices, to change if the tests say so:
 | Rate | 10 a second |
 | Memory | The last 2 s at 10 Hz, and about 14 s before that at 1 Hz. Taking turns at an all-way stop can take the expert 13 s. |
 | Inputs | Pictures, speed, the route's next turn and its distance, blind spots, the speed limit |
-| Outputs | Steering and acceleration drive the car. Path, lanes, road users, signs and lights are extra training signals. |
+| Outputs | Steering and acceleration drive the car. Once branching is on, the cost of each speed choice as well. Path, lanes, road users, signs and lights are extra training signals. |
 | openpilot's format | Keep its output conventions, drop its input format: our inputs need a fork anyway. |
-| First data | No overtaking and no snow. Add both later. |
+| First drives | No overtaking and no snow. Add both later. |
 
-Open: the CPU, RAM and disk of the 5070 machine.
+Open: the CPU, RAM and disk of the 5070 machine. The sims are likely to be the limit, so the number of cores may matter more than the GPU.
 
-## Before recording
+## Before training
 
 - [x] **Stop signs and lights** count only once the windscreen camera could see them (`src/sim/sightline.py`): in the picture, facing the car, near enough for the weather, not behind hills, buildings, trees or vehicles, and half a second late. Other roads' lights are worked out from the car's own.
 - [x] **Rain and fog** shorten how far off anything is known (`truth.sight_in`), by the same sum the pictures are drawn with (`sky.fog_density`). Checked against the long-range pictures.
 - [x] **Running a stop sign or a red light** costs up to 120 or 200 (`src/sim/rules.py`), by what it really showed.
 - [x] **Night:** people, cyclists, animals and things in the road are known only within the headlights, about 38 m (measured: plain at 35 m, all but gone at 45 m). Vehicles are known by their lamps. The expert drives no faster than it can stop in what it sees, about 34 mph, except on highways posted above 55 mph.
+- [ ] **The branch score.** The sim's own cost cannot rank branches: it counts time and penalties, so standing still costs no more than driving. With lost progress added, speeding up still came out best in scenes with no crash (measured). It needs lost progress, near misses, nothing to gain above the planned speed, and harsh braking.
+- [ ] **Rewind** as a part of the sim, with a test that a replay matches exactly (see [Implementation notes](#implementation-notes)).
+- [ ] **Placement** with a free-space check, and limits that tighten with speed.
 - [ ] **Beside the car:** someone who leaves the side of the 120° view is forgotten after 1.5 s. Seed 596: the car turned left across a cyclist riding 7 m to its left.
 - [ ] **Buildings and hills** do not hide road users from the expert yet; only vehicles do.
 - [ ] **The route input** (`Device.route_intent`) also gives the expert's own decision to overtake, which nobody can supply when the model drives.
 - [ ] **Overtaking** reads the route's coming stops, seen or not.
 - [ ] **Grip** on snow and ice is read off the ground ahead, seen or not.
-- [ ] **Labels not recorded yet:** the expert's steering and acceleration, light colours as seen, road users, the speed limit.
-- [ ] **Picture size:** the recorder's 0.25 scale gives a 662 px focal length at long range. Use about 0.35 for long range and 0.45 for wide. That is roughly 5 GB an hour (estimate).
-- [ ] **Pushes:** nudge the car off its line while recording, and leave the push itself out of the labels.
+- [ ] **Labels missing from `Device.read`:** the expert's steering and acceleration, light colours as seen, road users, the speed limit.
+- [ ] **Picture size:** the 0.25 scale in `tools/record_drive.py` gives a 662 px focal length at long range. Draw the pictures at the model's own size and focal length instead.
+
+Once training runs, list the moments the model fits worst. If it cannot learn a moment, the expert may be using something the cameras cannot show.
 
 ## Options
 
@@ -141,60 +179,62 @@ The fisheye rows assume pixels spread evenly by angle.
 
 ## Training
 
-| Stage | Method | Batch (guess, test on the 5070) |
-|---|---|---|
-| 1. See and drive | Copy the expert, whole model | 64 moments |
-| 2. Timing | Copy the expert, vision frozen, features saved | 256 two-second clips |
-| 3. Recovery | Model drives, expert corrects (DAgger) | Same, half new and half from the starting block |
-| 4. Beat the expert | RL, as a small correction on the trained model | Set later |
+The vision part runs once on each new picture, and its features are kept with the moment. The memory and driving parts train on those, and the vision part trains on single moments at a slower pace. Features go stale as the vision part changes, so they are worked out again when it does.
 
-- **Optimizer:** LEAD's defaults (read from its code): AdamW, learning rate 3e-4, weight decay 0.01, cosine schedule, batch 64, 31 epochs, bfloat16.
-- **Shifted cameras:** LEAD uses a sideways and turned view for half its samples. Draw the car slightly off line with the correct path back, so recovery starts in stage 1.
+| Trains on | Batch (guess, test on the 5070) |
+|---|---|
+| Single moments, whole model | 64 |
+| Two-second clips, saved features | 256 |
+
+- **Optimizer:** LEAD's defaults (read from its code): AdamW, learning rate 3e-4, weight decay 0.01, batch 64, bfloat16. Its cosine schedule over 31 epochs assumes a fixed dataset, so start with a constant rate here.
 - **Vary** camera noise, blur, exposure, mounting angle and steering delay.
-- **Path labels in stage 3:** steering and acceleration labels can come from the expert watching. The path label is where the car really went, so it is only right where the expert was driving. Use the frames from the moment it takes over.
+- **Path and driving labels** come from what the expert really did: in its 5 s from a saved moment, or while it had the car. Moments in between have labels for lanes, road users, signs and lights only. They are 0.1 s apart and nearly the same, so one driving label a second loses little.
+- A 5 s run labels 5 s of path. Leave the rest of the 10 s path out of the loss.
 
 ### Loss
 
 | Part | Weight (guess) |
 |---|---|
-| Path over the next 10 s | 1.0 |
+| Path, as far as the label reaches (10 s at most) | 1.0 |
 | Steering and acceleration, both in m/s² | 1.0 |
 | Lanes, edges, road users and lights together | 0.5, lowered later |
+| Cost of each choice, at branched moments | Set when branching is added |
 | Jerk | Very small, so it never discourages an emergency stop |
 
+- For branches, the model gives each choice a share, and the loss is the sum of share times cost. Cap the costs without changing their order: people, property, animals, junk.
 - Use Laplace negative log likelihood for distances and accelerations: `abs(y - mu) / b + log(b)`, where the model predicts both `mu` and `b`. Leave out labels that are NaN.
 - Steering in m/s² is `curvature * max(2.5, speed)**2`, the scaling `src/openpilot_bridge/worker.py` undoes.
 - Predict one path. The openpilot checkout reads one (`parse_mdn('plan', in_N=0, out_N=0)`), though comma's 2025 paper used five.
 
 ### RL
 
-- Reward: the leaderboard score, so progress and comfort minus penalties for people, property, animals and junk, in that order.
+- Last resort. Reward: the branch score, so progress and comfort minus penalties for people, property, animals and junk, in that order.
 - comma's design (published): a TD3 variant, vision frozen, with a small bounded correction added to the trained policy. It used 50,000 one-minute segments for Scarab.
 - One pass over that much driving takes about a day at 40x real time, and over a week at 4x.
 
-## Clips
+## What is kept
 
-Save whole drives and tag the interesting moments. Pick clips at training time, so the mix can change without driving again.
+| Kept | Where | Size |
+|---|---|---|
+| Rolling buffer: the last few hours of driving | RAM | About 1.5 GB an hour at 10 Hz, for a 512×256 pair as JPEG |
+| Saved moments for rewinding: the last 10–15 s of each drive | Each sim's RAM | 8–23 MB each for what moves (measured) |
+| Failures: seed, time and the commands given | Disk | Kilobytes |
+| Models | Disk | Tens of MB each |
+| A small fixed set of drives, for comparing model designs | Disk | A few GB |
 
-| Use | Length |
-|---|---|
-| Starting block | 20 s clips from 1–2 minute drives: about 8 s before an event, 12 s after |
-| Expert takeovers | From about 5 s before the mistake until settled, often 15–20 s |
-| RL | 10–20 s from just before a hazard, plus some 60 s drives |
-| Leaderboard | Whole routes, natural mix, never cropped |
-
-Starting mix (guess): 50% events, 25% things that look like hazards but are not, 25% ordinary driving. If the model brakes for nothing, use more of the last two. If it reacts late, use more events.
-
-The path label reaches 10 s ahead, so keep recording the car's position for 10 s after the last picture of each clip.
+- **Why a buffer at all:** the GPU should learn faster than the sims drive (guess), so each moment is used several times. Training on moments in the order they come would also be training on near copies.
+- **Mix** (guess): 50% events, 25% things that look like hazards but are not, 25% ordinary driving. If the model brakes for nothing, use more of the last two. If it reacts late, use more events.
+- **Practice after a failure** starts about 5 s before the mistake and runs until things are settled, often 15–20 s.
+- **The leaderboard** drives whole routes, natural mix, never cropped.
 
 ## Running it in parallel
 
-Use the SSD as the link, so either side can crash and restart:
-
-- **Sims** write each finished drive to a folder, and pick up the newest ONNX file at the start of a drive.
-- **Trainer** reads that folder, mixes half new and half starting block, and saves an ONNX file about every 10 minutes.
+- **Sims**, one process each, drive, label and branch, and send finished moments to the trainer. They pick up the newest ONNX file at the start of a drive.
+- **Trainer** keeps the buffer, trains all the time, and writes an ONNX file about every 10 minutes.
+- **Either side can restart.** A lost buffer fills again by driving.
 - **Quick test** on fixed seeds about every 30 minutes. Keep the best model, not the latest.
-- **Choose new drives** like the ones the model just failed.
+- **Choose new drives** like the ones the model just failed, within the rule above on failures.
+- **Balance the cores:** start with about half the sim time on driving and half on expert labels and branches (guess).
 
 ## Leaderboard
 
@@ -218,7 +258,9 @@ Measured again on 17 December, after the sim was made faster:
 
 - 4 sims recording both cameras at 10 Hz: **7.4x** real time in total, 74 moments a second.
 - Snapshots: one sim puts the car in random places and takes about **80 picture pairs a second**.
-- Branching: a running drive can be split (`os.fork`) into copies that each play out another future. 5 s of future takes about 0.8 s, without pictures, and on both seeds tried the copies matched the original exactly.
+- Rewinding in the same process, pictures still working: saving what moves takes 3–17 ms and going back 1–4 ms. A save that also covers the world and the renderer takes 0.16 s and 131 MB in a town.
+- Replays matched exactly, pictures included, on one country and one town seed (the town only with the fuller save).
+- 8 s of future without pictures takes about 0.65–0.85 s in a small test world, 0.8 s on country roads and 1.8 s in towns and interchanges. So 5 choices at one moment cost about 4–9 s of one core.
 
 Measured on 16 December, before that. All on the Zenbook, with both cameras:
 
@@ -244,19 +286,24 @@ Changes to one sim, over two 20-second drives (seeds 9101 and 9102):
 - The rest is plain Python. The largest parts are `_update_wheel` (physics), `preview` (planner, run twice a step), traffic, wildlife, and road height lookups. These are the ones to compile.
 - `dt` 0.05 with 10 substeps changes the physics step from 3.3 ms to 5 ms. Run the physics and controller tests and compare a few hundred drives before adopting it.
 - Guess: 5–8x per sim with everything done, and 40–80x in total with 8–12 sims on the 5070 machine.
-- Loading a world takes 1–10 s, with towns slowest. Take several clips from each world.
-- A 512×256 long-range and wide pair is about 43 KB as JPEG at quality 90. That is 3 GB per hour at 20 Hz, so 20 hours is about 60 GB.
+- Loading a world takes 1–10 s, with towns slowest. Take many placements from each world.
+- A 512×256 long-range and wide pair is about 43 KB as JPEG at quality 90.
 - The Zenbook had 27 GB free. Keep no more than 4 sims on it, and nothing else heavy beside them: it has 14 GB of RAM and ran out on 17 December.
 
 ## Implementation notes
 
 **Simulator**
 
+- **Rewind:** walk everything reachable from the `Environment` and its controller, copy each array, list, dict, attribute and random generator, and write the copies back into the same objects. Nothing is pickled, and the GPU objects are left alone.
+- Skipping `world`, `terrain` and `render_ctx` makes the save small, but the town then did not replay exactly. These also change and have to be saved: `BuiltEdge._last` (where the last road lookup was), and the camera, shadow, headlight, puddle and cloud values in `RenderContext` and `SunShadows`. A few arrays in there change too; find them by comparing before and after a drive.
+- `os.fork` also splits a drive, but a forked copy cannot safely use the GPU, so it gives no pictures.
+- **Placing the car:** set `body.pos`, `body.rot`, `body.vel` and each wheel's `ang_vel`, then call the controller's `reset()` and `planner.plan_merge()`.
+- **The expert cannot simply watch.** While it is not driving, the planner draws its line again from under the car at every step and `PIDDriveController.step` is not called. Save, let it drive, and rewind instead.
 - Set `env.skip_render = True` to stop drawing the window while still taking camera pictures. On four test scenes the pictures differed by at most 1.3 levels out of 255 on average.
 - Set `realtime: False`, or the sim is held to the clock.
 - Get a GPU context as the game does: `SDL_VIDEODRIVER=offscreen`, then a hidden pygame OpenGL window. A standalone `moderngl` context fell back to slow software drawing (llvmpipe) most times. Check `env.render_ctx.ctx.info["GL_RENDERER"]` in each worker.
 - Start each worker as a new process (`spawn`), with `OMP_NUM_THREADS=1`.
-- `tools/record_drive.py` already writes pictures and labels, and `DriveLog` fills in the path afterwards.
+- `tools/record_drive.py` writes pictures and labels for the small fixed set, and `DriveLog` fills in the path afterwards.
 - `Device.route_intent()` and `frame.blindspot` already provide the route and blind-spot inputs.
 
 **openpilot**
@@ -289,7 +336,7 @@ The day before, 32 random two-minute drives, seeds 9000–9031, random traffic, 
 - **Seed 9007:** moved out about 1.5 m, stopped at 29 m to give way, and never set off again.
 - Two failures in 32 is about 6%, but the true rate could be anywhere from 2% to 20%.
 
-Remove crashes and stuck drives from the training data.
+Do not train on the expert's crashes and stuck drives. Put them on its bug list.
 
 openpilot 1.0 so far, too few drives to judge by (seed 2, 16 December):
 
@@ -299,6 +346,7 @@ openpilot 1.0 so far, too few drives to judge by (seed 2, 16 December):
 
 ## What others found
 
+- **Scoring choices by letting the expert finish** is a known method, AggreVaTe (Ross and Bagnell, 2014). It builds on DAgger.
 - **Copying alone drifts.** A copy-only comma model passed 5 of 24 lane-centring tests, against 24 of 24 after training in a simulator.
 - **An expert that knows too much hurts.** LEAD raised its score on CARLA's Longest6 test from 22.5 to 34.1 by limiting the expert to what the model could see.
 - **73 hours** of driving was enough for LEAD's final model, trained on four L40S cards for about a week.
