@@ -920,7 +920,12 @@ class Decider:
             braking = self._travel(v, want, stop_ahead, brake=g.sure_brake * g.max_brake)
             room = self._room(sc, clash, first)
             here = float(self._laid(s, sc.ego[:1])[0])
-            target = self._way_round(sc, braking, here, side, s, v, kerb, room, swerve=True)
+            # (Only junk in the way: swerved round if that misses it and keeps the car on the
+            # road; otherwise braked for in a straight line and struck.  It is the least of
+            # what can be hit, and a swerve that fails is worse than the junk.)
+            whom = np.flatnonzero(clash)
+            junk_only = bool(whom.size) and bool(np.all(sc.fixed[whom]))
+            target = self._way_round(sc, braking, here, side, s, v, kerb, room, swerve=True, must_fit=junk_only)
             if target is not None:
                 self._aim(sc, clash, s, v, target, here, room, swerve=True, side=side)
         if not settled and not urgent:
@@ -1052,7 +1057,7 @@ class Decider:
     def _way_round(self, sc: _Scene, ego: np.ndarray, here: float, side: float, s: float, v: float, kerb,
                    room: float, swerve: bool = False, most: bool = False,
                    within: Optional[float] = None, cross_most: Optional[float] = None,
-                   squeeze: bool = False) -> Optional[float]:
+                   squeeze: bool = False, must_fit: bool = False) -> Optional[float]:
         """Where to put the line to clear everything, or None if nowhere does.
 
         ``cross_most`` lets it go that far towards the middle (round something filling the lane).
@@ -1062,7 +1067,9 @@ class Decider:
 
         The least far over that fits; towards the middle costs a little more, and the other
         side from before more still.  A swerve takes open road if there is any, and failing
-        that what does least harm: people before property before junk.
+        that what does least harm: people before property before junk.  ``must_fit``: a swerve
+        only to a place on the road that clears everything (for junk: it is not worth leaving
+        the road for, nor a swerve that strikes it all the same).
         """
         g = self.gains
         own, cross = (g.swerve_reach, g.swerve_reach) if swerve else (g.max_own, cross_most or g.max_cross)
@@ -1076,7 +1083,8 @@ class Decider:
         if swerve:
             # Only as far over as the car can get before it is there.
             reachable = g.swerve_lat_accel * (room / max(v, 1.0)) ** 2 / 5.77
-            own, cross = min(own, reachable), min(cross, reachable)
+            if must_fit:
+                own = min(own, on_road)
         else:
             # Not up onto the sidewalk, from here until back in line.
             own = min(own, on_road)
@@ -1087,6 +1095,15 @@ class Decider:
             if within is not None:
                 own, cross = min(own, within), min(cross, within)
         lo, hi = sorted((side * own, -side * cross))
+        if swerve:
+            # (From where the line is now, not from the road's own: part way through a swerve
+            # there is less road left to move in, and reckoned from the middle the place to
+            # swerve to came back towards what was being swerved round.)
+            near, far_over = here - reachable, here + reachable
+            if self.nudge is not None:
+                # (...and as far as the line already laid goes: that move is under way.)
+                near, far_over = min(near, float(self.nudge.offset)), max(far_over, float(self.nudge.offset))
+            lo, hi = max(lo, near), min(hi, far_over)
         places = np.arange(math.ceil(lo / g.step - 1e-9), math.floor(hi / g.step + 1e-9) + 1) * g.step
         if places.size == 0:
             return None
@@ -1101,7 +1118,9 @@ class Decider:
         air, _ = self._air(sc, self._meets(sc, ego, line=False), d)
         need = np.full(len(sc.margin), g.swerve_margin) if swerve else sc.margin
         fits = (air >= need[None, :]).all(axis=1)
-        if swerve or (most and not fits.any()):
+        if must_fit and not fits.any():
+            return None
+        if (swerve and not must_fit) or (most and not fits.any()):
             # What matters, in order: people; then property (vehicles, and what is beyond the
             # kerb: the sidewalk, signs, buildings); then, when there are any, animals; then junk
             # (cones, barrels, bins).  A place that spares the higher is taken over any that does
@@ -1405,6 +1424,14 @@ class Decider:
                     found = fit_once(blocks, lo, hi, pass_at)
                     if found is None:
                         continue
+                    if band is None and found[2] < slowest - 0.5:
+                        # (A curve that can only be driven slower than the car can be down to by
+                        # then is no way round: seen 20 m off at 60 mph at night, a bag had the
+                        # line 2 m over in half a second, the wheel thrown one way and the other,
+                        # the bag struck all the same and the car off into a wall.  Nor is it
+                        # looked for again at this speed with other room: that is as sharp.  A trim
+                        # for potholes is held to its speed below, as it was.)
+                        break
                     if keep is not None and which(found[0]) != keep:
                         other = other or found      # (the other way round it: only failing this one)
                         continue

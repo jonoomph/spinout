@@ -560,6 +560,31 @@ def test_it_hits_junk_before_property_and_property_before_a_person():
     assert out.nudge is not None and abs(out.nudge.offset) >= 1.4
 
 
+def test_junk_too_near_to_miss_is_braked_for_in_a_straight_line():
+    # Seen 20 m off at 60 mph (at night): no swerve gets the car clear of it by then.  It brakes
+    # and holds its line, rather than swerve, strike it all the same and leave the road.
+    out, d = decide(users((THING, 20.0, 0.0, 0.0, 0.0)), v=26.5, steps=1)
+    assert d.cannot_stop and out.nudge is None and out.cap is not None and out.cap <= -7.9
+    assert "swerv" not in d.reason
+    # Nor is it worth going up the kerb for.
+    out, d = decide(users((THING, 40.0, 0.0, 0.0, 0.0), (VEHICLE, 40.0, 2.2, 0.0, 0.0)), v=25.0, steps=1,
+                    kerb=lambda s0, s1: 1.2)
+    assert d.cannot_stop and out.nudge is None
+
+
+def test_a_swerve_under_way_is_not_brought_back_towards_what_it_is_round():
+    # The nearer the car, the less it could still move over; a swerve begun is seen through.
+    d = Decider()
+    first = d.step(users((PERSON, 9.0, -0.3, 0.0, 0.0)), ROAD, 100.0, 13.0, 13.0, RIGHT, DT).nudge.offset
+    s, least = 100.0, abs(first)
+    for ahead in (7.8, 6.6, 5.5, 4.4):
+        s += 9.0 - ahead - (s - 100.0)
+        out = d.step(users((PERSON, ahead, -0.3, 0.0, 0.0)), ROAD, s, 12.0, 13.0, RIGHT, DT)
+        assert out.nudge is not None and np.sign(out.nudge.offset) == np.sign(first)
+        least = min(least, abs(out.nudge.offset))
+    assert abs(first) > 0.4 and least >= abs(first) - 0.05
+
+
 def test_a_vehicle_cutting_in_is_followed_as_soon_as_it_is_seen_to_be_coming():
     out, _ = decide(users((VEHICLE, 18.0, 3.2, 10.0, -1.6)))
     assert out.joining is not None and out.joining[0] == pytest.approx(18.0 - 2.3) and out.joining[1] == 10.0

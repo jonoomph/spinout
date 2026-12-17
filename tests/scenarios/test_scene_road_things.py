@@ -33,6 +33,21 @@ def test_a_cone_is_given_room_and_never_touched():
     assert run.crash is None and run.closest > 0.4 and run.hardest_brake() < 3.0
 
 
+@pytest.mark.parametrize("kind, left", [("bag", 0.0), ("drum", 0.0), ("tyre", 0.3), ("pallet", -0.6)])
+def test_junk_seen_too_late_at_night_is_braked_for_and_never_swerved_round(kind, left):
+    # At 60 mph on a highway at night it is in the headlights some 20 m off, with the driver's
+    # reaction: too near to miss.  The car braked hard, swerved one way and the other, struck it
+    # anyway and went on 2 m off its line (on a country road, into a bridge wall).
+    night = play("test_highway", 9.0, start=Start(60.0, speed=26.8), junk=[Junk(kind, 220.0, left)],
+                 cfg={"sun_time_hours": 21.0})
+    assert night.crash is None and night.widest < 0.3
+    assert night.hardest_brake() > 4.0 and not any("swerv" in why for why in night.reasons)
+    # By day it is seen in good time, and gone round as ever.
+    day = play("test_highway", 9.0, start=Start(60.0, speed=26.8), junk=[Junk(kind, 220.0, left)],
+               cfg={"sun_time_hours": 12.0})
+    assert day.crash is None and not day.struck and day.hardest_brake() < 3.0
+
+
 # Two faults these scenes found, kept here as what the car should do until it does.  With a
 # car coming the other way the driver first heads out round the junk, then for the kerb side
 # of it at a crawl, and ends up standing some 4 m short of it; and from that close it never
