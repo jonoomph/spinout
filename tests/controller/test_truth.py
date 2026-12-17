@@ -167,3 +167,59 @@ def test_something_setting_off_is_not_taken_to_be_going_any_faster_than_it_was_s
     world.traffic.put(1, x=-3.0, z=20.0, vx=1.5)             # sets off, all at once
     known = _look_until(view, world, 1.7)
     assert known.cross[0] == pytest.approx(1.5)
+
+
+# -- the dark (see ``truth.sight_in``) ------------------------------------------
+
+
+def test_at_night_people_are_known_only_in_the_headlights_and_vehicles_by_their_lamps():
+    from tests.scenes import make
+    from src.sim.scenario import Parked, Start, Walker
+    from src.sim.truth import sight_in
+
+    def seen(hour, ahead):
+        env = make("test_flat", start=Start(6.0), drive=False, cfg={"sun_time_hours": hour},
+                   walkers=[Walker(6.0 + ahead, 1.5, to=1.5, go=-1.0)], parked=[Parked(6.0 + ahead, -4.5)])
+        kinds = TruthView(FairPlay(reaction_s=0.0)).look(env).kind
+        return 5 in kinds, 4 in kinds
+
+    assert seen(12.0, 100.0) == seen(18.0, 100.0) == (True, True)      # by day, and with the sun just down
+    assert seen(21.0, 100.0) == (False, True)
+    assert seen(21.0, 30.0) == (True, True)
+    env = make("test_flat", drive=False, cfg={"sun_time_hours": 21.0})
+    assert 35.0 < sight_in(env, 160.0, dark=True) < 45.0 and sight_in(env, 160.0) == 160.0
+    env.sun_hour = 18.6                                                  # dusk: in between
+    assert 45.0 < sight_in(env, 160.0, dark=True) < 150.0
+
+
+def test_the_driver_stops_in_the_dark_for_someone_stood_in_the_road():
+    """It goes no faster than it can stop in what the headlights show, and so does not hit them."""
+    from tests.scenes import play
+    from src.sim.scenario import Start, Walker
+
+    run = play("test_wide_shoulder", 14.0, start=Start(20.0, speed=17.0), cfg={"sun_time_hours": 21.0},      # (45 mph)
+               walkers=[Walker(170.0, 0.0, to=0.0, go=-1.0)])
+    assert run.crash is None and max(run.v) < 17.5
+    assert run.s[-1] > 120.0
+
+
+def test_night_and_heavy_rain_cap_the_speed_and_a_clear_day_does_not():
+    from tests.scenes import make
+
+    caps = {}
+    for name, cfg in (("day", {"sun_time_hours": 12.0}), ("night", {"sun_time_hours": 21.0}),
+                      ("downpour", {"sun_time_hours": 12.0, "weather": "wet", "precipitation": "rain", "precipitation_strength": 1.0})):
+        caps[name] = make("test_flat", drive=False, cfg=cfg)._planner.see_speed
+    assert caps["day"] is None and 13.0 < caps["night"] < 17.0 < caps["downpour"] < 35.0
+
+
+def test_thicker_fog_of_any_kind_is_thicker_for_the_driver_too(monkeypatch):
+    from tests.scenes import make
+    from src.sim import sky
+    from src.sim.truth import sight_in
+
+    env = make("test_flat", drive=False, cfg={"weather": "wet", "precipitation": "none"})
+    assert sight_in(env, 160.0) == 160.0
+    monkeypatch.setattr(sky, "MIST_FOG", 0.03)
+    env._air = None
+    assert sight_in(env, 160.0) < 50.0 and sight_in(env, 160.0, lit=True) < 80.0

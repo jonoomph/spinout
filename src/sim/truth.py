@@ -6,8 +6,8 @@ know too, or the model, seeing just the cameras, would learn to brake for
 nothing:
 
 - Only what is in view: inside the wide camera's field of view and not hidden
-  behind another vehicle, and no further off than the weather lets it be seen
-  (:func:`sight_in`).
+  behind another vehicle, and no further off than the weather and, for whoever
+  has no lights, the dark let it be seen (:func:`sight_in`).
 - A driver's reaction time: everything is known as it was ``reaction_s`` ago,
   carried on to now at the speed it had then.  Something that steps out, or
   comes from behind a van, is reacted to that much later, as a person would.
@@ -69,22 +69,42 @@ class FairPlay:
 DULL_FADES, LAMP_FADES = 1.1, 1.9
 
 
-def sight_in(env, reach: float, lit: bool = False) -> float:
-    """How far off the camera can make a thing out in this weather [m], ``reach`` at most.
+#: How far off the headlights show someone who has no light of their own, a share of their range: at
+#: 35 m they stand out in the long-range picture, at 45 m next to nothing is left of them.
+BEAM_SHOWS = 0.9
+#: The sun this high (``sky.sun_height``) still shows them as by day; this low, only the headlights do
+#: (6:25 and 7 in the evening), full moon and town lights or not.
+DUSK, DARK = -0.10, -0.25
 
-    From the weather itself, not from the renderer, so that the driver knows the same
-    with and without pictures.
+
+def sight_in(env, reach: float, lit: bool = False, dark: bool = False) -> float:
+    """How far off the camera can make a thing out, the weather and the hour being what they are [m],
+    ``reach`` at most.
+
+    ``lit``: a lamp that is on.  ``dark``: something with no light of its own, that does not
+    throw the headlights back as a sign does (people, animals, things in the road).  From the
+    weather itself, not from the renderer, so that the driver knows the same with and
+    without pictures.
     """
-    from .render import MIST_FOG, RAIN_FOG
+    from .sky import DUSTY, SkyLook, fog_density, sun_height
 
-    if getattr(env, "precipitation", "none") == "rain":
-        strength = float(clip(getattr(env, "precipitation_strength", 0.0), 0.0, 1.0))
-        density = RAIN_FOG[0] + (RAIN_FOG[1] - RAIN_FOG[0]) * strength
-    elif getattr(env, "weather", "dry") == "wet":
-        density = 1.5 * MIST_FOG             # (as thick as mist gets on any day, see ``sky.py``)
-    else:
-        return reach
-    return min(reach, (LAMP_FADES if lit else DULL_FADES) / density)
+    raining = getattr(env, "precipitation", "none") == "rain"
+    rain = float(clip(getattr(env, "precipitation_strength", 0.0), 0.0, 1.0)) if raining else 0.0
+    key = (rain, getattr(env, "weather", "dry") == "wet", getattr(env, "terrain_type", None) in DUSTY,
+           float(getattr(env, "sun_hour", 12.0)))
+    cached = getattr(env, "_air", None)
+    if cached is None or cached[0] != key:
+        sun = sun_height(key[3])
+        density = fog_density(getattr(env, "sky_look", None) or SkyLook(), sun, *key[:3])
+        cached = (key, density, float(clip((DUSK - sun) / (DUSK - DARK), 0.0, 1.0)))
+        env._air = cached
+    _, density, night = cached
+    reach = min(reach, (LAMP_FADES if lit else DULL_FADES) / density)
+    if dark and night > 0.0:
+        from .environment import HEADLIGHT_RANGE_M
+
+        reach = min(reach, reach + (BEAM_SHOWS * HEADLIGHT_RANGE_M - reach) * night)
+    return reach
 
 
 #: The height taken for whatever does not say: well above any car's underside [m].
@@ -244,7 +264,9 @@ class TruthView:
         x, z = boxes["x"], boxes["z"]
         rel = np.column_stack([x - e[0], z - e[1]])
         dist = np.hypot(rel[:, 0], rel[:, 1])
-        near = np.flatnonzero(dist < sight_in(env, f.reach_m))
+        # Vehicles show their lamps at night; nobody and nothing else has any.
+        near = np.flatnonzero(dist < np.where(boxes["klass"] == VEHICLE, sight_in(env, f.reach_m),
+                                              sight_in(env, f.reach_m, dark=True)))
         if near.size:
             cos = (rel[near] @ fw) / np.maximum(dist[near], 1e-6)
             # Anything touching the car is known whatever the angle.

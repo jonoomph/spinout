@@ -78,9 +78,10 @@ Open: the CPU, RAM and disk of the 5070 machine.
 ## Before recording
 
 - [x] **Stop signs and lights** count only once the windscreen camera could see them (`src/sim/sightline.py`): in the picture, facing the car, near enough for the weather, not behind hills, buildings, trees or vehicles, and half a second late. Other roads' lights are worked out from the car's own.
-- [x] **Rain** shortens how far off anything is known (`truth.sight_in`).
+- [x] **Rain and fog** shorten how far off anything is known (`truth.sight_in`), by the same sum the pictures are drawn with (`sky.fog_density`). Checked against the long-range pictures.
 - [x] **Running a stop sign or a red light** costs up to 120 or 200 (`src/sim/rules.py`), by what it really showed.
-- [ ] **Night:** an unlit person all but vanishes from the picture past about 45 m (measured), but the expert knows of them to 160 m. The expert should also slow down for this.
+- [x] **Night:** people, cyclists, animals and things in the road are known only within the headlights, about 38 m (measured: plain at 35 m, all but gone at 45 m). Vehicles are known by their lamps. The expert drives no faster than it can stop in what it sees, about 34 mph, except on highways posted above 55 mph.
+- [ ] **Beside the car:** someone who leaves the side of the 120° view is forgotten after 1.5 s. Seed 596: the car turned left across a cyclist riding 7 m to its left.
 - [ ] **Buildings and hills** do not hide road users from the expert yet; only vehicles do.
 - [ ] **The route input** (`Device.route_intent`) also gives the expert's own decision to overtake, which nobody can supply when the model drives.
 - [ ] **Overtaking** reads the route's coming stops, seen or not.

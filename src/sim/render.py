@@ -7,7 +7,7 @@ import moderngl
 import pygame
 import numpy as np
 
-from .sky import SkyLook, linear, sample_look, smoothstep
+from .sky import DUSTY, LUMA, RAIN_FOG, SkyLook, day_phase, fog_density, linear, sample_look, smoothstep
 
 # How the world is lit (see ``regenerate_sky_for_sun``), as shares of full sunlight.
 TWILIGHT_SKY_LIGHT = 0.30 # light from the whole sky with the sun low, when it is most of the light
@@ -19,12 +19,6 @@ SUN_FLOOR = 0.04          # the sun's strength never falls below this (the moon 
 LIGHT_SCALE = 1.1         # level ground at noon comes out as its own colour, or a little brighter
 # What the ground throws back up, as a share of the light falling on it: grass and road, or snow.
 GROUND_ALBEDO = {"default": (0.15, 0.15, 0.11), "snow": (0.60, 0.62, 0.66), "sand": (0.30, 0.26, 0.18)}
-LUMA = np.array([0.2126, 0.7152, 0.0722], dtype="f4")
-# Haze: a thing d metres off is all but gone at 1.7 / density metres (see ``_update_fog``).
-CLEAR_AIR_FOG = 0.0012    # a clear day: hills fade at about 1.4 km
-NIGHT_FOG = 0.0022        # the dark closes in a little
-MIST_FOG = 0.0038         # a damp day: about 450 m
-RAIN_FOG = (0.0060, 0.0115)   # light rain, about 280 m; a downpour, about 150 m
 from .colors import (
     FOG_DEFAULT_COLOR,
     FOG_DUST_COLOR,
@@ -253,16 +247,7 @@ class RenderContext:
         Return a day-biased phase in [0,1) where 0.25=~6am, 0.5=noon, 0.75=6pm.
         Avoid deep night (11pm-4am) and weight toward daylight.
         """
-        # Buckets around sunrise, morning, noon, afternoon, evening, late-evening
-        buckets = np.array([0.25, 0.35, 0.50, 0.65, 0.75, 0.88], dtype="f4")
-        stds = np.array([0.020, 0.035, 0.030, 0.035, 0.030, 0.025], dtype="f4")
-        weights = np.array([1.1, 1.2, 1.4, 1.2, 1.0, 0.6], dtype="f4")
-        weights /= weights.sum()
-        i = int(self._rng.choice(len(buckets), p=weights))
-        t = float(self._rng.normal(buckets[i], stds[i]))
-        # Clip out hard night: ignore 11pm-4am
-        t = float(np.clip(t, 4.0 / 24.0, 23.0 / 24.0))
-        return t % 1.0
+        return day_phase(self._rng)
 
     def _sample_sun_basis(self):
         """
@@ -420,13 +405,11 @@ class RenderContext:
         """
         raining = self.precipitation == "rain" and self.rain_intensity > 0.0
         horizon = self.base_fog_color
-        density = self.sky_look.haze * CLEAR_AIR_FOG + (NIGHT_FOG - CLEAR_AIR_FOG) * (1.0 - min(self.sky_brightness / 0.5, 1.0))
-        if raining:
-            density = RAIN_FOG[0] + (RAIN_FOG[1] - RAIN_FOG[0]) * self.rain_intensity
-        elif self.wetness > 0.0:
-            density = MIST_FOG * (0.6 + 0.4 * self.sky_look.haze)
-        elif getattr(self, "_fog_terrain", None) in ("sand", "gravel", "dirt"):
-            density += 0.0003
+        dusty = getattr(self, "_fog_terrain", None) in DUSTY
+        # (The driver goes by the same sum: see ``truth.sight_in``.)
+        density = fog_density(self.sky_look, float(self.light_dir[1]), self.rain_intensity if raining else 0.0,
+                              self.wetness > 0.0, dusty)
+        if dusty and not raining and not self.wetness > 0.0:
             horizon = 0.5 * horizon + 0.5 * np.array(FOG_DUST_COLOR, dtype="f4") * min(self.sky_brightness / 0.5, 1.0)
         self.fog_density = float(density)
         thick = 0.93 if raining else min(density / RAIN_FOG[0], 1.0) * 0.85

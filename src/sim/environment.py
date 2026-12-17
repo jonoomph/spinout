@@ -501,6 +501,7 @@ class Environment:
                                ("debris", "none"), ("parked", "none"), ("traffic", None), ("animals", "none")):
                 self.cfg.setdefault(key, value)
 
+        self._draw_day()
         self._set_status(0.2, "Generating terrain...")
         if self.cfg.get("flat"):
             # Deterministic flat terrain used for the physics tests
@@ -628,6 +629,7 @@ class Environment:
             self.plan = self.world.plan
             rp = self.world.route.drive_line
             self._plan_for_grip()
+            self._plan_for_sight()
             self._planner.set_plan(
                 self.plan.get("drive_line"),
                 self.plan.get("speed_limits"),
@@ -1152,6 +1154,7 @@ class Environment:
                 stamp_grip(self.terrain, world.built, world.snow, road_mu)
             self._see_holes()
             self._plan_for_grip()
+            self._plan_for_sight()
             if len(self._planner.s) >= 2:
                 self._planner._build_speed_route()     # the cap along the road, for the new grip
         col = np.array(t["color"], dtype="f4")
@@ -1246,6 +1249,36 @@ class Environment:
         comfort.yellow_decel = min(base.yellow_decel, 0.55 * tyres)
         comfort.hard_decel = min(base.hard_decel, 0.9 * tyres)
         comfort.limit_factor = float(np.clip(0.5 + grip, 0.75, 1.0)) * base.limit_factor
+
+    def _draw_day(self) -> None:
+        """The hour and the sky of this drive, known with or without a window to draw them in."""
+        from .sky import hour_drawn, sample_look
+
+        seed = self.cfg.get("seed")
+        # A drive made from a seed has the same sky each time; without one it is left to chance.
+        self._day_seed = [int(seed) if seed is not None else int(np.random.default_rng().integers(2**31)), 53]
+        self.sky_look = sample_look(np.random.default_rng([*self._day_seed, 7741]))
+        if self.cfg.get("sun_use_local_time"):
+            now = datetime.now()
+            self.sun_hour = now.hour + now.minute / 60.0 + now.second / 3600.0
+        elif "sun_time_hours" in self.cfg:
+            self.sun_hour = float(self.cfg["sun_time_hours"])
+        else:
+            self.sun_hour = hour_drawn(self._day_seed)
+
+    def _plan_for_sight(self) -> None:
+        """In the dark and in heavy rain, no faster than the car can stop in what can be seen."""
+        from .truth import FairPlay, sight_in
+
+        fair, planner = FairPlay(), self._planner
+        reach = sight_in(self, fair.reach_m, dark=True)
+        planner.see_speed = None
+        if reach < fair.reach_m - 1.0:
+            brakes = min(float(planner.comfort.hard_decel), 0.7 * float(planner.tyres or 9.81))
+            # (It is seen from the windscreen, 2 m behind the nose, and stopped short of by 3 m; the
+            # brakes take a third of a second to come on in full after it is known of.)
+            late = brakes * (fair.reaction_s + 0.35)
+            planner.see_speed = math.sqrt(late * late + 2.0 * brakes * max(reach - 5.0, 1.0)) - late
 
     def _choose_trail(self, road_type: str, template, scenario) -> str:
         """The drive's road: ``road_type`` as drawn, or, some of the time, a dirt or gravel trail.
@@ -1424,6 +1457,10 @@ class Environment:
             new_hour = (self.render_ctx.sun_time_hours + delta_hours) % 24.0
             self.render_ctx.set_sun_time_hours(new_hour, snap_to_hour=False, keep_atmos=True)
             self.render_ctx.regenerate_sky_for_sun()
+            self.sun_hour, before = new_hour, self._planner.see_speed
+            self._plan_for_sight()
+            if self._planner.see_speed != before and len(self._planner.s) >= 2:
+                self._planner._build_speed_route()
 
     def _enter_free_camera(self):
         if self.car is None:
@@ -2022,18 +2059,11 @@ class Environment:
         pygame.display.set_caption("Spinout")
         self.clock = pygame.time.Clock()
         self._realtime_anchor = None
-        # A drive made from a seed has the same sky each time; without one it is left to chance.
-        seed = self.cfg.get("seed")
         self._window_fov = 60.0
-        self.render_ctx = RenderContext(self.width, self.height, seed=None if seed is None else [int(seed), 53])
+        self.render_ctx = RenderContext(self.width, self.height, seed=self._day_seed)
         # Optional: align sun to configured/local time instead of random sample
-        if self.cfg.get("sun_use_local_time"):
-            now = datetime.now()
-            hour = now.hour + now.minute / 60.0 + now.second / 3600.0
-            self.render_ctx.set_sun_time_hours(hour)
-            self.render_ctx.regenerate_sky_for_sun()
-        elif "sun_time_hours" in self.cfg:
-            self.render_ctx.set_sun_time_hours(float(self.cfg["sun_time_hours"]))
+        if self.cfg.get("sun_use_local_time") or "sun_time_hours" in self.cfg:
+            self.render_ctx.set_sun_time_hours(self.sun_hour)
             self.render_ctx.regenerate_sky_for_sun()
         # A town's glow hides the stars; far out in the country there are thousands.
         template = getattr(getattr(getattr(self, "world", None), "network", None), "template", None)

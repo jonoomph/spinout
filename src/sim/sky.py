@@ -31,6 +31,15 @@ PALETTES = {
 GLOW_SHARE = 0.375    # how much of the horizon, all the way round, is on the sun's side
 
 
+LUMA = np.array([0.2126, 0.7152, 0.0722], dtype="f4")    # how bright each colour looks
+# Haze: a thing d metres off is all but gone at 1.7 / density metres (see ``fog_density``).
+CLEAR_AIR_FOG = 0.0012    # a clear day: hills fade at about 1.4 km
+NIGHT_FOG = 0.0022        # the dark closes in a little
+MIST_FOG = 0.0038         # a damp day: about 450 m
+RAIN_FOG = (0.0060, 0.0115)   # light rain, about 280 m; a downpour, about 150 m
+DUSTY = ("sand", "gravel", "dirt")    # ground whose dust hangs in dry air
+
+
 def linear(colour) -> np.ndarray:
     return np.asarray(colour, dtype="f4") ** 2.2
 
@@ -125,3 +134,44 @@ def sample_look(rng) -> SkyLook:
         moon=0.0 if rng.random() < 0.15 else float(rng.uniform(0.08, 1.0)),
         seed=float(rng.uniform(0.0, 10.0)),
     )
+
+
+def fog_density(look: SkyLook, sun_elev: float, rain: float, wet: bool, dusty: bool = False) -> float:
+    """How thick the air is: what is left of a thing ``d`` metres off is ``exp(-(density * d) ** 2)``.
+
+    The one sum for what is drawn and for what the driver can make out, so thicker fog
+    of any kind goes here.  ``rain`` is how hard it rains (0, not at all).
+    """
+    if rain > 0.0:
+        return RAIN_FOG[0] + (RAIN_FOG[1] - RAIN_FOG[0]) * rain
+    if wet:
+        return MIST_FOG * (0.6 + 0.4 * look.haze)
+    bright = float(np.dot(look.horizon(sun_elev)[0], LUMA))
+    density = look.haze * CLEAR_AIR_FOG + (NIGHT_FOG - CLEAR_AIR_FOG) * (1.0 - min(bright / 0.5, 1.0))
+    return density + (0.0003 if dusty else 0.0)
+
+
+def day_phase(rng) -> float:
+    """A time of day, as a share of it (0.25 is 6 am, 0.5 noon): mostly daylight, never deep night (11 pm to 4 am)."""
+    # Buckets around sunrise, morning, noon, afternoon, evening, late-evening
+    buckets = np.array([0.25, 0.35, 0.50, 0.65, 0.75, 0.88], dtype="f4")
+    stds = np.array([0.020, 0.035, 0.030, 0.035, 0.030, 0.025], dtype="f4")
+    weights = np.array([1.1, 1.2, 1.4, 1.2, 1.0, 0.6], dtype="f4")
+    weights /= weights.sum()
+    i = int(rng.choice(len(buckets), p=weights))
+    t = float(rng.normal(buckets[i], stds[i]))
+    # Clip out hard night: ignore 11pm-4am
+    t = float(np.clip(t, 4.0 / 24.0, 23.0 / 24.0))
+    return t % 1.0
+
+
+def hour_drawn(seed) -> float:
+    """The hour the sky of ``seed`` is drawn at, without drawing it (``RenderContext._sample_sun_state``)."""
+    rng = np.random.default_rng(seed)
+    rng.random(4)            # the sun's compass bearing and tilt, the cloud, the haze
+    return 24.0 * day_phase(rng)
+
+
+def sun_height(hour: float) -> float:
+    """How high the sun stands: 1 overhead, 0 on the horizon (6 am and 6 pm), negative below it."""
+    return float(np.sin((hour - 6.0) / 12.0 * np.pi))

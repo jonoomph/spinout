@@ -43,12 +43,13 @@ def _drive(window: bool, seconds: float = 4.0):
     try:
         pygame.init()
         pygame.display.set_mode((320, 200), pygame.OPENGL | pygame.DOUBLEBUF)
-        env = Environment({**DEFAULT_GAME_ENV_CFG, "seed": 5, "world": "country", "realtime": False, "weather": "wet",
-                           "precipitation": "rain", "precipitation_strength": 1.0}, mode="eval")
-        env.reset(seed=5)
-        env.init_renderer()
-    except Exception as error:
+    except pygame.error as error:
         pytest.skip(f"no OpenGL here: {error}")
+    # (Outside of that: anything that goes wrong from here on is a fault, not a machine without OpenGL.)
+    env = Environment({**DEFAULT_GAME_ENV_CFG, "seed": 5, "world": "country", "realtime": False, "weather": "wet",
+                       "precipitation": "rain", "precipitation_strength": 1.0}, mode="eval")
+    env.reset(seed=5)
+    env.init_renderer()
     env.skip_render = not window
     driver = PIDDriveController()
     driver.attach(env)
@@ -69,6 +70,19 @@ def test_a_drive_and_its_pictures_do_not_depend_on_the_window():
     _, _, moves_again, pictures_again = _drive(window=True)
     assert moves == moves_again
     assert np.array_equal(pictures, pictures_again)
+
+
+def test_the_hour_and_the_fog_the_driver_goes_by_are_those_drawn():
+    from src.sim.render import RenderContext
+    from src.sim.sky import fog_density, hour_drawn, sample_look, sun_height
+
+    env, _, _, _ = _drive(window=False, seconds=0.3)
+    assert env.sun_hour == pytest.approx(env.render_ctx.sun_time_hours)
+    for seed in range(12):
+        scene, look = RenderContext(64, 48, seed=[seed, 53]), sample_look(np.random.default_rng([seed, 53, 7741]))
+        hour = hour_drawn([seed, 53])
+        assert hour == pytest.approx(scene.sun_time_hours)
+        assert fog_density(look, sun_height(hour), 0.0, False) == pytest.approx(scene.fog_density, rel=0.03)
 
 
 def test_rain_falls_in_the_cameras_pictures_with_no_window():

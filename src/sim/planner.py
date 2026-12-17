@@ -78,6 +78,8 @@ class PlannerPreviewer:
         self.grip_at: Callable[[float, float], float] | None = None
         #: What the tyres hold sideways on this road [m/s^2], for the moves round things in it; None, not known.
         self.tyres: float | None = None
+        #: The fastest the car can go and stop in what can be seen of the road [m/s] (night, heavy rain); None, far enough.
+        self.see_speed: float | None = None
         self.speed_coast: np.ndarray | None = None
         self.stops: List[StopPoint] = []
         self._time: float = 0.0
@@ -135,6 +137,8 @@ class PlannerPreviewer:
     SLICK_AHEAD = 12.0      # m before a slick stretch from which it no longer does
     SLICK_SLOWER = 0.8      # and its share of the cap there
 
+    HIGHWAY_LIMIT = 25.0       # m/s: only highways are posted more than this (55 mph; some are posted that)
+
     def _cap_for_grip(self, grid: np.ndarray, cap: np.ndarray, kappa: np.ndarray):
         """The cap, kept to the grip where it changes along the road; and where not to speed up.
 
@@ -184,6 +188,10 @@ class PlannerPreviewer:
             on_ramp = grid >= start
             limit[on_ramp] = np.maximum(limit[on_ramp], np.minimum(eased[on_ramp], before))
         cap = limit * float(self.comfort.limit_factor)
+        if self.see_speed is not None:
+            # (Not on a highway: nobody walks there, the vehicles have lights, and a car far
+            # slower than the rest is the greater danger.)
+            cap = np.where(limit > self.HIGHWAY_LIMIT, cap, np.minimum(cap, self.see_speed))
         # Curvature from the change of heading over a few metres of road.
         if len(grid) >= 3:
             half = 0.5 * float(self.config.curve_window_m)
