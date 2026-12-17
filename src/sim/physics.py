@@ -872,9 +872,14 @@ class Car:
         mu = (1.4 if is_static else 1.2) * base_mu
         width_factor = wheel.width / 0.2
         max_fric = mu * normal_f * width_factor
-        long_f = max_fric * math.tanh(self.long_stiffness * slip)
+        # How stiff a tyre is at small slip is its own (its carcass and tread), not the road's: the
+        # road sets only how much force it can give before it slides.  So the slope at small slip is
+        # the same on any ground, and the force runs out sooner where there is less grip (on ice,
+        # almost at once).  On dry asphalt (grip 1) this is the tyre as it always was.
+        soft = 1.0 / max(base_mu, 0.05)
+        long_f = max_fric * math.tanh(self.long_stiffness * slip * soft)
         lat_stiff = self.lat_stiffness * (self.front_lat_scale if wheel.is_front else 1.0)
-        lat_f = -max_fric * math.tanh(lat_stiff * alpha)
+        lat_f = -max_fric * math.tanh(lat_stiff * alpha * soft)
         if is_static:
             # Held by the brake: the tyre carries its share of the car's weight down the slope.
             weight = g_front if wheel.is_front else g_rear

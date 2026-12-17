@@ -151,8 +151,10 @@ def test_car_drives_round_a_lane_closure_without_touching_a_cone():
     from src.sim.roads.roadworks import CLOSURE_TAPER, closure_markers
 
     # Country seed 1: a lane of the route is shut about 370 m in.
-    # (Nothing lying in the road: the car is to keep to its lane but for the closure.)
-    env = Environment({"seed": 1, "world": "country", "weather": "dry", "dt": 0.01, "substeps": 3, "debris": 0},
+    # (Nothing lying in the road: the car is to keep to its lane but for the closure.  On grass:
+    # the seed's own ground is snow, which would put snow on the road.)
+    env = Environment({"seed": 1, "world": "country", "weather": "dry", "dt": 0.01, "substeps": 3, "debris": 0,
+                       "terrain": "grass"},
                       mode="train")
     env.reset(seed=1)
     world = env.world
