@@ -120,6 +120,7 @@ class Passer:
         self._held = 0.0
         self._stuck = 0.0
         self.reason = ""
+        self.home_lead: Optional[Tuple[float, float, int]] = None
 
     @property
     def active(self) -> bool:
@@ -149,6 +150,7 @@ class Passer:
         g = self.gains
         occupied = lambda width: bool(blindspot[0] if width > 0.0 else blindspot[1])
         tracks = self._lanes(seen, s, line_shift)
+        self.home_lead = None
         if self.move is None:
             self._since += dt
             self.reason = ""
@@ -165,6 +167,7 @@ class Passer:
             return None
         if math.isfinite(move.back_s):
             self.reason = "back into its lane"
+            self.home_lead = self._home_lead(tracks)
             return move
         self._held += dt
         self._track(v, tracks, dt)
@@ -204,6 +207,10 @@ class Passer:
         else:
             # Never cut back in beside the car being passed.
             go_back = past or (self._held >= g.max_hold and not alongside)
+        if must or go_back:
+            # Coming back: whatever is in the lane it comes back to is followed from now, from
+            # the passing lane, so that it drops in behind it rather than arriving on it at speed.
+            self.home_lead = self._home_lead(tracks)
         if go_back and occupied(-width):
             self.reason = "waiting for a gap to get back in"
             return move
@@ -218,6 +225,17 @@ class Passer:
         self.move, self.target, self._since = None, None, 0.0
 
     # ------------------------------------------------------------------
+
+    def _home_lead(self, tracks) -> Optional[Tuple[float, float, int]]:
+        """The nearest road user ahead in the lane the car came from: ``(metres ahead, speed, kind)``."""
+        if tracks is None:
+            return None
+        ahead, lane, speed, kind = tracks
+        there = (np.abs(lane) < self.gains.lane_half) & (ahead > 0.0) & (kind == _VEHICLE)
+        if not there.any():
+            return None
+        i = int(np.flatnonzero(there)[np.argmin(ahead[there])])
+        return float(ahead[i]), float(speed[i]), int(kind[i])
 
     def _window(self) -> float:
         """How far ahead the passing lane must be free: to where the car is back in its lane."""

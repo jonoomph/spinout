@@ -104,6 +104,9 @@ def edge_speed_limits(built: BuiltNetwork, b: BuiltEdge, terrain) -> Tuple[np.nd
     return b._limits
 
 
+WALL_AIR = 0.5         # m of room given up beside a wall, over what is kept from a kerb
+
+
 @dataclass
 class Route:
     """One drive: a line through the network and what happens along it."""
@@ -147,6 +150,52 @@ class Route:
         i0, i1 = np.searchsorted(self.s, [s0, s1])
         span = room[max(i0 - 1, 0):min(i1 + 1, len(room))]
         return float(np.min(span)) if span.size else math.inf
+
+    def narrow_for_walls(self, boxes: np.ndarray, convention: Convention = US) -> None:
+        """Bring :attr:`kerb_room` and :attr:`far_room` in to any wall beside the line.
+
+        ``boxes`` are the walls as a car runs into them (``x z yaw half_len half_wid y0 y1``,
+        see ``barriers.build_walls``).  Most walls stand beyond the paving, where the rooms
+        already end; a ramp's stand on its shoulder, and going round something there took
+        the car into the concrete.  Beside a wall the room ends :data:`WALL_AIR` short of it:
+        brushing a kerb costs nothing, brushing a wall ends the drive.
+        """
+        boxes = np.asarray(boxes, dtype=float).reshape(-1, 7)
+        n = len(self.points)
+        if not len(boxes) or n < 2 or len(self.kerb_room) != n or len(self.far_room) != n:
+            return
+        from scipy.spatial import cKDTree
+
+        # Each section of wall by its middle and its two ends.
+        fx, fz = np.sin(boxes[:, 2]), np.cos(boxes[:, 2])
+        parts = [boxes[:, :2] + k * boxes[:, 3:4] * np.column_stack([fx, fz]) for k in (-1.0, 0.0, 1.0)]
+        where = np.vstack(parts)
+        rows = np.tile(np.arange(len(boxes)), 3)
+        tangent = np.gradient(self.points, axis=0)
+        tangent /= np.maximum(np.linalg.norm(tangent, axis=1), 1e-9)[:, None]
+        left = np.column_stack([-tangent[:, 1], tangent[:, 0]])       # left of travel, as the rooms are reckoned
+        keep = convention.side_sign                                   # -1: traffic keeps right
+        tree = cKDTree(where)
+        kerb, far = self.kerb_room.astype(float).copy(), self.far_room.astype(float).copy()
+        for i, near in enumerate(tree.query_ball_point(self.points, r=16.0)):
+            if not near:
+                continue
+            near = np.asarray(near)
+            j = rows[near]
+            d = where[near] - self.points[i]
+            level = (self.height[i] > boxes[j, 5] - 0.5) & (self.height[i] < boxes[j, 6] + 0.5)
+            beside = (np.abs(d @ tangent[i]) < boxes[j, 3] + 0.5) & level
+            if not beside.any():
+                continue
+            lateral = d[beside] @ left[i]
+            # (A wall is hard: room beside it ends a little short of it, not at its face.)
+            face = np.abs(lateral) - boxes[j[beside], 4] - WALL_AIR
+            own = np.sign(lateral) == np.sign(keep)
+            if own.any():
+                kerb[i] = min(kerb[i], max(float(face[own].min()), 0.0))
+            if (~own).any():
+                far[i] = min(far[i], max(float(face[~own].min()), 0.0))
+        self.kerb_room, self.far_room = kerb, far
 
     def far_room_over(self, s0: float, s1: float) -> float:
         """The least :attr:`far_room` from station ``s0`` to ``s1``."""

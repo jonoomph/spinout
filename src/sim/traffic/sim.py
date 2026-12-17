@@ -54,6 +54,11 @@ TURN_CLEAR = 10.0                     # metres past the line at which the next i
 TURN_PATIENCE = 10.0                  # seconds the others wait for whoever's turn it is
 PUSHY = {"calm": 0.15, "normal": 0.30, "chaotic": 0.50}   # the share of drivers who go out of turn
 PUSHY_MARGIN = 0.4                    # seconds clear of anything coming that such a driver settles for
+EGO_CLEAR = 0.3                       # metres a vehicle keeps between its side and the player's car, passing
+EGO_LOOK_S = 1.5                      # seconds ahead a vehicle checks its own way is clear of the player's car
+EGO_BESIDE = 0.8                      # metres: alongside the player's car nearer than this, a vehicle steers no nearer
+WALKER_AHEAD_S = 1.0  # seconds of the player's car's travel ahead of it that nobody on foot or on a bike steps into
+WALKER_CLEAR = 0.4                   # metres nobody on foot or on a bike steps nearer the player's car than
 SIDEWAYS_PER_FORWARD = 0.12   # a vehicle moves sideways at most this share of its forward speed (about 7 degrees off its heading)
 
 
@@ -475,6 +480,11 @@ class Traffic:
     def step(self, dt: float, time: float, ego: Optional[Ego] = None) -> None:
         """Move everything on by ``dt`` seconds; ``ego`` is the player's car."""
         if ego is not None:
+            # (How fast it is turning, from its heading step to step: where it is going next.)
+            was = self._ego
+            if dt > 0.0 and was.position[0] > -1e5:
+                turn = (ego.yaw - was.yaw + math.pi) % (2.0 * math.pi) - math.pi
+                self._ego_turn = min(max(turn / dt, -1.5), 1.5)
             self._ego = ego
         self.time = float(time)
         if not self._placed_all:
@@ -660,6 +670,16 @@ class Traffic:
                     first = first | on_foot | ((them == -1) & (tau < mine_time + 0.3))
                     pair_wall = np.minimum(pair_wall, np.where(crossing & first & (gap < 900.0), gap, 1e3))
             wall[drivers] = np.minimum.reduceat(pair_wall, starts)
+        # The player's car straight ahead of the vehicle itself, whatever its route says: through
+        # a turn, part way out of its lane, or straddling the line between lanes, it is stopped
+        # for or followed, not driven into or squeezed past.
+        ahead, left, along_speed, _, across = self._ego_from(rows)
+        reach = self.half_wid[rows] + across + EGO_CLEAR
+        there = (np.abs(left) < reach) & (ahead > -self.half_len[rows]) \
+            & (ahead < self.v[rows] * EGO_LOOK_S + 4.0) & (ahead < lead_gap)
+        lead_gap = np.where(there, np.maximum(ahead, 0.05), lead_gap)
+        lead_v = np.where(there, np.maximum(along_speed, 0.0), lead_v)
+        lead_side = np.where(there, left, lead_side)
         # A driver looking away keeps what it last saw.
         seeing = (self.glance[rows] <= 0.0) & self.active[rows]
         rows = rows[seeing]
@@ -865,6 +885,14 @@ class Traffic:
         # Sideways only as fast as it is rolling forward allows: a car that is standing cannot slide.
         rate = np.minimum(np.where(self.crashed > 0.0, 1.2, 1.6), SIDEWAYS_PER_FORWARD * self.v) * dt
         moved = clip(target - self.lat, -rate, rate)
+        if self.n:
+            # Never over into the player's car alongside: a swerve, a drift or going round
+            # something parked waits until it has gone by, or is given up.
+            ahead, left, _, along, across = self._ego_from(np.arange(self.n))
+            beside = (ahead < 1.0) & (ahead > -2.0 * (self.half_len + along)) \
+                & (np.abs(left) - self.half_wid - across < EGO_BESIDE) & (self.crashed <= 0.0)
+            moved = np.where(beside & (left > 0.0), np.minimum(moved, 0.0),
+                             np.where(beside & (left <= 0.0), np.maximum(moved, 0.0), moved))
         self.lat = self.lat + moved
 
         # Stuck with nothing to wait for (each waiting on the other): out of the player's
@@ -1181,6 +1209,8 @@ class Traffic:
 
     def _walk(self, dt: float) -> None:
         rng, walks, w = self.rng, self.sidewalks, self.wtrait
+        # Where each was along and across its way, to hold back whoever would step into the car.
+        was = (self.ws.copy(), self.wacross.copy(), self.wtarget.copy())
         lead = self.wleader < 0
         state, k = self.wstate, self.wstretch
         walking, crossing = lead & (state == WALK), lead & (state == CROSS)
@@ -1300,6 +1330,16 @@ class Traffic:
         if waiting_corner.any():
             c = self.wcorner[waiting_corner]
             hx[waiting_corner], hz[waiting_corner] = c[:, 3] - c[:, 0], c[:, 4] - c[:, 1]
+        # Nobody walks or rides into the player's car.  They may step out in front of it, run at
+        # it or cut behind it, but a step that would take them up against its body, or into the
+        # road it covers in the next second, is not taken: they stop short, as an animal does,
+        # and go on once it has moved off.  (A cyclist rounding a corner across the nose of a car
+        # creeping forward, with a hand's width to spare, was run into.)
+        held = lead & self._into_ego(x, z)
+        if held.any():
+            x[held], y[held], z[held] = self.wx[held], self.wy[held], self.wz[held]
+            self.ws[held], self.wacross[held], self.wtarget[held] = was[0][held], was[1][held], was[2][held]
+            self.wspeed[held] = 0.0
         yaw = np.arctan2(hx, hz)
         # Company keeps its place beside its leader.
         follower = ~lead
@@ -1321,6 +1361,9 @@ class Traffic:
             z[follower] = np.where(snap, want_z, gz + hz_ * part)
             y[follower], yaw[follower] = y[of], yaw[of]
             self.wstate[follower], self.wspeed[follower], self.wrun[follower] = self.wstate[of], self.wspeed[of], self.wrun[of]
+            # (Nor do they walk into the car, keeping up.)
+            held = follower & self._into_ego(x, z)
+            x[held], y[held], z[held] = self.wx[held], self.wy[held], self.wz[held]
         turn = (yaw - self.wyaw + math.pi) % (2.0 * math.pi) - math.pi
         self.wyaw = self.wyaw + (clip(turn, -5.0 * dt, 5.0 * dt) if dt > 0.0 else turn)
         if dt > 0.0:
@@ -1332,6 +1375,58 @@ class Traffic:
         rate = np.where(self.wrun, w["run_rate"], w["rate"])
         self.wphase = np.where(moving, (self.wphase + rate * dt) % 1.0, self.wphase)
         self.wodo = (self.wodo + self.wspeed * dt) % 1.0e4
+
+    def _ego_from(self, rows: np.ndarray):
+        """The player's car as each of vehicles ``rows`` has it, in its own frame: how far its
+        nearest end is ahead of the vehicle's front (negative: alongside or behind), how far its
+        middle is to the vehicle's left, its speed along the vehicle's heading, and how far it
+        reaches along and across that heading from its middle [m, m/s]."""
+        ego = self._ego
+        fx, fz = np.sin(self.yaw[rows]), np.cos(self.yaw[rows])
+        dx, dz = ego.position[0] - self.x[rows], ego.position[2] - self.z[rows]
+        turned = ego.yaw - self.yaw[rows]
+        c, s = np.abs(np.cos(turned)), np.abs(np.sin(turned))
+        along = 0.5 * ego.length * c + 0.5 * ego.width * s
+        across = 0.5 * ego.length * s + 0.5 * ego.width * c
+        ahead = dx * fx + dz * fz - self.half_len[rows] - along
+        left = dz * fx - dx * fz
+        speed = ego.velocity[0] * fx + ego.velocity[2] * fz
+        return ahead, left, speed, along, across
+
+    def _ego_gap(self, x: np.ndarray, z: np.ndarray, radius, ahead_s: float = 0.0) -> np.ndarray:
+        """How far each of the points ``(x, z)``, with ``radius`` about it, is from the player's car's body [m];
+        with ``ahead_s``, from the body and the road it covers in that many seconds, the way it is going."""
+        ego = getattr(self, "_ego", None)
+        if ego is None:
+            return np.full(np.shape(x), np.inf)
+        fx, fz = math.sin(ego.yaw), math.cos(ego.yaw)
+        speed = float(ego.velocity[0]) * fx + float(ego.velocity[2]) * fz
+        turn = self.__dict__.get("_ego_turn", 0.0)
+        gap = np.full(np.shape(x), np.inf)
+        # The body where it is, and (with ``ahead_s``) where it will be along the curve it is
+        # driving, every few metres over that time: a car turning sweeps the road to its side.
+        steps = int(min(math.ceil(abs(speed) * ahead_s / 3.0), 12)) + 1 if ahead_s > 0.0 and abs(speed) > 0.1 else 1
+        for t in np.linspace(0.0, ahead_s, steps) if steps > 1 else (0.0,):
+            yaw = ego.yaw + turn * t
+            if abs(turn) > 1e-3:
+                px = ego.position[0] + speed / turn * (math.cos(ego.yaw) - math.cos(yaw))
+                pz = ego.position[2] + speed / turn * (math.sin(yaw) - math.sin(ego.yaw))
+            else:
+                px, pz = ego.position[0] + speed * t * fx, ego.position[2] + speed * t * fz
+            hx, hz = math.sin(yaw), math.cos(yaw)
+            dx, dz = x - px, z - pz
+            along = np.abs(dx * hx + dz * hz) - 0.5 * ego.length
+            across = np.abs(dx * hz - dz * hx) - 0.5 * ego.width
+            gap = np.minimum(gap, np.hypot(np.maximum(along, 0.0), np.maximum(across, 0.0)))
+        return gap - radius
+
+    def _into_ego(self, x: np.ndarray, z: np.ndarray) -> np.ndarray:
+        """Which people stepping to ``(x, z)`` would step into the player's car, or into the road it
+        is about to cover: nobody steps in from outside, and nobody already that near steps nearer.
+        (They may cut across in front of it, run at it or behind it, but they stop short of it.)"""
+        now = self._ego_gap(self.wx, self.wz, self.wradius, WALKER_AHEAD_S)
+        then = self._ego_gap(x, z, self.wradius, WALKER_AHEAD_S)
+        return (then < WALKER_CLEAR) & ((now >= WALKER_CLEAR) | (then < now - 1e-6))
 
     def _gap_at(self, x: float, z: float, seconds: float) -> bool:
         """Whether nothing on wheels will reach ``(x, z)`` within ``seconds``."""

@@ -135,3 +135,17 @@ def test_a_road_with_no_kerb_still_ends_at_the_edge_of_its_paving():
     assert env.world.network.template == "interchange"
     assert np.isfinite(route.kerb_room).all()
     assert route.kerb_room_over(50.0, 250.0) < 8.0
+
+
+def test_a_wall_beside_the_shoulder_takes_room_from_the_paving_with_air_to_spare():
+    # The test highway has a concrete wall just past its shoulder from 40 m to 120 m: room to
+    # go round something on the car's own side ends short of it there, and only there.
+    from src.sim.roads.route import WALL_AIR
+    from src.sim.roads.world import build_world
+
+    route = build_world(np.random.default_rng(0), template="test_highway").route
+    beside = (route.s > 50.0) & (route.s < 110.0)
+    clear = (route.s > 140.0) & (route.s < 300.0)
+    paved = float(np.min(route.kerb_room[clear]))
+    assert np.all(route.kerb_room[beside] < paved - 0.5 * WALL_AIR)
+    assert np.allclose(route.kerb_room[clear], paved, atol=0.05)

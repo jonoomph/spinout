@@ -33,6 +33,52 @@ CRASH_PENALTIES: Dict[str, float] = {
     "animal": 200.0,
 }
 
+# What share of a crash's cost is charged, by whose doing it was (see :func:`crash_fault`).
+FAULT_SHARE: Dict[str, float] = {"at_fault": 1.0, "shared": 0.6, "not_at_fault": 0.25}
+MOVING_KINDS = ("vehicle", "person", "cyclist", "animal")
+STILL_FOR_S = 1.0          # standing this long before being hit is no fault of the car's
+THEIRS = 0.8               # ...nor is a side or rear hit in which they brought this share of the closing
+SHARED = 0.5               # a hit in which they brought at least this much is shared
+TOWARDS = 0.3              # m/s sideways towards them: the car was moving over into them
+
+
+def crash_fault(kind: str, ego_pos, ego_vel, ego_yaw: float, ego_length: float, still_for: float,
+                other_pos=None, other_vel=None) -> str:
+    """Whose doing a crash was: ``"at_fault"``, ``"shared"`` or ``"not_at_fault"``.
+
+    Only what leaves no doubt clears the car.  Anything that does not move is the car's doing.
+    Struck while it had been standing for :data:`STILL_FOR_S` or more, it is not.  Otherwise
+    it goes by who brought the two together: the closing speed along the line between them,
+    from the car's motion and from theirs.  Theirs at least :data:`THEIRS` of it, on the car's
+    side or rear, with the car not moving over towards them: not the car's doing.  Theirs at
+    least :data:`SHARED`: shared.  Anything else (the car ran into them): the car's.
+    """
+    if kind not in MOVING_KINDS or other_pos is None or other_vel is None:
+        return "at_fault"
+    if still_for >= STILL_FOR_S:
+        return "not_at_fault"
+    d = np.array([other_pos[0] - ego_pos[0], other_pos[1] - ego_pos[1]], dtype=float)
+    dist = float(np.hypot(*d))
+    if dist < 1e-6:
+        return "at_fault"
+    u = d / dist
+    ours = max(float(np.dot(ego_vel, u)), 0.0)
+    theirs = max(-float(np.dot(other_vel, u)), 0.0)
+    if ours + theirs < 0.2:
+        return "at_fault"
+    share = theirs / (ours + theirs)
+    forward = np.array([math.sin(ego_yaw), math.cos(ego_yaw)])
+    left = np.array([-forward[1], forward[0]])
+    front = float(d @ forward) > 0.25 * ego_length                    # at the car's nose
+    side = math.copysign(1.0, float(d @ left))
+    towards = side * float(np.dot(ego_vel, left)) > TOWARDS
+    if share >= THEIRS and not front and not towards:
+        return "not_at_fault"
+    if share >= SHARED:
+        return "shared"
+    return "at_fault"
+
+
 # kind, radius [m], height [m] of what stands by the road
 _SITES = {
     "lamp": ("pole", 0.13, 7.0),

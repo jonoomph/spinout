@@ -580,3 +580,47 @@ def test_corner_lamps_of_a_car_are_its_turn_signals_and_the_middle_ones_are_not(
         assert (x[lamps] < -0.3).any() and (x[lamps] > 0.3).any()
     motorbike, _ = mesh_of(vehicle_model(11, "motorcycle"))
     assert not np.isin(motorbike.vertices[:, 10], [HEAD_SIGNAL, TAIL_SIGNAL]).any()
+
+
+def test_nobody_walks_or_rides_into_the_players_car(town):
+    # Whoever is crossing, with the car standing square across their way two metres on, stops short of it.
+    traffic = Traffic(town, TrafficConfig(vehicles=0, walkers=40, mix="chaotic"), seed=3)
+    for k in range(int(120.0 / DT)):
+        traffic.step(DT, k * DT, far_away())
+        crossing = np.flatnonzero((traffic.wstate == 2) & (traffic.wleader < 0) & (np.hypot(traffic.wvx, traffic.wvz) > 0.5))
+        if crossing.size:
+            break
+    else:
+        raise AssertionError("nobody crossed")
+    i = int(crossing[0])
+    way = np.array([traffic.wvx[i], traffic.wvz[i]]) / math.hypot(traffic.wvx[i], traffic.wvz[i])
+    middle = np.array([traffic.wx[i], traffic.wz[i]]) + way * (2.0 + 0.5 * 1.8)
+    side_on = math.atan2(way[1], -way[0])                      # the car's side to them
+    ego = Ego(np.array([middle[0], 0.0, middle[1]]), np.zeros(3), side_on)
+    gaps = []
+    run(traffic, 6.0, ego, lambda k: gaps.append(float(traffic._ego_gap(traffic.wx[[i]], traffic.wz[[i]], traffic.wradius[[i]])[0])))
+    assert min(gaps) > 0.3
+
+
+def test_a_vehicle_does_not_drive_into_a_car_standing_turned_with_its_nose_in_the_lane(crossroad):
+    # The player's car stands 40 m on, beside the lane and turned 30 degrees across it, its corner
+    # in the way: the vehicle stops short of it rather than driving on along its line into it.
+    traffic = Traffic(crossroad, TrafficConfig(vehicles=10, walkers=0, mix="calm"), seed=2)
+    run(traffic, 2.0, far_away())
+    i = int(np.argmax(traffic.active & (traffic.paths.length[traffic.route] - traffic.s > 120.0) & (traffic.v > 5.0)))
+    x, z, y, yaw = (float(v[0]) for v in traffic.paths.sample(traffic.route[[i]], traffic.s[[i]] + 40.0))
+    left = np.array([-math.cos(yaw), 0.0, math.sin(yaw)])
+    ego = Ego(np.array([x, y, z]) + left * (traffic.lat[i] + 2.8), np.zeros(3), yaw + math.radians(30.0))
+    traffic.glance[:] = 0.0
+    traffic.trait["glance_rate"][:] = 0.0            # everyone is watching the road
+    nearest = []
+
+    def note(k):
+        fx, fz = math.sin(traffic.yaw[i]), math.cos(traffic.yaw[i])
+        a = np.repeat(np.linspace(-1.0, 1.0, 9), 2) * traffic.half_len[i]
+        b = np.tile([-1.0, 1.0], 9) * traffic.half_wid[i]
+        nearest.append(float(np.min(traffic._ego_gap(traffic.x[i] + a * fx + b * fz, traffic.z[i] + a * fz - b * fx, 0.0))))
+
+    run(traffic, 20.0, ego, note)
+    assert min(nearest) > 0.2
+    assert traffic.v[i] < 0.3

@@ -81,6 +81,9 @@ TERRAIN_TYPES = {
 SURFACES = list(product(WEATHER_MODIFIERS, TERRAIN_TYPES))
 # The car's headlights come on by themselves once the sun is this weak (about 13 degrees up).
 HEADLIGHTS_ON_BELOW = 0.12
+# The drive is over this near the end of its route [m]: before the car runs out of road, not
+# parked in a live lane at the end of it or carried on off the edge of the world.
+ROUTE_END_M = 15.0
 HEADLIGHT_RANGE_M = 42.0
 # How far towards the eye each layer on the road is drawn, so that they never fight (deck: 2).
 MARKS_RANK, LINES_RANK = 2.5, 3
@@ -851,6 +854,37 @@ class Environment:
         size = self.car.dimensions
         return body.pos, body.vel, math.atan2(forward[0], forward[2]), float(size["length"]), float(size["width"]), \
             float(size["height"])
+
+    def _crash_fault(self, hit) -> str:
+        """Whose doing a crash was (see :func:`~src.sim.traffic.collide.crash_fault`)."""
+        from .traffic.collide import crash_fault
+        from .truth import boxes_of
+
+        position, velocity, yaw, length, _, _ = self._ego_box()
+        other_pos = other_vel = None
+        boxes = boxes_of(self) if hit.uid is not None else None
+        if boxes is not None:
+            j = np.flatnonzero(boxes["uid"] == hit.uid)
+            if j.size:
+                j = int(j[0])
+                other_pos = (float(boxes["x"][j]), float(boxes["z"][j]))
+                other_vel = np.array([float(boxes["vx"][j]), float(boxes["vz"][j])])
+        still_for = self.time - self.__dict__.get("_moving_at", self.time)
+        return crash_fault(hit.kind, (float(position[0]), float(position[2])),
+                           np.array([float(velocity[0]), float(velocity[2])]), float(yaw), float(length),
+                           still_for, other_pos, other_vel)
+
+    def _at_route_end(self) -> bool:
+        """Whether the car has come to the end of its route."""
+        if getattr(self, "scenario", None) is not None:
+            return False                          # a level has a finish of its own
+        planner = getattr(self, "_planner", None)
+        route = getattr(getattr(self, "world", None), "route", None)
+        proj = getattr(planner, "_last_projection", None)
+        if route is None or proj is None:
+            return False
+        # (Routes end short of the map's edge, so this is before the car can leave it too.)
+        return float(proj[0]) >= float(route.length) - ROUTE_END_M
 
     def _step_traffic(self):
         """Move traffic on one step; the :class:`~src.sim.traffic.collide.Hit` if the car has struck something."""
@@ -2242,7 +2276,8 @@ class Environment:
             rows.append(("Junk hit", f"{len(struck)} ({sum(float(s['penalty']) for s in struck):,.0f})"))
         crash = getattr(self, "crash", None)
         if crash:
-            rows.append(("Crash", f"hit a {crash.get('what') or crash['kind']} at {crash['speed'] * 2.23694:.0f} mph"))
+            whose = {"not_at_fault": ", not the car's fault", "shared": ", partly the car's fault"}.get(crash.get("fault"), "")
+            rows.append(("Crash", f"hit a {crash.get('what') or crash['kind']} at {crash['speed'] * 2.23694:.0f} mph{whose}"))
         if self.cfg.get("seed") is not None:
             # Read off to drive the same world again (game.py --seed).
             rows.append(("Seed", str(int(self.cfg["seed"]))))
@@ -2659,8 +2694,14 @@ class Environment:
         struck = self._strike_debris() + self._strike_holes() + self._strike_animals()
         for strike in struck:
             step_cost += strike["penalty"]
+        if speed_now >= 0.3 or self.__dict__.get("_moving_at", math.inf) > self.time:
+            self._moving_at = self.time               # (the last time the car was moving)
         if hit is not None:
-            self.crash = {"kind": hit.kind, "penalty": float(self.crash_penalties.get(hit.kind, 0.0)),
+            from .traffic.collide import FAULT_SHARE
+
+            fault = self._crash_fault(hit)
+            self.crash = {"kind": hit.kind, "fault": fault,
+                          "penalty": float(self.crash_penalties.get(hit.kind, 0.0)) * FAULT_SHARE[fault],
                           "what": hit.what or hit.kind,
                           "speed": hit.speed, "position": hit.position, "uid": hit.uid}
             step_cost += self.crash["penalty"]
@@ -2680,6 +2721,9 @@ class Environment:
         elif hit is not None or getattr(self.car, "is_upside_down", False):
             terminated = True
             self.termination_reason = "crash"
+        elif self._at_route_end():
+            terminated = True
+            self.termination_reason = "route_end"
 
         truncated = False
         trunc_reason = None

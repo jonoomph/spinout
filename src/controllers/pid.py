@@ -14,6 +14,7 @@ from .hazards import VEHICLE, Decider, Decision, Gains, Path, Turns
 from .longitudinal import SpeedController, SpeedGains
 from .overtake import PassGains, Passer, RouteAhead
 from src.sim.indicators import route_signals, signal_at
+from src.sim.lane_move import Nudge, nudge_length
 from src.sim.blindspot import blind_spot
 from src.sim.carmodel import mount_pose
 from src.sim.control_api import DriverCommand, TelemetrySnapshot
@@ -73,6 +74,10 @@ def stops_ahead(stops, s_now: float, will_stop=None):
 _GRAVITY: float = 9.81
 # Dry-road tyre friction coefficient used by the physics tyre model.
 _TIRE_MU: float = 1.2
+# How far out of its line [m] the car must be, round something, before its way back waits on the
+# blind-spot monitor (a small easing over within its lane does not).
+HOLD_OUT_FROM = 0.8
+
 # Fraction of axle grip beyond which the tyre model is treated as saturated.
 _MAX_GRIP_USAGE: float = 0.95
 # Below this speed steering cannot produce a meaningful lateral acceleration.
@@ -658,11 +663,35 @@ class PIDDriveController(PIDSteeringController):
         decision = self.decider.step(known, path, s, v, want, side, dt, kerb=self._kerb_room, far=self._far_room,
                                      stop_ahead=stop, line_ahead=line, lines=self._lines(now) if path is not None else None,
                                      pace=pace)
+        decision.nudge = self._hold_out(decision.nudge, s, v)
         planner.nudge = decision.nudge
         speed.set_hazards({who: s + ahead for who, ahead in (decision.stops or {}).items()})
         self._take_turns(v, dt)
         speed.may_go = lambda stop_point: self.turns.clear
         return decision
+
+    def _hold_out(self, nudge, s: float, v: float):
+        """Out of the lane round something, and about to come back: not while the blind-spot
+        monitor shows a vehicle beside the car, or coming up fast, on the side it would come
+        back to.  The line is held where it is a moment longer, and comes back once that side
+        is clear.  (Coming back for something coming the other way is not held: that is the
+        greater danger, and whoever is beside must make room.)"""
+        if nudge is None or self.decider.reason == "back into lane for oncoming traffic":
+            return nudge
+        here = float(nudge.sample(s)[0])
+        if abs(here) < HOLD_OUT_FROM:
+            return nudge
+        later = float(nudge.sample(s + max(2.0 * v, 8.0))[0])
+        if abs(later) > abs(here) - 0.2:
+            return nudge                                     # not on its way back
+        seen = blind_spot(self._env)
+        if not (seen.right if here > 0.0 else seen.left):
+            return nudge
+        held = Nudge(start_s=s, start_offset=here, offset=here, length=1.0, back_s=s + max(v, 4.0),
+                     back_length=float(nudge_length(here, v, self.decider.gains.lat_accel)))
+        self.decider.nudge = held
+        self.decider.reason = "waiting for a gap to get back in"
+        return held
 
     def _path(self, planner, s: float, speed: float) -> Optional[Path]:
         """The road's own line ahead, about the front of the car (without what the decider has eased it over)."""
@@ -729,6 +758,11 @@ class PIDDriveController(PIDSteeringController):
             distance, speed, kind = decision.joining
             self.lead = Lead(distance, speed, telemetry.state.v_ego - speed, kind)
         self._pass(telemetry, dt)
+        home = self.passer.home_lead
+        if home is not None and (self.lead is None or home[0] < self.lead.distance):
+            # Out passing and coming back: what is in the lane it is coming back to.
+            distance, speed, kind = home
+            self.lead = Lead(distance, speed, telemetry.state.v_ego - speed, kind)
         if manual.throttle > self.pedal_deadband or manual.brake > self.pedal_deadband:
             # The driver has the pedals; start afresh when they let go.
             self.speed.reset()

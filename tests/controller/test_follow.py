@@ -138,3 +138,10 @@ def test_one_that_has_gone_round_the_corner_is_a_street_away_not_off_the_nose(mo
     assert lead.speed == pytest.approx(7.0, abs=0.3)
     # ...so pulling away from the stop line is not held back for it.
     assert follow_accel(lead, 1.0, finder.gains) > 1.5
+
+
+def test_never_closes_up_on_a_lead_nearer_than_it_would_stand_behind():
+    # A van turning out just in front, pulling away: followed at a walk, not driven up to its bumper.
+    gains = FollowGains()
+    for v, lead_v in [(2.0, 6.0), (5.0, 9.0), (0.5, 3.0)]:
+        assert follow_accel(Lead(0.5 * gains.standstill, lead_v, v - lead_v), v, gains) <= 0.0

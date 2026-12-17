@@ -262,6 +262,10 @@ def follow_accel(lead: Lead, v: float, gains: FollowGains) -> float:
             accel = min(accel, needed)
     if lead.distance < g.standstill and lead_v < 0.5:
         accel = min(accel, -1.0)
+    if lead.distance < g.standstill:
+        # Nearer than it would stand behind it: never closer still, however fast it is pulling
+        # away (a van turning out in front, followed at its bumper, was caught on its corner).
+        accel = min(accel, 0.0)
     return accel
 
 

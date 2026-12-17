@@ -293,6 +293,8 @@ def build_world(
     homes = [b.center for b in (world.buildings or {}).get("instances", [])]
     world.walls = list(getattr(network, "walls", ())) if plain else plan_walls(built, convention, np.asarray(homes, dtype=float).reshape(-1, 2))
     wall_mesh, world.wall_boxes = build_walls(built, world.walls)
+    # Room beside the line to go round things in ends at a wall, wherever it stands.
+    route.narrow_for_walls(world.wall_boxes, convention)
     world.streetscape = np.concatenate([world.streetscape, wall_mesh])
     # Ponds go where nothing else is, after the buildings and before the trees.
     from ..water import dig_ponds

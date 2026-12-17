@@ -179,3 +179,21 @@ def test_car_drives_round_a_lane_closure_without_touching_a_cone():
     assert nearest > 1.3
     assert lane_error < 0.6
     assert CLOSURE_TAPER > 30.0
+
+
+def test_the_drive_is_over_at_the_end_of_the_route_before_the_edge_of_the_map():
+    # Not parked in a live lane at the end of it, nor driven on off the edge of the world.
+    env = Environment({"seed": 0, "world": "test_flat", "weather": "dry", "dt": 0.01, "substeps": 3, "debris": "none",
+                       "traffic": {"vehicles": 0, "walkers": 0, "mix": "calm"}, "parked": "none"}, mode="train")
+    env.reset(seed=0)
+    controller = PIDDriveController()
+    controller.attach(env)
+    env.attach_controller(controller)
+    controller.enable()
+    route = env.world.route
+    terminated = False
+    while env.time < 120.0 and not terminated:
+        _, _, terminated, _, _ = env.step(None)
+    assert env.termination_reason == "route_end"
+    assert env._planner._last_projection[0] > route.length - 20.0
+    assert env.crash is None

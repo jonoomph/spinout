@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from src.sim.environment import Environment
-from src.sim.traffic.collide import CRASH_PENALTIES, Obstacles, find_hit
+from src.sim.traffic.collide import CRASH_PENALTIES, Obstacles, crash_fault, find_hit
 
 CAR = dict(yaw=0.0, half_len=2.3, half_wid=0.9, bottom=0.0, height=1.5)
 STILL = np.zeros(3)
@@ -222,3 +222,26 @@ def test_an_ordinary_drive_does_not_crash():
     for _ in range(60 * 20):
         _, _, terminated, truncated, info = env.step(None, [])
         assert not terminated, info.get("crash")
+
+
+def _fault(kind="vehicle", ego_vel=(0.0, 0.0), other=(0.0, 0.0), other_vel=(0.0, 0.0), still_for=0.0):
+    # The car at the origin heading +z (yaw 0: forward is +z, left is -x).
+    return crash_fault(kind, (0.0, 0.0), np.array(ego_vel, dtype=float), 0.0, 4.6, still_for,
+                       other, np.array(other_vel, dtype=float))
+
+
+def test_whose_fault_a_crash_was():
+    # Driving into something standing, or into the back of a car: the car's doing.
+    assert _fault("wall", ego_vel=(0.0, 10.0), other=None, other_vel=None) == "at_fault"
+    assert _fault(ego_vel=(0.0, 10.0), other=(0.0, 5.0), other_vel=(0.0, 2.0)) == "at_fault"
+    # Struck while standing a while (waiting to turn, in a queue): not its doing.
+    assert _fault(other=(0.0, -5.0), other_vel=(0.0, 8.0), still_for=3.0) == "not_at_fault"
+    assert _fault("wall", still_for=3.0, other=None, other_vel=None) == "at_fault"
+    # Run into from behind, or side-swiped, while keeping to its line: not its doing.
+    assert _fault(ego_vel=(0.0, 10.0), other=(0.0, -5.0), other_vel=(0.0, 18.0)) == "not_at_fault"
+    assert _fault(ego_vel=(0.0, 10.0), other=(-2.0, 0.0), other_vel=(3.0, 10.0)) == "not_at_fault"
+    # ...but moving over into the one beside it: shared.
+    assert _fault(ego_vel=(-0.6, 10.0), other=(-2.0, 0.0), other_vel=(3.0, 10.0)) == "shared"
+    # Hit on the nose by someone running across: the car's doing, unless it had stopped.
+    assert _fault("person", ego_vel=(0.0, 5.0), other=(0.0, 3.0), other_vel=(-3.0, 0.0)) == "at_fault"
+    assert _fault("person", other=(0.0, 3.0), other_vel=(-3.0, 0.0), still_for=1.5) == "not_at_fault"
