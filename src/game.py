@@ -185,8 +185,8 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Drive in SPINOUT.")
     parser.add_argument("--scenario", help="drive a scenario level instead of a random world "
                         "(cones, crossing or crowd; see src/sim/scenario.py)")
-    parser.add_argument("--seed", type=int, help="drive the world with this seed again "
-                        "(the pause screen shows each drive's seed)")
+    parser.add_argument("--seed", type=int, help="drive the world with this seed again, first "
+                        "(the pause screen shows each drive's seed; R then starts a new one)")
     parser.add_argument("--road", help="the road: asphalt, concrete, gravel, dirt_trail or gravel_trail "
                         "(a trail is a one-lane country road)")
     parser.add_argument("--ground", help="the ground: grass, sand, dirt or snow (snow puts snow on the roads)")
@@ -269,8 +269,8 @@ def main(argv=None) -> None:
     seed_click = SeedClick()
 
     def restart() -> None:
-        # The same drive again when a seed was asked for; otherwise a new one.
-        seed = args.seed if args.seed is not None else new_seed()
+        # Always a new one: a seed asked for (--seed) is the first drive's, not every drive's.
+        seed = new_seed()
         drive.end(env, "restart")
         if not rebuild(env, seed):
             nonlocal done
