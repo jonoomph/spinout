@@ -75,7 +75,9 @@ def test_if_ffmpeg_stops_recording_stops_says_so_and_leaves_no_file(tmp_path, mo
     monkeypatch.setattr(rec, "encoder", lambda: ([], ["-c:v", "no_such_encoder"]))     # ffmpeg gives up
     env = _env()
     _record(env, clock, frames=5)              # frames reach ffmpeg a few late
-    env.recorder._ffmpeg.wait(timeout=10)
+    recorder = env.__dict__.get("recorder")
+    if recorder is not None:                   # (on a quick machine ffmpeg has given up, and been noticed, by now)
+        recorder._ffmpeg.wait(timeout=10)
     for _ in range(3):
         clock.now += 1 / 60
         env.step(None, [])
