@@ -7,7 +7,7 @@ from torch.utils.data import DataLoader
 from torch.nn.utils.rnn import pad_sequence
 
 from .model import vision, DrivingModel, _MEAN, _STD
-from .pid_plan import SIZE
+from .pid_plan import SCALE, SIZE
 
 
 class Camera(nn.Module):
@@ -25,18 +25,24 @@ class Camera(nn.Module):
 
 
 class Planner(L.LightningModule):
-    def __init__(self):
+    def __init__(self, absolute_speed=False):
         super().__init__()
         self.project = nn.Sequential(nn.Conv2d(2 * DrivingModel.FEATURES, 8, 1), nn.SiLU(),
                                      nn.Flatten(), nn.Linear(8 * 6 * 16, 128), nn.LayerNorm(128))
         self.lstm = nn.LSTM(128 + 3, 128, batch_first=True)
         self.plan = nn.Linear(128, SIZE)
+        # Output stays compatible with both PID and the existing labels. With this
+        # skip connection the linear layer must predict absolute speed at each tick.
+        conversion = torch.zeros(SIZE)
+        if absolute_speed:
+            conversion[4::4] = 30. / float(SCALE[1])
+        self.register_buffer("speed_conversion", conversion, persistent=False)
 
     def forward(self, maps, scalars, state=None):
         b, t = scalars.shape[:2]
         features = self.project(maps.float()).reshape(b, t, -1)
         h, state = self.lstm(torch.cat((features, scalars * 3), -1), state)
-        return self.plan(h), state
+        return self.plan(h) - scalars[..., :1] * self.speed_conversion, state
 
     def training_step(self, batch, batch_idx):
         maps, scalars, y, valid = batch
@@ -70,7 +76,7 @@ def batch(rows):
     return maps, scalars, targets, torch.arange(maps.size(1), device=maps.device)[None] < lengths[:, None]
 
 
-def fit(data, folder, steps, distance=False):
+def fit(data, folder, steps, distance=False, absolute_speed=False):
     L.seed_everything(41)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     camera = Camera().to(device).eval().requires_grad_(False)
@@ -79,7 +85,7 @@ def fit(data, folder, steps, distance=False):
         images = [torch.from_numpy(v).split(32) for v in (road, wide)]
         maps = torch.cat([camera(a.to(device), b.to(device)).half() for a, b in zip(*images)])
         episodes.append((maps, torch.from_numpy(values).to(device), torch.from_numpy(y).to(device)))
-    planner = Planner()
+    planner = Planner(absolute_speed)
     trainer = L.Trainer(max_steps=steps, devices=1, gradient_clip_val=1., logger=False,
                         enable_checkpointing=False, enable_progress_bar=False, enable_model_summary=False)
     trainer.fit(planner, DataLoader(episodes, batch_size=2, shuffle=True, collate_fn=batch))

@@ -46,7 +46,7 @@ def place(env, seed, kind):
     return spot
 
 
-def demonstration(seed, template, kind=None, distance=False):
+def demonstration(seed, template, kind=None, distance=False, steering_noise=None):
     from src.controllers.pid import PIDDriveController
     from src.sim.device import Device
 
@@ -59,7 +59,13 @@ def demonstration(seed, template, kind=None, distance=False):
             if collecting:
                 rows.append((*views(), pid_plan.sensors(telemetry.state), pid_plan.label(telemetry, env._planner if distance else None)))
                 trace.append(errors(telemetry))
-            return super().step(telemetry, manual)
+            command = super().step(telemetry, manual)
+            if steering_noise is not None and collecting and telemetry.state.v_ego > 3:
+                # Perturb the real car only after saving the clean expert plan.
+                gain = self.steer_gain(telemetry.state.v_ego)
+                command.steer += steering_noise[len(rows) - 1] / max(gain, 10.)
+                return command.clipped()
+            return command
 
     teacher = Teacher(control_rate_hz=10.)
     env.attach_controller(teacher)

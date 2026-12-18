@@ -251,3 +251,19 @@ The lane viewer prefers `training/runs/lane-pid/distance.onnx` when available. S
 The distance model predicts curvature at 2 m intervals out to 60 m. Its blue curve shows the road path even at a standstill. Its speed, acceleration and road bank estimates still cover three seconds. The controller samples the same curvature at distances derived from predicted speed. A long blue line does not imply permission to proceed past a stop. The original model still draws only the path it predicted.
 
 Run `training.check_distance` after training both variants for a paired comparison on three expert drives. It measures lateral error at equal distances along the curves in the vehicle frame. The older forecast often ends before the measurement point. The matched counts exclude those frames. For a separate diagnostic, `training.pid_trace` logs the original time-based driver's outputs and PID requests on three fresh drives to CSV.
+
+### One-road smoke test
+
+Country seed 102 in lane mode has bends and no junctions, lights, signs or traffic. The first three commands train independent models from ImageNet on the same road. The fourth checks delays for the final model. The last command previews it.
+
+```bash
+training/.venv/bin/python -m training.one_road
+training/.venv/bin/python -m training.one_road --disturbances 6
+training/.venv/bin/python -m training.one_road --disturbances 6 --absolute-speed
+training/.venv/bin/python -m training.one_road --disturbances 6 --absolute-speed --verify
+training/.venv/bin/python -m training.watch --lane country --seed 102 --checkpoint training/runs/one-road/noise-6/absolute/distance.onnx
+```
+
+Each run uses 500 updates on full drives. The disturbance count adds seeded expert drives with a new steering bias every 1.5 seconds above 3 m/s. Labels come from the expert before the disturbance. The absolute-speed model predicts speed directly and converts it back to the same controller interface inside the exported graph. To restore its PyTorch weights use `Planner(absolute_speed=True)`.
+
+Outputs are under `training/runs/one-road`. The optional prior baseline is the multi-road distance checkpoint. The two assisted diagnostics replace only one part of the plan with teacher values. Only the joint trial uses both learned controls unaided. Use `--score-only` with the same model options to rescore a saved export. After scoring, `--verify` measures time to the expert's 40-second finish station with fixed inference delays of zero, one and two simulation frames.

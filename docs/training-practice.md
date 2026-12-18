@@ -183,3 +183,19 @@ The distance variant changes the curvature labels from 0–3 seconds to 0–60 m
 On 1,200 expert frames from country seeds 101–103, the new line averaged 1.56 m lateral error at 30 m versus 2.61 m for a straight line. Where the reference was over 2 m to either side at 30 m, the new model got the side right on 575/583 frames. These frames are correlated. On the 943 frames where the earlier model reached 30 m, error increased from 1.18 to 1.29 m. For the 934 consecutive matched pairs the 95th percentile absolute change in signed error at 30 m fell from 0.78 to 0.63 m per tick. At 60 m the new prediction averaged 6.23 m error across all frames.
 
 Neither variant passed a qualifying drive. Median seconds before first problem changed from 8.50 to 8.20, stationary finishes from two to three and recoveries from 1/11 to 0/11. The longer view is useful for diagnosis. It does not establish improved driving. Next compare learned curvature with expert speed and expert curvature with learned speed on identical roads, scoring both as assisted diagnostics.
+
+### Matching one uninterrupted road
+
+Country seed 102, 40 seconds from rest, no junctions or traffic. All models used the same 60 m curve format and controllers. Each fresh fit used 500 updates and the same initialization. Six disturbed drives added to the original demonstration gave the model practice correcting small offsets. The final run changed only the speed parameterization on those same seven lessons.
+
+| Unassisted driver | Progress | Worst offset | Speed MAE | Road-wheel angle MAE |
+|---|---:|---:|---:|---:|
+| Previous multi-road model | 16.5 m | 0.08 m | 6.06 m/s | 0.397° |
+| One demonstration | 273.0 m, crash at 22.97 s | 9.35 m | 0.94 m/s | 0.209° |
+| Plus six disturbed drives | 489.4 m | 0.12 m | 1.20 m/s | 0.138° |
+| Same seven drives, absolute speed | 525.1 m | 0.22 m | 0.34 m/s | 0.125° |
+| Expert plan through PID | 538.8 m | 0.15 m | — | — |
+
+Errors compare vehicle measurements at matching road stations sampled at 10 Hz over the portion reached. Check progress before interpreting errors. The assisted steering-only test with expert speed reduced worst offset from 5.42 m to 0.23 m after adding disturbances. With expert steering the absolute speed model covered 524.8 m.
+
+With both controls learned, the absolute speed model reached the expert finish station in 40.87 s. Fixed delays of one and two 60 Hz frames gave 40.88 and 40.95 s. This is a memorization test on one road. It establishes neither performance in a new scene nor stability under variable inference latency.
