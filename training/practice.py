@@ -34,12 +34,12 @@ def drive(path, scene, seconds, expert=False, prefix=None):
             # Advance the *new* network's memory using the original history.
             driver.predict()
             command = DriverCommand(*prefix["commands"][len(commands)])
-            target = (np.nan,) * 3
+            target = driver.unlabeled()
         elif expert:
             command, target = driver.expert_sample(telemetry, manual)
         else:
             command = driver.command(telemetry, manual)
-            target = (np.nan,) * 3
+            target = driver.unlabeled()
         commands.append((command.steer, command.throttle, command.brake))
         x.append(driver.features)
         y.append(target)
@@ -298,6 +298,9 @@ def main():
     parser.add_argument("--buffer", type=int, default=20, help="maximum recovery episodes in addition to the expert drives")
     parser.add_argument("--lesson", choices=("rewind", "correct", "disturb"), default="rewind",
                         help="rewind once, repeatedly correct, or also inject seeded driving errors")
+    plans = parser.add_mutually_exclusive_group()
+    plans.add_argument("--plan", action="store_true", help="train future path and road geometry with control")
+    plans.add_argument("--plan-probe", type=Path, help="freeze an existing 12-input policy and fit only its plan head")
     parser.add_argument("--guard-stops", action="store_true", help="ask the expert to demonstrate planned stops")
     parser.add_argument("--control", action="store_true", help="compare with equal updates on repeated original drives")
     args = parser.parse_args()
@@ -313,7 +316,17 @@ def main():
     if args.encoder:
         encoder.load_state_dict(torch.load(args.encoder, map_location="cpu", weights_only=True))
     encoder.eval().requires_grad_(False)
-    policy = Policy()
+    policy = Policy(planning=args.plan or args.plan_probe is not None,
+                    feedback=args.plan)
+    if args.plan_probe:
+        if not args.encoder:
+            parser.error("--plan-probe needs the original --encoder")
+        weights = torch.load(args.plan_probe, map_location="cpu", weights_only=True)
+        missing, unexpected = policy.load_state_dict(weights, strict=False)
+        if set(missing) != {"plan.weight", "plan.bias"} or unexpected:
+            parser.error("--plan-probe expects a complete control-only policy")
+        policy.requires_grad_(False)
+        policy.plan.requires_grad_(True)
     initial = args.out / "initial.onnx"
     export_stream(initial, encoder, policy)
     random_scenes = extra_scenes(args.extra_scenes + args.holdout, args.seed)

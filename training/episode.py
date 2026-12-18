@@ -10,21 +10,27 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
 
 from .model import DrivingModel
+from . import plan
 from .sim import SCALARS, SIZE
 
 
 class Policy(nn.Module):
-    def __init__(self, hidden=128):
+    def __init__(self, hidden=128, *, planning=False, feedback=False):
         super().__init__()
         self.project = nn.Sequential(nn.Linear(2 * DrivingModel.FEATURES, hidden), nn.LayerNorm(hidden), nn.SiLU())
-        self.lstm = nn.LSTM(hidden + len(SCALARS), hidden, batch_first=True)
+        self.scalar_count = len(SCALARS) + (2 if feedback else 0)
+        self.plan = nn.Linear(hidden, plan.SIZE) if planning else None
+        self.lstm = nn.LSTM(hidden + self.scalar_count, hidden, batch_first=True)
         self.out = nn.Linear(hidden, 3)
 
     def forward(self, features, state=None):
-        vision, scalars = features.split([2 * DrivingModel.FEATURES, len(SCALARS)], dim=-1)
+        vision, scalars = features.split([2 * DrivingModel.FEATURES, self.scalar_count], dim=-1)
         x = torch.cat([self.project(vision), 3 * scalars], dim=-1)
         h, state = self.lstm(x, state)
-        return self.out(h), state
+        actions = self.out(h)
+        if self.plan is not None:
+            actions = torch.cat((actions, self.plan(h)), dim=-1)
+        return actions, state
 
 
 class Stream(nn.Module):
@@ -32,25 +38,33 @@ class Stream(nn.Module):
     def __init__(self, encoder, policy):
         super().__init__()
         self.encoder, self.policy = encoder, policy
+        self.register_buffer("scale", torch.from_numpy(plan.SCALE))
 
     def forward(self, road, wide, scalars, memory):
         enc = self.encoder
         features = torch.cat((enc._see(enc.road, road), enc._see(enc.wide, wide), scalars), dim=1)
         state = memory.unsqueeze(0).chunk(2, dim=2)
         raw, (h, c) = self.policy(features.unsqueeze(1), state)
-        lat, accel, stop = raw[:, 0].unbind(1)
+        lat, accel, stop = raw[:, 0, :3].unbind(1)
         # The driver ignores the two uncertainty columns for this deterministic policy.
         zero = torch.zeros_like(lat)
-        return torch.stack((lat, zero, accel, zero, stop), 1), torch.cat((h[0], c[0]), 1), features
+        result = torch.stack((lat, zero, accel, zero, stop), 1), torch.cat((h[0], c[0]), 1), features
+        if self.policy.plan is None:
+            return result
+        future = raw[:, 0, 3:].reshape(-1, *plan.SHAPE) * self.scale
+        return (*result, torch.cat((future[..., :9], future[..., 9:].sigmoid()), dim=-1))
 
 
 def export_stream(path, encoder, policy):
     width, height = SIZE
     picture = torch.zeros(1, height, width, 3, dtype=torch.uint8)
-    example = (picture, picture, torch.zeros(1, len(SCALARS)), torch.zeros(1, 2 * policy.lstm.hidden_size))
+    example = (picture, picture, torch.zeros(1, policy.scalar_count), torch.zeros(1, 2 * policy.lstm.hidden_size))
     stream = Stream(encoder, policy).cpu().eval()
+    outputs = ["out", "next_memory", "features"]
+    if policy.plan is not None:
+        outputs.append("plan")
     torch.onnx.export(stream, example, str(path), input_names=["road", "wide", "scalars", "memory"],
-                      output_names=["out", "next_memory", "features"], external_data=False)
+                      output_names=outputs, external_data=False)
 
 
 def batch_episodes(episodes):
@@ -60,10 +74,19 @@ def batch_episodes(episodes):
 
 
 def imitation(predictions, targets):
-    valid = targets.isfinite().all(dim=-1)
+    valid = targets[..., :3].isfinite().all(dim=-1)
     out, y = predictions[valid], targets[valid]
-    return (F.smooth_l1_loss(out[:, :2], y[:, :2], beta=0.1)
+    loss = (F.smooth_l1_loss(out[:, :2], y[:, :2], beta=0.1)
             + 0.2 * F.binary_cross_entropy_with_logits(out[:, 2], y[:, 2], pos_weight=out.new_tensor(5.0)))
+
+    if out.size(-1) == 3:
+        return loss
+    future = out[:, 3:].reshape(-1, *plan.SHAPE)
+    labels = y[:, 3:].reshape_as(future) / out.new_tensor(plan.SCALE)
+    mask = labels[..., :9].isfinite()
+    geometry = F.smooth_l1_loss(future[..., :9][mask], labels[..., :9][mask], beta=.05)
+    present = F.binary_cross_entropy_with_logits(future[..., 9:], labels[..., 9:])
+    return loss + geometry + .05 * present
 
 
 class Learner(L.LightningModule):

@@ -137,7 +137,7 @@ def test_expert_takeover_holds_the_speed_plan(monkeypatch):
     from training.sim import model_controller
 
     scalars = SimpleNamespace(name="scalars", shape=[1, len(SCALARS)])
-    session = SimpleNamespace(get_inputs=lambda: [scalars])
+    session = SimpleNamespace(get_outputs=lambda: [], get_inputs=lambda: [scalars])
     monkeypatch.setattr(ort, "InferenceSession", lambda *args, **kwargs: session)
     driver = model_controller("unused")
     assert not driver.controls_speed

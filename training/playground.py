@@ -86,7 +86,7 @@ def lesson_drive(path, scene, seconds, seed, disturbances, guard_stops=False):
         elif driver.expert and lesson.recovery is None:
             driver.hand_back()
 
-        target = (np.nan,) * 3
+        target = driver.unlabeled()
         if driver.expert:
             command, target = driver.expert_sample(telemetry, manual)
         else:
@@ -103,19 +103,19 @@ def lesson_drive(path, scene, seconds, seed, disturbances, guard_stops=False):
     driver.enable()
     report = _drive(env, seconds, lambda: None)
     y = completed_labels(labels, lesson.events, report)
-    report.update(lesson_seed=seed, events=lesson.events, supervised_ticks=int(np.isfinite(y).all(1).sum()))
+    report.update(lesson_seed=seed, events=lesson.events, supervised_ticks=int(np.isfinite(y[:, :3]).all(1).sum()))
     return dict(report=report, x=np.stack(features), y=y)
 
 
 def completed_labels(labels, events, report):
     """Fail closed on unsafe drives and discard any unfinished takeover."""
-    y = np.full((len(labels), 3), np.nan, dtype=np.float32)
+    y = np.full((len(labels), len(labels[0])), np.nan, dtype=np.float32)
     if report["violations"] or report["crash"] or report["ended"] not in ("time", "route_end"):
         return y
     for event in events:
         if "handback" in event:
             span = slice(event["tick"], event["handback"])
             values = np.asarray(labels[span], dtype=np.float32)
-            if np.isfinite(values).all():
+            if np.isfinite(values[:, :3]).all():
                 y[span] = values
     return y

@@ -112,6 +112,28 @@ Only completed expert intervals with finite labels contribute to the loss. Crash
 training/.venv/bin/python -m training.watch --seed 1
 ```
 
-This loads the local `training/runs/overnight-1218/round-28.onnx` checkpoint. Use `--checkpoint PATH.onnx` for another exported driving policy. Checkpoints are excluded from Git. Press Space at the loading screen to start with the model engaged. Press S to toggle model control, R for another scene or Esc to pause. The default uses empty roads in dry daylight. Add `--traffic` for normal game conditions. Custom controller sessions cannot be replayed with the built-in expert.
+This prefers the local `training/runs/plan-28/round-0.onnx` forecast version of checkpoint 28 when present and otherwise uses `training/runs/overnight-1218/round-28.onnx`. Use `--checkpoint PATH.onnx` for another exported driving policy. Checkpoints are excluded from Git. Press Space at the loading screen to start with the model engaged. Press S to toggle model control, R for another scene or Esc to pause. The default uses empty roads in dry daylight. Add `--traffic` for normal game conditions. Custom controller sessions cannot be replayed with the built-in expert.
 
 Watch mode polls for completed commands at 60 Hz. It captures both cameras on the game thread at 10 Hz and runs ONNX in one background worker. The car holds the previous command until a new prediction is ready. A slow prediction can delay capture, and inference latency can change the trajectory. Training and checkpoint scoring keep synchronous per-tick inference for reproducibility.
+
+### Preview a future plan
+
+With a planning checkpoint, the speed card shows the current maneuver. The **solid blue** forecast and **dashed green** planner reference use the same camera pose and timestamp. A **red bar** marks where predicted speed first drops to 0.5 m/s or below. This is a forecast of stopping, not a sign detector. Press **P** to cycle through comparison, forecast alone, forecast with white lane lines, forecast with gold pavement edges, and the original simulator guide. The onboard cameras exclude all overlays.
+
+Fit a diagnostic output to the frozen checkpoint 28 LSTM with its matching encoder. This estimates the planner's future from the existing recurrent state. The separate steering and pedal outputs continue to drive. The predicted line can disagree with the path the car actually takes.
+
+```bash
+training/.venv/bin/python -m training.practice --plan-probe training/runs/overnight-1218/round-28.pt \
+  --encoder training/runs/probe/turns/base/base.pt --steps 1200 --rounds 0 --out training/runs/plan-28
+training/.venv/bin/python -m training.watch --seed 1
+```
+
+To train the control and forecast outputs together, use the following experiment. It adds steering angle and yaw rate to the existing camera, navigation and vehicle inputs. The map geometry and speed plan are expert targets only.
+
+```bash
+training/.venv/bin/python -m training.practice --plan --lesson disturb --holdout 5 \
+  --encoder training/runs/probe/turns/base/base.pt --out training/runs/plan-preview
+training/.venv/bin/python -m training.watch --checkpoint training/runs/plan-preview/round-1.onnx --seed 1
+```
+
+The ONNX `plan` output has 13 samples and 13 columns per sample. Columns 0–4 give forward and right displacement in metres, speed in m/s, acceleration in m/s² and heading in radians relative to the capture pose. These use the time grid in `training/plan.py` out to 4.73 seconds. Columns 5–8 give rightward offsets in metres for the left and right lane markings and pavement edges. Columns 9–12 estimate their availability. Boundaries use a spatial grid out to 31.7 metres so they remain visible when stopped. Missing geometry is masked individually. The forecast does not feed back into the controller.

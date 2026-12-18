@@ -259,6 +259,7 @@ class Hud:
             parts.append(f"{int(round(info.rpm / 50.0) * 50):,} rpm")
         sub = _text(self.small, "  ·  ".join(parts), DIM) if parts else None
         driver = _text(self.medium, info.driver, ACCENT if info.auto else (AMBER if info.override else INK))
+        width = max(width, driver.get_width() + 2 * pad_x + int(20 * u))
         gap = int(8 * u)
         height = pad_top + speed.get_height() + (sub.get_height() if sub else 0) + 2 * gap + driver.get_height() + pad_bottom
         surf = _round_rect((width, height), 12 * u, GLASS, EDGE)

@@ -233,7 +233,8 @@ def main(argv=None, *, driver=None, config=None) -> None:
     if driver is not None:
         controller.enable()
         pygame.display.set_caption(f"SPINOUT — {driver.name}")
-        env.hud_note(driver.name, "engaged")
+        preview = getattr(driver, "preview", None)
+        env.hud_note(driver.name, "engaged" if preview is None else f"P  {preview.modes[0]}")
         print(f"{driver.name} engaged")
 
     # Every drive is recorded so it can be replayed exactly (tools/replay.py);
@@ -338,7 +339,9 @@ def main(argv=None, *, driver=None, config=None) -> None:
             if event.type == pygame.QUIT:
                 done = True
             elif event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_o:
+                if event.key == pygame.K_p and getattr(controller, "preview", None) is not None:
+                    env.hud_note("P  Preview", controller.preview.cycle())
+                elif event.key == pygame.K_o:
                     if openpilot is None:
                         openpilot = _start_openpilot()
                     if openpilot is not None:

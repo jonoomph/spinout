@@ -269,6 +269,11 @@ def model_controller(onnx_path: str, mode: str = "full", *, lesson=None, interac
             options.intra_op_num_threads = 6 if interactive else 2
             self.session = ort.InferenceSession(onnx_path, options, providers=["CPUExecutionProvider"])
             inputs = {i.name: i.shape for i in self.session.get_inputs()}
+            self.planning = any(o.name == "plan" for o in self.session.get_outputs())
+            self.preview = None
+            if self.planning and interactive:
+                from .preview import Preview
+                self.preview = Preview()
             self.with_feedback = inputs["scalars"][1] == len(SCALARS) + 2
             self.memory = np.zeros((1, inputs["memory"][1]), np.float32) if "memory" in inputs else None
             self.device = self.views = self._pedals = None
@@ -312,6 +317,8 @@ def model_controller(onnx_path: str, mode: str = "full", *, lesson=None, interac
             if self.pending is not None:
                 self.pending.cancel()
                 self.pending = None
+            if self.preview is not None:
+                self.preview.clear()
             self.held = DriverCommand()
             self.next_capture = 0.
             self._pedals = None
@@ -328,6 +335,10 @@ def model_controller(onnx_path: str, mode: str = "full", *, lesson=None, interac
                 self.worker.shutdown(wait=False, cancel_futures=True)
                 self.worker = None
 
+        def unlabeled(self):
+            from .plan import SIZE as plan_size
+            return np.full(3 + (plan_size if self.planning else 0), np.nan, dtype=np.float32)
+
         def expert_sample(self, telemetry, manual):
             """Watch one PID tick and label the pre-action frame with its request."""
             if not self.expert or self._env.time >= self.expert_until:
@@ -336,6 +347,9 @@ def model_controller(onnx_path: str, mode: str = "full", *, lesson=None, interac
             command = super().step(telemetry, manual)
             target = (lateral_accel(self.device.curvature_of(command.steer), frame.speed),
                       self.speed.last_request, self.speed.standing)
+            if self.planning:
+                from .plan import targets
+                target = np.concatenate((target, targets(self.device).ravel()))
             return command, target
 
         def hand_back(self):
@@ -354,7 +368,10 @@ def model_controller(onnx_path: str, mode: str = "full", *, lesson=None, interac
             # Only ONNX runs off-thread. OpenGL and controller state stay on
             # the game thread. Never queue stale frames behind a slow inference.
             if self.pending is not None and self.pending.done():
-                out = self.unpack(self.pending.result())
+                outputs = self.pending.result()
+                out = self.unpack(outputs)
+                if self.preview is not None:
+                    self.preview.update(self.captured_frame, outputs[3][0], self.reference)
                 self.pending = None
                 self.held = self.controls(self.captured_frame, out, self.captured_telemetry, manual)
             if self.pending is None and self._env.time + 1e-9 >= self.next_capture:
@@ -363,6 +380,8 @@ def model_controller(onnx_path: str, mode: str = "full", *, lesson=None, interac
                 self.captured_frame, inputs = self.capture()
                 self.captured_telemetry = telemetry
                 self.pending = self.worker.submit(self.session.run, None, inputs)
+                if self.preview is not None:
+                    self.reference = self.device.future_path()[0]
                 self.next_capture = self._env.time + 1 / FPS
             return self.held
 

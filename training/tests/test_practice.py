@@ -98,7 +98,7 @@ def test_live_driver_holds_commands_and_discards_late_results(monkeypatch):
 
     from training.sim import model_controller
 
-    session = SimpleNamespace(get_inputs=lambda: [SimpleNamespace(name="scalars", shape=[1, len(SCALARS)]),
+    session = SimpleNamespace(get_outputs=lambda: [], get_inputs=lambda: [SimpleNamespace(name="scalars", shape=[1, len(SCALARS)]),
                                                   SimpleNamespace(name="memory", shape=[1, 4])], run=None)
     monkeypatch.setattr(ort, "InferenceSession", lambda *args, **kwargs: session)
     driver = model_controller("test.onnx", interactive=True)

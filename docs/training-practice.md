@@ -71,3 +71,9 @@ In 215 rounds the run processed 1,290 generated scenes, accepted 1,150 expert dr
 Round 28 was selected for viewing by crash count. These results give no evidence of reliable lane following. The next experiment should expose predicted geometry and speeds to distinguish perception errors from control errors. Local reports and checkpoints are under `training/runs/overnight-1218`.
 
 The watch app originally blocked the display on inference. On seed 1 at 4K the asynchronous version averaged 59.9 FPS versus 40.2 with synchronous inference, while predicting ten times per second. Use synchronous evaluation for checkpoint comparisons.
+
+## Forecast experiment
+
+With the same five practice scenes and update budget, the joint forecast and control model reached a first trigger at a median 2.92 seconds after imitation and 3.02 after one disturbance round. The earlier disturbance model reached 10.02 seconds. On the five reserved scenes the new model reached 3.62 seconds versus 4.72 for the earlier model, with three crashes versus five. Neither passed a scene. The experiment changed the loss, feedback inputs and initialization together, so the cause of the earlier deviations is unresolved.
+
+For a diagnostic comparison we froze checkpoint 28 and fitted only a forecast layer for 1,200 updates on five demonstrations. Across 12 synthetic recurrent ticks the exported commands, camera features and memory were identical to the original. The forecast estimates the planner target from the LSTM state. It does not reconstruct an internal trajectory used by the original policy. See [preview controls and reproduction](../training/README.md#preview-a-future-plan).

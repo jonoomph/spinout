@@ -1864,7 +1864,10 @@ class Environment:
         return cached[1]
 
     def _render_driving_line(self, mvp) -> None:
-        verts = self._driving_line_vertices()
+        preview = getattr(self._controller, "preview", None)
+        verts = preview.vertices(self) if preview is not None and self._controller.enabled else None
+        if verts is None:
+            verts = self._driving_line_vertices()
         if verts.size == 0:
             return
         rc = self.render_ctx
@@ -1878,7 +1881,9 @@ class Environment:
             rc.driving_line_vao = rc.ctx.vertex_array(
                 rc.prog, rc.driving_line_vbo, "in_vert", "in_color"
             )
-        data = verts.tobytes()[:capacity]
+        data = verts.tobytes()
+        if len(data) > rc.driving_line_vbo.size:
+            rc.driving_line_vbo.orphan(len(data))
         rc.driving_line_vbo.write(data)
         # A guide laid over the picture, not paint on the road: it takes no shadow and none
         # of the hour's light, and reads the same under a tree, in the car's shadow, at night.
@@ -2648,6 +2653,8 @@ class Environment:
         openpilot = following and str(getattr(controller, "name", "")).startswith("openpilot")
         if override:
             driver = "You're steering"
+        elif following and getattr(controller, "preview", None) is not None:
+            driver = controller.preview.label()
         elif following:
             driver = "openpilot on" if openpilot else "Auto-steer on"
         else:
