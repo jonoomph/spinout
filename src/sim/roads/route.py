@@ -774,6 +774,7 @@ def build_route(
     min_length: float = 900.0,
     start: Optional[Tuple[int, int]] = None,
     max_events: int = 40,
+    stay_in_lane: bool = False,
 ) -> Route:
     """Pick a drive through ``built`` and return its driving line.
 
@@ -788,7 +789,8 @@ def build_route(
     """
     net = built.network
     out = _Builder(built, terrain, convention)
-    drive = getattr(net, "drive", None)
+    # Lane practice follows the main road through junctions until it ends.
+    drive = {} if stay_in_lane else getattr(net, "drive", None)
     turns = list(drive.get("turns", ())) if drive is not None else None
 
     def told() -> str:
@@ -991,6 +993,9 @@ def build_route(
             way = told()
             fits = [c for _, c in options if (c[0] == "across") == (way == "straight")
                     and (c[0] == "across" or c[2] == (way == "left"))]
+            if stay_in_lane and not fits:
+                out.road(b, d, s, tip - d * END_MARGIN, off, None, rng)
+                break
             choice = fits[0] if fits else options[0][1]
         else:
             choice = options[int(rng.choice(len(options), p=weights / weights.sum()))][1]

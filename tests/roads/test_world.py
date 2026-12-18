@@ -442,3 +442,15 @@ def test_a_town_turn_keeps_to_its_lane_and_off_the_corner():
                 for reach in (0.7, 1.35):
                     hit = surface.query(float(x - tz * -reach), float(z + tx * -reach), False, None, None)
                     assert hit is not None and hit[1], (seed, turn["s"], reach)
+
+
+@pytest.mark.parametrize("template", ["town", "country"])
+def test_stay_in_lane_keeps_generated_road_and_straight_junctions(template):
+    world = build_world(np.random.default_rng(2), template, stay_in_lane=True, buildings=False)
+    assert world.route.length > 100
+    assert not world.network.closures
+    assert not world.route.lane_changes
+    assert all(m["kind"] == "straight" for m in world.route.maneuvers)
+    if template == "town":
+        assert world.route.maneuvers
+        assert world.route.stops

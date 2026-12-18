@@ -258,6 +258,7 @@ def build_world(
     wear: Optional[Tuple[float, float]] = None,
     buildings: bool = True,
     frozen: Optional[bool] = None,
+    stay_in_lane: bool = False,
     **terrain_kwargs,
 ) -> World:
     """Generate, build and furnish a world.
@@ -306,8 +307,8 @@ def build_world(
         stamp_grip(terrain, built, snow, road_friction)
         lay_banks(built, snow)
         fill_holes(built, snow)
-    network.closures = [] if plain or trail else plan_closures(network, convention)
-    route = build_route(built, rng, terrain, convention=convention)
+    network.closures = [] if plain or trail or stay_in_lane else plan_closures(network, convention)
+    route = build_route(built, rng, terrain, convention=convention, stay_in_lane=stay_in_lane)
     plan = route_plan(built, route)
     plan["road_color"] = list(road_color) if road_color is not None else list(cfg.ROAD_COL)
     plan["skirt_color"] = list(skirt_color) if skirt_color is not None else list(terrain.color)

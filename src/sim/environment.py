@@ -189,6 +189,8 @@ class Environment:
                              ``physics_hz * dt``.
         ``dt`` (float):      Size of each simulation step in seconds.
         ``substeps`` (int):  Number of physics sub-steps per step.
+        ``stay_in_lane`` (bool): On generated roads, follow the main lane straight
+                             through intersections and omit road closures.
         ``realtime`` (bool): In eval mode, pace simulation against wall clock.
         ``max_realtime_steps_per_frame`` (int | None): Eval-only cap on how
                              many fixed sim steps a single interactive frame
@@ -594,6 +596,7 @@ class Environment:
                     color=t["color"],
                     friction=t["friction"] * weather_mod,
                     frozen=self.cfg.get("frozen"),
+                    stay_in_lane=self.cfg.get("stay_in_lane", False),
                 )
             if scenario:
                 from .scenario import Scenario
