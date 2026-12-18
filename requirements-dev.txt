@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest         # test runner
+pytest-xdist   # parallel tests
+matplotlib     # debug road plots

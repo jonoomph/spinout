@@ -34,7 +34,6 @@ from typing import List, Tuple, Optional
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
 from scipy.interpolate import CubicSpline
-import matplotlib.pyplot as plt
 
 # Allow running this file directly without installing the package
 import os
@@ -1006,6 +1005,8 @@ def preview_plan(terrain, road_points, lanes=1):
     heights = terrain.heights
     width = terrain.width
     height = terrain.height
+
+    import matplotlib.pyplot as plt     # only this debug plot needs it: see requirements-dev.txt
 
     plt.figure(figsize=(6, 6))
     plt.imshow(

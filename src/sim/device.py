@@ -20,6 +20,9 @@ labels a driving model is trained to predict from it::
     frame.intent           # what the route does next, one-hot over INTENTS (a model input)
     frame.intent_distance  # metres until it begins, 0 while under way
     frame.blindspot        # the car's blind-spot monitor: (left, right), as openpilot gets it
+    frame.speed_limit      # m/s, the posted limit here (a model input)
+    frame.expert_curvature, frame.expert_accel, frame.expert_should_stop
+                           # what the built-in driver just asked of the car, while it drives
     frame.lane_lines       # painted lines of the lane, next 192 m
     frame.road_edges       # edges of the pavement, next 192 m
     frame.radar, frame.lidar   # with Device(env, radar=True, lidar=True); see ranging.py
@@ -134,6 +137,21 @@ class DeviceFrame:
     # coming up in the lane (left, right).  A model input, as the mirror
     # lights are to a driver.
     blindspot: np.ndarray = field(default_factory=lambda: np.zeros(2, dtype=bool))
+    # The posted limit where the car is [m/s]; NaN off any route.  A model
+    # input, as a car reads it off its map or its sign camera.
+    speed_limit: float = float("nan")
+    # Labels: what the built-in driver asked of the car in the step that
+    # ended at this frame, as openpilot's model says the same things.
+    # ``expert_curvature`` [1/m, right positive] is the path its steering
+    # asks for, ``expert_accel`` [m/s^2] the acceleration it wants, and
+    # ``expert_should_stop`` whether it is holding the car still on the
+    # brake (the acceleration it wants is then 0).  ``expert_command`` is
+    # the steer, throttle and brake that came of them.  NaN (and False)
+    # while it is not the one driving.
+    expert_curvature: float = float("nan")
+    expert_accel: float = float("nan")
+    expert_should_stop: bool = False
+    expert_command: np.ndarray = field(default_factory=lambda: np.full(3, np.nan))
     # Labels.  ``path`` is (33, 3): where the device really was at each of
     # ``T_IDXS`` seconds from now, in this frame's device frame, and
     # ``path_speed`` its speed then.  Only a :class:`DriveLog` can know them;
@@ -175,6 +193,11 @@ class DeviceFrame:
             "intent": np.asarray(self.intent, dtype=np.float32),
             "intent_distance": np.float32(self.intent_distance),
             "blindspot": np.asarray(self.blindspot, dtype=bool),
+            "speed_limit": np.float32(self.speed_limit),
+            "expert_curvature": np.float32(self.expert_curvature),
+            "expert_accel": np.float32(self.expert_accel),
+            "expert_should_stop": np.bool_(self.expert_should_stop),
+            "expert_command": np.asarray(self.expert_command, dtype=np.float32),
             "path": np.asarray(self.path, dtype=np.float32),
             "path_speed": np.asarray(self.path_speed, dtype=np.float32),
             "plan_path": np.asarray(self.plan_path, dtype=np.float32),
@@ -304,6 +327,8 @@ class Device:
         frame.intent, frame.intent_distance = self.route_intent()
         seen = blind_spot(self.env)
         frame.blindspot = np.array([seen.left, seen.right])
+        frame.speed_limit = self.speed_limit()
+        self._expert(frame)
         if labels:
             frame.plan_path, frame.plan_speed = self.future_path()
             frame.lane_lines, frame.road_edges = self.lane_lines()
@@ -332,7 +357,48 @@ class Device:
         onehot[INTENTS.index(name)] = 1.0
         return onehot, distance
 
+    def speed_limit(self) -> float:
+        """The posted limit where the car is [m/s]; NaN where there is none."""
+        planner = self.env._planner
+        projection = planner._last_projection
+        if projection is None or not planner.speed_limits:
+            return float("nan")
+        return float(planner._speed_limit_at(float(projection[0])))
+
     # -- labels ----------------------------------------------------------
+
+    def curvature_of(self, steer: float) -> float:
+        """The path curvature [1/m, right positive] a steer command asks for at this speed.
+
+        The other way round from :meth:`command`: the wheel angle that share
+        of the steering is, and the circle a car of this wheelbase then drives.
+        """
+        car = self.env.car
+        wheel = float(steer) * self._steer_available()      # road-wheel angle, left positive
+        return -math.tan(wheel) / float(car.wheelbase_m)
+
+    def _steer_available(self) -> float:
+        """The road-wheel angle full steering gives at this speed [rad]: less, the faster."""
+        car = self.env.car
+        speed = abs(float(np.dot(car.body.vel, car.body.rot.rotate(np.array([0.0, 0.0, 1.0])))))
+        return float(car.max_steer_angle) / (1.0 + speed / max(float(car.speed_steer_scale), 1e-6))
+
+    def _expert(self, frame: DeviceFrame) -> None:
+        """Fill in what the built-in driver asked for, if it is the one driving."""
+        env = self.env
+        command = getattr(env, "_controller_last_command", None)
+        controller = getattr(env, "_controller", None)
+        pedals = getattr(controller, "speed", None)
+        if command is None or not getattr(controller, "expert", False):
+            return
+        if not getattr(env, "_controller_following_last_step", False):
+            return
+        frame.expert_command = np.array([command.steer, command.throttle, command.brake], dtype=float)
+        frame.expert_curvature = self.curvature_of(command.steer)
+        if pedals is not None and hasattr(pedals, "last_request"):
+            frame.expert_accel = float(pedals.last_request)
+            frame.expert_should_stop = bool(getattr(pedals, "standing", False))
+
 
     def future_path(self) -> Tuple[np.ndarray, np.ndarray]:
         """Where the plan would take the device over the next 10 s.
@@ -406,11 +472,9 @@ class Device:
         the wanted steering-wheel angle (positive to the left).
         """
         cfg = self.config
-        car = self.env.car
-        speed = abs(float(np.dot(car.body.vel, car.body.rot.rotate(np.array([0.0, 0.0, 1.0])))))
         # The car allows less wheel angle the faster it goes; ask for the
         # share of what is available now.
-        available = float(car.max_steer_angle) / (1.0 + speed / max(float(car.speed_steer_scale), 1e-6))
+        available = self._steer_available()
         wheel = math.radians(steering_angle_deg) / cfg.steer_ratio
         return DriverCommand(
             steer=float(np.clip(wheel / max(available, 1e-6), -1.0, 1.0)),

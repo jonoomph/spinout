@@ -179,6 +179,7 @@ The long-term goal: generate lots of simulated driving, train a small neural net
 Run the tests (headless and fast):
 
 ```bash
+pip install -r requirements-dev.txt   # pytest, and matplotlib for the debug plots
 pytest -q                      # everything but the long drives
 SLOW=1 pytest -q               # with the long drives too
 VISUALIZE=1 pytest -k s_curve  # watch one test in a window

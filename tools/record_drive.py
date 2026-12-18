@@ -8,9 +8,11 @@ writes, at 20 frames a second:
     OUT/wide/000000.jpg ...   wide camera (120 degrees)
     OUT/frames.npz            one row per frame: time, accelerometer, gyroscope,
                               velocity, position, axes, intent,
-                              intent_distance, bearing_deg, speed,
+                              intent_distance, speed_limit, bearing_deg, speed,
                               steering_angle_deg, path, path_speed, plan_path,
-                              plan_speed, lane_lines, road_edges; with --radar
+                              plan_speed, lane_lines, road_edges, and the
+                              driver's expert_curvature, expert_accel,
+                              expert_should_stop, expert_command; with --radar
                               and --lidar also radar_tracks and lidar_ranges
     OUT/meta.json             camera matrices and the label grids
 
@@ -126,6 +128,11 @@ def record(world: str | None, seed: int, seconds: float | None, out: Path, scale
         "axes": "device forward, right, up as world x, y, z rows",
         "intent": list(INTENTS),
         "intent_distance": "metres until the intent begins, 0 while under way, NaN for none",
+        "speed_limit": "the posted limit where the car is, m/s",
+        "expert_curvature": "the path the driver's steering asked for, 1/m, right positive",
+        "expert_accel": "the acceleration the driver wanted, m/s^2 (0 while expert_should_stop)",
+        "expert_should_stop": "the driver was holding the car still on the brake",
+        "expert_command": ["steer", "throttle", "brake"],
         "lines_metres_ahead": X_IDXS.tolist(),
         "lane_lines": ["left far", "left near", "right near", "right far"],
         "road_edges": ["left", "right"],

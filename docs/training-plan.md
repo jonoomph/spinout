@@ -1,6 +1,6 @@
 # Driving model: training plan and notes
 
-Planning notes from 16 December 2026, revised twice on 17 December, the second time around one live training loop. There is no trainer yet. Each number is marked as one of:
+Planning notes from 16 December 2026, revised twice on 17 December, the second time around one live training loop. The steps were then put in a new order: a model drives early, the expert is improved alongside, and real roads are checked from the start. There is no trainer yet. Each number is marked as one of:
 
 - **measured**: run on the Zenbook (Ryzen 7 8840HS, Radeon 780M) on one of those days
 - **published**: from comma's or LEAD's own pages, linked at the end
@@ -12,7 +12,7 @@ Train a small vision model in the simulator that can take over from the built-in
 
 | Machine | Job |
 |---|---|
-| RTX 5070, 12 GB | Training, and large batches of drives (CPU, RAM and disk still unknown) |
+| RTX 5070, 12 GB | Training, and large batches of drives. Ryzen 9 5900XT (16 cores, 32 threads), 62 GB of RAM, a 916 GB SSD with 377 GB free on 17 December |
 | Zenbook | Testing inference, and extra sims |
 | comma 3X | Final target, and the limit on model size |
 
@@ -70,17 +70,27 @@ Build the loop once and switch parts off: same small model, same training time, 
 
 ### Steps and pass marks
 
-The pass marks are guesses.
+Get the simplest model driving first, then add one part at a time and measure it. The pass marks are guesses.
 
-1. A branch score that can be trusted (see [Before training](#before-training)).
-2. Rewind and placement as proper parts of the sim, with tests.
-3. Fix the rest of what the expert should not know.
-4. Build the loop, a small model and the leaderboard. Time an untrained model on the comma 3X.
-5. Memorize 10 drives and drive them again. This proves the whole loop.
-6. Empty roads, with placement and no branching: finish at least 95% as many unseen routes as the expert. The 4-hour training target is for this step, not for full driving.
-7. Add turns, stop signs and lights, to the same mark.
-8. Add traffic, people and weather, and turn branching on.
-9. Consider RL only when two rounds in a row bring no real gain and the model is within about 3 points of the expert on 1,000 unseen seeds.
+1. **Read what a model needs.** Nothing is saved to disk at any step: a drive is its seed, and the sim makes it again when it is wanted. The labels still missing (the expert's steering and acceleration, the speed limit), and pictures at the model's own size (see [Before training](#before-training)).
+2. **Memorize 10 drives and drive them again.** Ten seeds, driven by the expert straight into the trainer's buffer, over and over. A small trainer, an ONNX file, and a driver in the sim that runs it. This is a test of the plumbing, not of learning: memorizing is the easiest thing a network does, so a failure here is a wrong label, picture, unit or delay. Pass: the model drives all 10 again.
+3. **Copy only, on empty roads.** The live loop with the model never at the wheel: the expert drives new seeds all the time, tested on unseen routes with the first small leaderboard. It will drift; the number is what every later part is measured against. Time the model on the comma 3X.
+4. **Check against real roads, from here on with every model** (see [Real roads](#real-roads)).
+5. **Rewind and placement** as proper parts of the sim, with tests, then the live loop without branching. Pass: on empty roads, finish at least 95% as many unseen routes as the expert. The 4-hour training target is for this step, not for full driving.
+6. Add turns, stop signs and lights, to the same mark.
+7. Fix the rest of what the expert should not know. Add traffic, people and weather, and turn branching on.
+8. Consider RL only when two rounds in a row bring no real gain and the model is within about 3 points of the expert on 1,000 unseen seeds.
+
+**Alongside all of it: the expert is the ceiling.** It got stuck on 9.4% of 1,000 routes and crashed at fault on 1.7% (measured), and a model that copies it can do no better. Sort the stuck drives by cause and fix the commonest first. Aim for under 3% stuck before step 7 (guess).
+
+### Real roads
+
+Nothing above shows the model a real picture, and a model that has only seen the sim will very likely not drive a real car. Do not leave this to the end.
+
+- **Measure it early.** Run each model on recorded real drives and compare its path with where the car really went. Nothing is driven, so it is cheap and safe. It does not show how the model recovers, only whether it sees a real road at all.
+- **Real drives to use:** comma2k19, 33 hours of California highway from a comma EON with the car's positions (published, MIT), to be checked: it has the long-range camera only, at 910 px focal length. Later, drives from our own 3X, which have both cameras.
+- **What helps, in the order to try:** a vision part that starts from weights trained on photos; varying the sim's colours, noise, blur and exposure; training the vision part on real drives as well, with the real path as its label.
+- If the real-road error does not come down as the sim score goes up, stop adding sim parts and work on this.
 
 ## Decisions
 
@@ -91,6 +101,7 @@ Agreed with Jonathan:
 - Train live: no large set of drives saved up front.
 - Place the car anywhere and let the expert bring it back to its line.
 - One loop with parts that switch off, in place of the A/B/C comparison.
+- The simplest model drives first; each part is added after it and measured against it.
 - The expert may act only on what the windscreen camera could see.
 - Running a stop sign or a red light costs, whether or not it could be seen.
 
@@ -99,6 +110,7 @@ Working choices, to change if the tests say so:
 | Topic | Choice |
 |---|---|
 | First model | Our own (option A below), about 12M parameters (guess). Grow it only if it cannot fit the data. |
+| Vision part | RegNetY-800MF from torchvision, with its ImageNet weights (see [Model A](#model-a)) |
 | Pictures | Long range 512×192 at 910 px focal length, and today's 120° view bent to 512×192, as sharp in the middle as the 768-wide 180° row below. Try 180° later. |
 | Rate | 10 a second |
 | Memory | The last 2 s at 10 Hz, and about 14 s before that at 1 Hz. Taking turns at an all-way stop can take the expert 13 s. |
@@ -107,7 +119,17 @@ Working choices, to change if the tests say so:
 | openpilot's format | Keep its output conventions, drop its input format: our inputs need a fork anyway. |
 | First drives | No overtaking and no snow. Add both later. |
 
-Open: the CPU, RAM and disk of the 5070 machine. The sims are likely to be the limit, so the number of cores may matter more than the GPU.
+The sims are likely to be the limit, so the 5070 machine's 16 cores may matter more than its GPU.
+
+### Packages
+
+Installing the simulator stays `pip install -r requirements.txt`: six packages, none of them for training. Tests and debug plots are in `requirements-dev.txt`.
+
+- **Everything for training is in `training/`**, with its own `requirements.txt` and its own environment (`training/.venv`, Python 3.12). That environment holds the simulator's packages too, so one process can drive and train.
+- **`training/` may import `src`, never the other way round.** `tests/test_dependencies.py` fails if anything in `src/`, `tools/` or `tests/` imports torch, lightning, onnx or `training`.
+- **A model reaches the sim as an ONNX file.** Running it in a sim needs onnxruntime, which is imported only when a model is asked for.
+- **Well-known packages, used as intended:** torch, torchvision for the vision part and its weights, Lightning for the training loop, checkpoints and mixed precision, onnx and onnxruntime. No hand-written training loop, and nothing under Apple's licence.
+- The simulator's tests pass on Python 3.12 with numpy 2.5 as they do on 3.8 (1,172 passed, measured). Not checked: that a seed gives the same drive on both.
 
 ## Before training
 
@@ -115,7 +137,7 @@ Open: the CPU, RAM and disk of the 5070 machine. The sims are likely to be the l
 - [x] **Rain and fog** shorten how far off anything is known (`truth.sight_in`), by the same sum the pictures are drawn with (`sky.fog_density`). Checked against the long-range pictures.
 - [x] **Running a stop sign or a red light** costs up to 120 or 200 (`src/sim/rules.py`), by what it really showed.
 - [x] **Night:** people, cyclists, animals and things in the road are known only within the headlights, about 38 m (measured: plain at 35 m, all but gone at 45 m). Vehicles are known by their lamps. The expert drives no faster than it can stop in what it sees, about 34 mph, except on highways posted above 55 mph.
-- [x] **The branch score** (`src/sim/score.py`): penalties, seconds lost against the planner's top speed, speeding, harsh braking and cornering, and near misses. In seven short scenes the sensible choice came out cheapest, and the expert was charged no near miss in 3 km of ordinary driving (measured). Leaving the road is not counted yet unless something is hit: add that before branching on sideways choices. The sim's own cost cannot rank branches, because standing still costs no more than driving.
+- [x] **The branch score** (`src/sim/score.py`): penalties, seconds lost against the planner's top speed, speeding, harsh braking and cornering, and near misses. In seven short scenes the sensible choice came out cheapest, and the expert was charged no near miss in 3 km of ordinary driving (measured). Leaving the road is not counted yet unless something is hit: add that before branching on sideways choices. A stretch that ends slower than the road allows is charged for getting back up to speed, so a choice is worth about the same wherever its stretch ends, and time on a slower way back after a placement is not counted as lost; the table under [Branching](#branching) was measured before both. The sim's own cost cannot rank branches, because standing still costs no more than driving.
 - [ ] **Rewind** as a part of the sim, with a test that a replay matches exactly (see [Implementation notes](#implementation-notes)).
 - [x] **Placement** (`src/sim/place.py`): `way_back` lays the way back the planner will, and refuses a spot unless it stays on the paving and clear of everyone, the car can be down to the road's speed and its stops, and the turn is one the car can make. `random_spot` finds one and `put` moves the car. Over 36 random worlds 1,073 of 1,076 placements got back with nothing hit (measured); the three that did not are refused now, and 320 more on the road where two of them crashed all got back. Still to do: after every placement, keep it only if the expert does get back (needs rewind).
 - [ ] **Beside the car:** someone who leaves the side of the 120° view is forgotten after 1.5 s. Seed 596: the car turned left across a cyclist riding 7 m to its left.
@@ -146,7 +168,8 @@ About 24M parameters at full size (guess); start at about 12M. Scarab, openpilot
 - **Memory:** a 4-layer transformer over the last 2 seconds and a sparser 14 before them, about 8M. Also takes speed, the next turn and its distance, and blind spots.
 - **Outputs, about 2M:** path, steering, acceleration, lanes, road edges, road users and lights.
 - **Do not feed in its own past commands.** It tends to learn "keep doing what I was doing".
-- Start vision from weights trained on ordinary photos. FastViT has Apple's own licence, not MIT: read it before releasing anything.
+- Start vision from weights trained on ordinary photos. Not FastViT, though Scarab uses it: it has Apple's own licence.
+- **Vision part: RegNetY-800MF** from torchvision (BSD), about 5.6M parameters without its classifier. It is plain and grouped convolutions with ReLU, which export to ONNX cleanly and train in less memory than EfficientNet for the same work. The others to time against it on the 3X, each one line to swap: EfficientNet-B0 (4.0M; openpilot used EfficientNets until 0.9.5, published) and ResNet-18 (11.2M, the simplest). A small ConvNeXt is a fourth, and needs the timm package: comma's large 1.0 model, Springbok, has a 349M ConvNeXt-XL vision part (reported by Unite.ai, not checked against the model card).
 
 ## Pictures
 
@@ -220,7 +243,7 @@ The vision part runs once on each new picture, and its features are kept with th
 | Saved moments for rewinding: the last 10–15 s of each drive | Each sim's RAM | 8–23 MB each for what moves (measured) |
 | Failures: seed, time and the commands given | Disk | Kilobytes |
 | Models | Disk | Tens of MB each |
-| A small fixed set of drives, for comparing model designs | Disk | A few GB |
+| A fixed list of seeds, for comparing model designs on the same drives | Disk | Kilobytes. Driven again for each comparison; a change to the sim changes the drives |
 
 - **Why a buffer at all:** the GPU should learn faster than the sims drive (guess), so each moment is used several times. Training on moments in the order they come would also be training on near copies.
 - **Mix** (guess): 50% events, 25% things that look like hazards but are not, 25% ordinary driving. If the model brakes for nothing, use more of the last two. If it reacts late, use more events.
@@ -303,7 +326,7 @@ Changes to one sim, over two 20-second drives (seeds 9101 and 9102):
 - Set `realtime: False`, or the sim is held to the clock.
 - Get a GPU context as the game does: `SDL_VIDEODRIVER=offscreen`, then a hidden pygame OpenGL window. A standalone `moderngl` context fell back to slow software drawing (llvmpipe) most times. Check `env.render_ctx.ctx.info["GL_RENDERER"]` in each worker.
 - Start each worker as a new process (`spawn`), with `OMP_NUM_THREADS=1`.
-- `tools/record_drive.py` writes pictures and labels for the small fixed set, and `DriveLog` fills in the path afterwards.
+- `tools/record_drive.py` writes a drive's pictures and labels to disk, for looking at what a model is given; training does not use it. `DriveLog` fills in the path afterwards.
 - `Device.route_intent()` and `frame.blindspot` already provide the route and blind-spot inputs.
 
 **openpilot**
@@ -336,7 +359,7 @@ The day before, 32 random two-minute drives, seeds 9000–9031, random traffic, 
 - **Seed 9007:** moved out about 1.5 m, stopped at 29 m to give way, and never set off again.
 - Two failures in 32 is about 6%, but the true rate could be anywhere from 2% to 20%.
 
-Found since, and fixed: on country seed 5, at 60 mph at night, it swerved for a bag first seen 21 m ahead, hit the bag anyway, then a wall at 47 mph. It now brakes in a straight line for junk it cannot miss. It still hits the bag: the night speed limit does not apply on roads posted above 55 mph, and this two-lane country road is posted 60. Open: whether that should hold for country roads.
+Found since, and fixed: on country seed 5, at 60 mph at night, it swerved for a bag first seen 21 m ahead, hit the bag anyway, then a wall at 47 mph. It now brakes in a straight line for junk it cannot miss. It still hits the bag: the night speed limit does not apply on roads posted above 55 mph, and this road, a six-lane highway in a country world, is posted 60. Only highways are posted above 55 (checked over 12 country worlds). Open: whether a highway with no divider, where junk and animals are as likely as anywhere, should be let off the night limit.
 
 Do not train on the expert's crashes and stuck drives. Put them on its bug list.
 

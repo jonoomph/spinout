@@ -296,6 +296,55 @@ def test_frame_arrays_are_ready_to_save():
     assert all(isinstance(v, (np.ndarray, np.generic)) for v in arrays.values())
 
 
+def test_the_drivers_commands_are_labels_while_it_drives():
+    env = _env()
+    device = Device(env)
+    _run(env, 3.0)
+    frame = device.read(images=False)
+    command = env._controller_last_command
+    assert frame.expert_command == pytest.approx([command.steer, command.throttle, command.brake])
+    assert frame.expert_accel == pytest.approx(env._controller.speed.last_request)
+    assert frame.expert_accel > 0.2 and not frame.expert_should_stop      # pulling away
+    assert frame.speed_limit == pytest.approx(env._planner._speed_limit_at(env._planner._last_projection[0]))
+    assert frame.speed_limit > 5.0
+    arrays = frame.arrays()
+    assert arrays["expert_command"].shape == (3,) and arrays["expert_should_stop"].dtype == bool
+    # Nobody's labels once the driver has the car, or with no driver at all.
+    env._controller.disable()
+    _run(env, 0.1, DriverCommand(throttle=0.3))
+    frame = device.read(images=False)
+    assert math.isnan(frame.expert_accel) and math.isnan(frame.expert_curvature)
+    assert np.isnan(frame.expert_command).all() and not frame.expert_should_stop
+    assert math.isnan(Device(_env(drive=False)).read(images=False).expert_accel)
+
+
+def test_the_curvature_label_gives_the_steering_back():
+    env = _env()
+    device = Device(env)
+    _run(env, 4.0)
+    wheelbase = float(env.car.wheelbase_m)
+    for steer in (-0.6, -0.05, 0.0, 0.2, 0.9):
+        curvature = device.curvature_of(steer)
+        assert (curvature < 0.0) == (steer > 0.0) or steer == 0.0      # steer left is positive, curvature right
+        # As the openpilot bridge steers for a curvature (``OpenpilotController.steer_command``).
+        wheel = -math.atan(wheelbase * curvature)
+        assert device.command(0.0, math.degrees(wheel) * device.config.steer_ratio).steer == pytest.approx(steer)
+
+
+def test_standing_at_a_stop_sign_is_labelled_should_stop():
+    env = _env()
+    device = Device(env)
+    stood = False
+    for _ in range(300):        # it reaches the sign after about 20 s, and stands there under a second
+        _run(env, 0.1)
+        frame = device.read(images=False)
+        if frame.expert_should_stop:
+            stood = True
+            assert frame.speed < 0.5 and frame.expert_accel == 0.0 and frame.expert_command[2] > 0.0
+            break
+    assert stood
+
+
 # -- cameras -----------------------------------------------------------------
 
 

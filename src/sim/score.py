@@ -18,7 +18,9 @@ Costs are in seconds of driving, like the simulator's own.  ``parts``:
 
   penalties  what the simulator charges: crashes, signs and lights run, things struck
   lost       seconds behind a car going the planner's top speed for that spot (the limit,
-             less in bends, fog and on ice).  Going faster than that gains nothing
+             less in bends, fog and on ice, and on a firm way back to the road).  Going
+             faster than that gains nothing.  A stretch that ends slower than that has
+             the getting back up to it still to come, and is charged for it
   speeding   going faster than that
   harsh      braking or cornering harder than passengers would like
   near       near misses, each road user once, at its worst: passed with little air for the
@@ -33,7 +35,7 @@ counted yet, unless something is hit.
 from __future__ import annotations
 
 import math
-from typing import Dict
+from typing import Dict, Optional
 
 import numpy as np
 
@@ -42,6 +44,7 @@ from .truth import ANIMAL, boxes_of
 
 LOOK_EVERY = 0.1            # s between looks for near misses
 
+REGAIN = 1.8                # m/s^2: how a car slower than the top speed gets back up to it (the planner's own)
 CRAWL = 1.0                 # m/s: where the top speed is below this (the end of the route), no time is lost
 SPEED_SPARE = (0.05, 0.5)   # over the top speed by this share and this much [m/s] is not speeding
 SPEEDING = 3.0              # a second, for going twice the top speed; in proportion below
@@ -60,7 +63,7 @@ TICK = 0.1
 LEVEL = 3.0                 # m up or down: on another road, over or under this one
 
 
-def _arc(x, z, vx, vz, yaw, turn, t):
+def arc(x, z, vx, vz, yaw, turn, t):
     """Where something going ``vx, vz`` and turning at ``turn`` is ``t`` from now, and its heading."""
     half = 0.5 * turn * t
     reach = t * np.sinc(half / math.pi)                   # the chord is shorter than the arc
@@ -68,7 +71,7 @@ def _arc(x, z, vx, vz, yaw, turn, t):
     return x + reach * (vx * c + vz * s), z + reach * (vz * c - vx * s), yaw + turn * t
 
 
-def _air(x, z, yaw, half_len, half_wid, bx, bz, byaw, b_len, b_wid):
+def air_between(x, z, yaw, half_len, half_wid, bx, bz, byaw, b_len, b_wid):
     """Air between two boxes on the ground, negative where they overlap (a little less than the
     truth corner to corner)."""
     dx, dz = bx - x, bz - z
@@ -91,6 +94,8 @@ class DriveScore:
         self._looked = -math.inf
         self.lost = self.speeding = self.harsh = 0.0
         self.near: Dict[int, float] = {}        # who: the worst of it
+        self._behind: Optional[tuple] = None    # the top speed and the car's own, at the last step
+        self._finished = False
 
     def step(self) -> None:
         env = self.env
@@ -98,11 +103,12 @@ class DriveScore:
         vel = env.car.body.vel
         speed = math.hypot(float(vel[0]), float(vel[2]))
         planner = env._planner
-        where, plan = planner._last_projection, planner.speed
-        if where is not None and len(plan.cap):
-            top = float(np.interp(float(where[0]), plan.s, plan.cap))
+        top, along = self._top(), 0.0
+        if top is not None:
+            where = planner._last_projection
+            along = float(vel[0]) * math.sin(where[2]) + float(vel[2]) * math.cos(where[2])
+            self._behind = (top, along)
             if top > CRAWL:
-                along = float(vel[0]) * math.sin(where[2]) + float(vel[2]) * math.cos(where[2])
                 self.lost += dt * (1.0 - min(max(along / top, -1.0), 1.0))
                 self.speeding += dt * SPEEDING * max(speed - top * (1.0 + SPEED_SPARE[0]) - SPEED_SPARE[1], 0.0) / top
         state = env._telemetry.state
@@ -111,6 +117,19 @@ class DriveScore:
         if env.time >= self._looked + LOOK_EVERY - 1e-6:
             self._looked = float(env.time)
             self._look(speed)
+
+    def _top(self) -> Optional[float]:
+        """The planner's top speed where the car is [m/s], None off any route."""
+        planner = self.env._planner
+        where, plan = planner._last_projection, planner.speed
+        if where is None or not len(plan.cap):
+            return None
+        top = float(np.interp(float(where[0]), plan.s, plan.cap))
+        if plan.extra_cap is not None:
+            # (Put off its line, the way back is taken slower: time nobody could have kept.)
+            at, most = plan.extra_cap
+            top = min(top, float(np.interp(float(where[0]), at, most, left=np.inf, right=np.inf)))
+        return top
 
     def _look(self, speed: float) -> None:
         """Who is being missed by little, or is about to be hit."""
@@ -138,9 +157,9 @@ class DriveScore:
             b[k][i] for k in ("x", "z", "vx", "vz", "yaw", "turn", "half_len", "half_wid"))
         t = np.arange(0.0, SOON + 1e-9, TICK)[:, None]
         # The car, and each of them, over the next moment: round the bend each is on.
-        ego = _arc(x, z, vx, vz, yaw, float(env._telemetry.state.yaw_rate), t)
-        both = _air(*ego, half_len, half_wid, *_arc(bx, bz, bvx, bvz, byaw, turn, t), b_len, b_wid) <= 0.0
-        still = _air(*ego, half_len, half_wid, bx, bz, byaw, b_len, b_wid)
+        ego = arc(x, z, vx, vz, yaw, float(env._telemetry.state.yaw_rate), t)
+        both = air_between(*ego, half_len, half_wid, *arc(bx, bz, bvx, bvz, byaw, turn, t), b_len, b_wid) <= 0.0
+        still = air_between(*ego, half_len, half_wid, bx, bz, byaw, b_len, b_wid)
         hit_in = np.where(both.any(axis=0), t[np.argmax(both, axis=0), 0], np.inf)
         there_in = np.where((still <= 0.0).any(axis=0), t[np.argmax(still <= 0.0, axis=0), 0], np.inf)
         vehicle = b["klass"][i] == VEHICLE
@@ -157,6 +176,15 @@ class DriveScore:
         """The drive was to have gone on to ``until``: one that ended in a crash before then has lost the rest."""
         if _over(self.env):
             self.lost += max(float(until) - self._last, 0.0)
+        elif self._behind is not None and not self._finished:
+            # Slower than the top speed at the end: what getting back up to it will lose.  (Or
+            # braking to a stand costs no more than the seconds stood, and the choice that ends
+            # slowest looks better than it is.)
+            top, along = self._behind
+            if top > CRAWL:
+                short = top - min(max(along, 0.0), top)
+                self.lost += short * short / (2.0 * REGAIN * top)
+        self._finished = True
         return self.total
 
     @property

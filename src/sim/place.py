@@ -27,7 +27,7 @@ from typing import Optional
 import numpy as np
 
 from .merge_path import MergePath
-from .score import _air, _arc
+from .score import air_between as _air, arc as _arc
 from .truth import boxes_of
 
 EDGE_AIR = 0.35             # m kept between the side of the car and the edge of the paving on the way back

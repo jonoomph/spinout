@@ -1,0 +1,9 @@
+# Everything for training a driving model.  The simulator itself needs only
+# ../requirements.txt; nothing outside this folder may import these.
+-r ../requirements-dev.txt
+torch          # the model and its training
+torchvision    # vision backbones with weights trained on photos
+lightning      # the training loop, checkpoints, mixed precision
+onnx           # the file format a trained model is handed to the sim in
+onnxscript     # torch's ONNX exporter needs it
+onnxruntime    # runs that file, as the sim and the comma 3X bridge do

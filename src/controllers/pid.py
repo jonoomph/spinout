@@ -535,6 +535,7 @@ class PIDDriveController(PIDSteeringController):
 
     #: Tells the simulator this controller follows the speed plan.
     controls_speed = True
+    expert = True               # its commands are the labels a model learns from (see sim/device.py)
 
     def __init__(
         self,

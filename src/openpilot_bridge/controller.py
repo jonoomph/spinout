@@ -42,6 +42,8 @@ _GRAVITY = 9.81
 
 
 class OpenpilotController(PIDDriveController):
+    expert = False              # a model's commands are not labels
+
     def __init__(self, model: Optional[OpenpilotModel] = None, mode: str = "full", *,
                  road_scale: Optional[float] = None, wide_scale: Optional[float] = None, labels: bool = False,
                  turn_desires: bool = False, desire_distance: float = 30.0,

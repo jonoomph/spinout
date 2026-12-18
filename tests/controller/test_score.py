@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from src.sim.control_api import DriverCommand
-from src.sim.score import NEAR_SHARE, DriveScore, _air, _arc
+from src.sim.score import NEAR_SHARE, DriveScore, air_between as _air, arc as _arc
 from tests.scenes import Driver, Start, Walker, make
 
 HARD, BRAKE = DriverCommand(brake=1.0), DriverCommand(brake=0.4)
@@ -39,7 +39,44 @@ def stepping_out():
 def test_driving_on_is_free_and_standing_still_is_not():
     assert score(start=AT_13).total < 0.1
     stopped = score(start=AT_13, choice=HARD, held=8.0)
-    assert 6.0 < stopped.parts["lost"] < 8.0
+    # The seconds stood, and the getting back up to speed that is still to come.
+    assert 9.0 < stopped.parts["lost"] < 12.0
+
+
+def test_ending_slower_costs_the_getting_back_up_to_speed():
+    # Braked to a stand in two seconds, and the stretch ends there: more is lost than its two
+    # seconds, and about what is lost when it runs on until the car is back up to speed.
+    short = score(start=AT_13, choice=HARD, held=2.0, seconds=2.0)
+    long = score(start=AT_13, choice=HARD, held=2.0, seconds=14.0)
+    assert short.parts["lost"] > 3.0
+    assert short.parts["lost"] == pytest.approx(long.parts["lost"], abs=1.0)
+    assert short.finish(short.env.time) == short.total              # asked twice, charged once
+
+
+def test_a_slower_way_back_to_the_road_is_not_time_lost():
+    from src.sim.place import Spot, put, way_back
+
+    env = make("test_flat", start=AT_13)
+    while env.time < 2.0 - 1e-6:
+        env.step(None)
+    spot = Spot(left=1.5, turn=12.0, speed=13.0)     # headed away from its line: turned back firmly, and slower
+    assert way_back(env, spot) == ""
+    put(env, spot)
+    result = DriveScore(env)
+    slowed, against_the_road = False, 0.0
+    until = env.time + 8.0
+    while env.time < until - 1e-6:
+        env.step(None)
+        result.step()
+        plan = env._planner.speed
+        road = float(np.interp(env._planner._last_projection[0], plan.s, plan.cap))
+        slowed = slowed or result._top() < road - 1.0
+        speed = float(np.hypot(env.car.body.vel[0], env.car.body.vel[2]))
+        against_the_road += env.dt * (1.0 - min(speed / road, 1.0))
+    result.finish(until)
+    assert slowed and result.parts["penalties"] == 0.0
+    # (Against the road's own speed it had lost two thirds of a second by then.)
+    assert result.parts["lost"] < 0.35 < 0.5 < against_the_road
 
 
 def test_nothing_is_gained_by_going_too_fast():

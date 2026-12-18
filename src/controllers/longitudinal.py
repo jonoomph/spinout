@@ -163,6 +163,7 @@ class SpeedController:
         self.last_request = 0.0
         self.last_speed_error = 0.0
         self.holding = False
+        self.standing = False       # holding the car still on the brake, at a stop or in a queue
         self._crept = 0.0
 
     def model_for(self, car) -> PedalModel:
@@ -220,7 +221,8 @@ class SpeedController:
 
         # Stopped behind something that is not moving off: stand on the brake.
         queued = follow is not None and follow <= 0.0 and abs(v) < g.hold_speed
-        if self.holding or queued:
+        self.standing = bool(self.holding or queued)
+        if self.standing:
             self._integral = 0.0
             throttle_goal, brake_goal = 0.0, g.hold_brake
             self.last_request = 0.0

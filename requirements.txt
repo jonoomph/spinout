@@ -3,7 +3,4 @@ noise          # Perlin noise for road gen
 scipy          # smoothing & interpolation
 moderngl       # OpenGL rendering
 pygame>=2.5.2  # windowing, input, HUD
-pytest         # test runner
-pytest-xdist   # parallel tests
-matplotlib     # debug road plots
 pillow         # image loading for models
