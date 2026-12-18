@@ -15,21 +15,25 @@ from .sim import SCALARS, SIZE
 
 
 class Policy(nn.Module):
-    def __init__(self, hidden=128, *, planning=False, feedback=False):
+    def __init__(self, hidden=128, *, planning=False, feedback=False, geometry=False):
         super().__init__()
         self.project = nn.Sequential(nn.Linear(2 * DrivingModel.FEATURES, hidden), nn.LayerNorm(hidden), nn.SiLU())
         self.scalar_count = len(SCALARS) + (2 if feedback else 0)
         self.plan = nn.Linear(hidden, plan.SIZE) if planning else None
         self.lstm = nn.LSTM(hidden + self.scalar_count, hidden, batch_first=True)
         self.out = nn.Linear(hidden, 3)
+        self.geometry = nn.Linear(hidden, len(plan.ROAD_SCALE)) if geometry else None
 
     def forward(self, features, state=None):
         vision, scalars = features.split([2 * DrivingModel.FEATURES, self.scalar_count], dim=-1)
-        x = torch.cat([self.project(vision), 3 * scalars], dim=-1)
+        visual = self.project(vision)
+        x = torch.cat([visual, 3 * scalars], dim=-1)
         h, state = self.lstm(x, state)
         actions = self.out(h)
         if self.plan is not None:
             actions = torch.cat((actions, self.plan(h)), dim=-1)
+        if self.geometry is not None:
+            actions = torch.cat((actions, self.geometry(visual)), dim=-1)
         return actions, state
 
 
@@ -39,6 +43,7 @@ class Stream(nn.Module):
         super().__init__()
         self.encoder, self.policy = encoder, policy
         self.register_buffer("scale", torch.from_numpy(plan.SCALE))
+        self.register_buffer("road_scale", torch.from_numpy(plan.ROAD_SCALE))
 
     def forward(self, road, wide, scalars, memory):
         enc = self.encoder
@@ -49,10 +54,12 @@ class Stream(nn.Module):
         # The driver ignores the two uncertainty columns for this deterministic policy.
         zero = torch.zeros_like(lat)
         result = torch.stack((lat, zero, accel, zero, stop), 1), torch.cat((h[0], c[0]), 1), features
-        if self.policy.plan is None:
-            return result
-        future = raw[:, 0, 3:].reshape(-1, *plan.SHAPE) * self.scale
-        return (*result, torch.cat((future[..., :9], future[..., 9:].sigmoid()), dim=-1))
+        if self.policy.plan is not None:
+            future = raw[:, 0, 3:3+plan.SIZE].reshape(-1, *plan.SHAPE) * self.scale
+            result = (*result, torch.cat((future[..., :9], future[..., 9:].sigmoid()), dim=-1))
+        if self.policy.geometry is not None:
+            result = (*result, raw[:, 0, -len(plan.ROAD_SCALE):] * self.road_scale)
+        return result
 
 
 def export_stream(path, encoder, policy):
@@ -63,6 +70,8 @@ def export_stream(path, encoder, policy):
     outputs = ["out", "next_memory", "features"]
     if policy.plan is not None:
         outputs.append("plan")
+    if policy.geometry is not None:
+        outputs.append("road_state")
     torch.onnx.export(stream, example, str(path), input_names=["road", "wide", "scalars", "memory"],
                       output_names=outputs, external_data=False)
 

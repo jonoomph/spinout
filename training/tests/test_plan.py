@@ -82,3 +82,20 @@ def test_plan_export_restores_metres_and_probabilities(tmp_path):
     assert future.shape == (1, *plan.SHAPE)
     np.testing.assert_allclose(future[0, 0, :9], plan.SCALE[:9])
     np.testing.assert_allclose(future[:, :, 9:], 1 / (1 + np.exp(-1)))
+
+
+def test_tracking_steers_toward_path_and_can_keep_direct_pedals():
+    future = np.zeros(plan.SHAPE)
+    future[:, 0] = np.linspace(0., 30., len(future))
+    future[:, 1] = future[:, 0] ** 2 / 100
+    future[:, 2] = 8.
+    right, accel, stop = plan.track(future, 10., 0., 1., False, pedals=False)
+    assert 1.9 < right < 2.1
+    assert (accel, stop) == (1., False)
+    future[:, 1] *= -1
+    assert plan.track(future, 10., 0., 1., False, pedals=True) == (-right, -2., False)
+
+
+def test_tracking_short_path_preserves_steering_and_holds_stop():
+    future = np.zeros(plan.SHAPE)
+    assert plan.track(future, .1, .3, 1., False, pedals=True) == (.3, -.1, True)

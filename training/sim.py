@@ -235,7 +235,7 @@ def expert_drive(seed: int, seconds: float = 40.0, world: Optional[str] = None, 
 # -- the model drives ----------------------------------------------------------
 
 
-def model_controller(onnx_path: str, mode: str = "full", *, lesson=None, interactive=False):
+def model_controller(onnx_path: str, mode: str = "full", *, lesson=None, interactive=False, tracking="direct"):
     """A controller that runs an ONNX file ``FPS`` times a second and turns its answer into
     steering and pedals.  (The simulator's modules are imported here, in the sim's process.)
 
@@ -270,6 +270,8 @@ def model_controller(onnx_path: str, mode: str = "full", *, lesson=None, interac
             self.session = ort.InferenceSession(onnx_path, options, providers=["CPUExecutionProvider"])
             inputs = {i.name: i.shape for i in self.session.get_inputs()}
             self.planning = any(o.name == "plan" for o in self.session.get_outputs())
+            if tracking != "direct" and (not self.planning or mode != "full" or tracking not in ("path", "both")):
+                raise ValueError("Path tracking needs a planning checkpoint in full control mode")
             self.preview = None
             if self.planning and interactive:
                 from .preview import Preview
@@ -339,17 +341,26 @@ def model_controller(onnx_path: str, mode: str = "full", *, lesson=None, interac
             from .plan import SIZE as plan_size
             return np.full(3 + (plan_size if self.planning else 0), np.nan, dtype=np.float32)
 
-        def expert_sample(self, telemetry, manual):
+        def expert_sample(self, telemetry, manual, *, pixels=False):
             """Watch one PID tick and label the pre-action frame with its request."""
             if not self.expert or self._env.time >= self.expert_until:
                 raise RuntimeError("Cannot label a model command as expert supervision")
-            frame, _ = self.predict()
+            if pixels:
+                # Expert-only collection. Encode the images on the learner GPU.
+                frame, inputs = self.capture()
+                self.features = inputs["scalars"][0]
+                self.pixels = np.stack((inputs["road"][0], inputs["wide"][0]))
+            else:
+                frame, _ = self.predict()
             command = super().step(telemetry, manual)
             target = (lateral_accel(self.device.curvature_of(command.steer), frame.speed),
                       self.speed.last_request, self.speed.standing)
             if self.planning:
                 from .plan import targets
                 target = np.concatenate((target, targets(self.device).ravel()))
+            if pixels:
+                from .plan import road_state
+                target = np.concatenate((target, road_state(self._env._planner, telemetry.target)))
             return command, target
 
         def hand_back(self):
@@ -398,6 +409,10 @@ def model_controller(onnx_path: str, mode: str = "full", *, lesson=None, interac
 
         def controls(self, frame, out, telemetry, manual):
             steer_lat, accel, stop = float(out[0]), float(out[2]), float(out[4]) > 0.0
+            if tracking != "direct":
+                from .plan import track
+                steer_lat, accel, stop = track(self.future, frame.speed, steer_lat, accel, stop,
+                                               pedals=tracking == "both")
             self.last = {"steer": steer_lat, "accel": accel, "stop": stop}
             wheel = -math.atan(float(self._env.car.wheelbase_m) * curvature_of(steer_lat, frame.speed))
             steer = self.device.command(0.0, math.degrees(wheel) * self.device.config.steer_ratio).steer
@@ -426,6 +441,8 @@ def model_controller(onnx_path: str, mode: str = "full", *, lesson=None, interac
             return frame, inputs
 
         def unpack(self, outputs):
+            if self.planning:
+                self.future = outputs[3][0]
             if self.memory is not None:
                 self.memory = outputs[1]
             self.features = outputs[2][0] if len(outputs) > 2 else None

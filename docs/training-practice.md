@@ -77,3 +77,109 @@ The watch app originally blocked the display on inference. On seed 1 at 4K the a
 With the same five practice scenes and update budget, the joint forecast and control model reached a first trigger at a median 2.92 seconds after imitation and 3.02 after one disturbance round. The earlier disturbance model reached 10.02 seconds. On the five reserved scenes the new model reached 3.62 seconds versus 4.72 for the earlier model, with three crashes versus five. Neither passed a scene. The experiment changed the loss, feedback inputs and initialization together, so the cause of the earlier deviations is unresolved.
 
 For a diagnostic comparison we froze checkpoint 28 and fitted only a forecast layer for 1,200 updates on five demonstrations. Across 12 synthetic recurrent ticks the exported commands, camera features and memory were identical to the original. The forecast estimates the planner target from the LSTM state. It does not reconstruct an internal trajectory used by the original policy. See [preview controls and reproduction](../training/README.md#preview-a-future-plan).
+
+## Trajectory fine-tuning from checkpoint 28
+
+The [500-update comparison](../training/README.md#fine-tune-a-forecast-and-test-trajectory-tracking) used 11 accepted demonstrations from 12 requested scenes and five separate validation drives. On matching expert observations the two-second mean absolute lateral error fell from 1.117 to 0.746 m and speed error fell from 8.17 to 5.21 m/s. This measures forecasts along expert trajectories.
+
+Median time to first trigger in seconds across five 40-second drives per group follows. Each column uses the same seeds. None of the 60 autonomous runs passed.
+
+| Control method | Original practice | Updated practice | Original validation | Updated validation |
+|---|---:|---:|---:|---:|
+| Direct | 10.72 | 17.12 | 8.52 | 6.92 |
+| Predicted path | 5.52 | 5.82 | 3.92 | 4.82 |
+| Predicted path and speed | 5.72 | 6.12 | 3.72 | 6.82 |
+
+With direct control on country seed 1 the first deviation moved from 10.72 to 20.32 seconds but the car still crashed. On town seed 21 it stopped and exited the left turn within 0.722 m before a later crash. Direct control crashed in all five validation drives for both checkpoints. Keep tracking optional. Better forecast accuracy on expert observations did not imply better autonomous driving on reserved scenes.
+
+## Explicit centering and recovery practice
+
+Starting from the 500-update trajectory model, we added 400 updates on five original drives and 58 accepted expert recoveries from 64 placements on 12 generated country roads. The accepted set had 22 small or lane-width corrections, 21 returns from across the road and 15 returns from the shoulder. Both inward and outward headings were included, up to about 18 degrees. LSTM memory reset at placement. The original camera encoder stayed frozen.
+
+Of 18 requested placements on three separate roads, 16 could be set up. The expert held the final second within 40 cm and 5 degrees of the route while moving on 11 of them. Both learned policies passed zero of 16, including zero of those 11. Crashes rose from three to five. On ordinary drives the median first trigger moved from 17.12 to 11.42 seconds on the five familiar roads and 6.92 to 4.72 seconds on the five validation roads. No drive passed. Recovery imitation loss dropped from 0.379 at update 100 to 0.228 at update 400.
+
+Keep the earlier checkpoint as the baseline. The next diagnostic should measure signed lateral and heading error predictions on held-out poses and whether the initial correction points the right way. These placements measure a fresh start, so also test natural drift with uninterrupted memory. See [drill commands](../training/README.md#lane-centering-and-shoulder-recoveries).
+
+## Road geometry and camera fine-tuning
+
+The [matched vision trial](../training/README.md#compare-road-geometry-supervision-and-camera-fine-tuning) reused the 58 successful recoveries and five anchors. Each update sampled one anchor and five recoveries. This differs from the earlier recovery run, which used every episode at every step. The matched control is the best comparison for the auxiliary loss.
+
+The geometry head sees the image embedding before the LSTM. It predicts signed displacement and heading relative to the route and curvature at 5, 15 and 30 metres. Fine-tuning changed 26 parameter tensors across the two final residual blocks. No earlier camera weights changed.
+
+| First second on 11 reserved expert recoveries | Offset MAE | Heading MAE | Curvature MAE (1/m) | Steering direction matches |
+|---|---:|---:|---:|---:|
+| Always centered and straight | 1.901 m | 7.48° | 0.00275 | — |
+| Control | — | — | — | 20/33 |
+| Geometry, frozen cameras | 1.810 m | 7.37° | 0.00407 | 19/33 |
+| Geometry, tuned cameras | 1.812 m | 7.39° | 0.00436 | 20/33 |
+
+Direction counts use the 33 frames with expert lateral acceleration magnitude at least 0.5 m/s². Adjacent frames are correlated. The mostly straight road sample makes zero curvature a strong baseline. The heading and offset predictions barely improve on constant zero.
+
+On 12 additional roads we moved the car from 0.75 m right to 0.75 m left while holding speed and heading fixed. The frozen model estimated a median 0.067 m change and the tuned model estimated 0.070 m. The tuned model detected the sign in 10 of 12 pairs. These first-frame measurements do not depend on previous observations. A useful next test would retain the spatial layout of camera features when predicting lateral position and balance the loss across offset ranges.
+
+| Autonomous result | Control | Geometry | Geometry + camera tuning |
+|---|---:|---:|---:|
+| Successful recoveries | 0/16 | 0/16 | 0/16 |
+| Recovery crashes | 7 | 8 | 4 |
+| Median absolute offset at two seconds | 0.64 m | 0.51 m | 0.50 m |
+| Median seconds before trigger on five familiar drives | 7.92 | 7.12 | 6.02 |
+| Median seconds before trigger on five validation drives | 4.52 | 4.92 | 4.52 |
+
+None of the 30 uninterrupted drives passed. Fewer recovery crashes did not translate into sustained centering. Keep the earlier driving checkpoint for comparison.
+
+### Balanced wide-camera views and steering feedback
+
+We rendered ten poses at each of twelve points per expert drive, with offsets on both sides and independently varied headings. These are geometry labels only. The exported driver uses its own wide-camera estimates to correct step-500 steering. Its recurrent policy still controls the pedals and produces the original blue preview. See the training README for commands.
+
+| Camera readout | Training roads | Held-out offset MAE | Heading MAE | Median response to a 1.5 m shift |
+|---|---:|---:|---:|---:|
+| Global average | 36 | 0.73 m | 3.70° | 1.35 m |
+| Spatial | 36 | 0.61 m | 2.17° | 1.42 m |
+| Spatial | 96 | 0.45 m | 1.77° | 1.10 m |
+
+The first two used the same 4,320 images. The spatial network has more parameters. The larger run used 11,520 views and more optimizer steps over the same 40 epochs. All three used the same 960 validation views and 12 paired shift tests. Even the global average version improved on the prior tuned model's 0.07 m response, so retaining layout alone cannot explain the gain.
+
+In the first second of 11 expert recoveries, both spatial variants matched the expert's steering direction on 31 of 33 strong frames, up from 13 for step 500. Across all first-second frames, lateral acceleration MAE increased from 0.45 to 1.10 and 0.88 m/s² respectively. The 96-road model still had 1.64 m offset MAE here. Relative movement is easier to detect than absolute lane position on these starts.
+
+| Driver | Recoveries | Drill crashes | Familiar seconds to trigger | Validation seconds to trigger |
+|---|---:|---:|---:|---:|
+| Step 500 | 0/16 | 3 | 17.12 | 6.92 |
+| Global average | 0/16 | 3 | 4.12 | 4.12 |
+| Spatial | 4/16 | 0 | 4.32 | 2.92 |
+| Half correction | 1/16 | 0 | 5.12 | 3.02 |
+| Heading only | 0/16 | 1 | 8.82 | 5.82 |
+| Spatial, 96 roads | 4/16 | 0 | 9.92 | 8.52 |
+
+Times are medians of five 40-second drives per group. No driver passed a full drive. The 96-road version delayed the first trigger on three validation drives and triggered earlier on every familiar drive. Crashes across ten drives fell from eight to six. The snowy seed 1 reached 40 seconds but still drifted 5.72 m from the route.
+
+Median absolute offset after two seconds on the same 16 starts was 0.56 m for step 500, 1.30 m for spatial and 0.47 m for spatial trained on 96 roads. The smaller run recovered four times on seed 201 alone. The larger run recovered three times there and once on seed 202. Only two of its successes were among the 11 expert successes.
+
+We also tried one placement per road on seeds 601–618. Sixteen were valid and matched across policies. Step 500, spatial and spatial trained on 96 roads recovered 0, 1 and 0 times with 4, 1 and 1 crashes respectively. Keep step 500 as the comparison driver. Next test whether training without horizontal reflection preserves cues about the intended travel lane. Measure absolute bias on centered starts alongside recovery and full drives.
+
+### Lane following with a fresh image planner
+
+We replaced the independent action and display outputs with a single three-second plan shared by the existing steering and speed controllers. The learner started from the ImageNet RegNetY-800MF backbone with fresh projection, LSTM and output weights. It sees two images and three vehicle measurements. The simulator still generates a lane for supervision, evaluation and the optional green overlay. The learner receives no destination or turn instructions.
+
+The first run used 11 accepted ordinary drives and 18 successful recoveries. The previous across-road sampler placed one evaluation start 7 m off center. The learned driver recovered 0/12, the step-500 baseline 0/12 and the teacher plan through the new interface 12/12. The learned driver had two stationary finishes on the five qualifying 40-second drives. Its median first problem at 8.83 s did not mean it made useful progress.
+
+For the repeat, we restricted across-road starts to 1.9–2.3 m with 2–6° inward or outward yaw. The teacher also demonstrated smaller displacements from 0.15–1.25 m. The feasibility check and recovery gate left 13 recoveries and 11 ordinary drives for 500 fresh updates. Four training recoveries were across the line. This small sample tests whether the pieces work together.
+
+We evaluated six unseen generated worlds, three town and three country. The standard self-driving expert exceeded 1.25 m deviation in town 101, leaving five qualifying full-drive comparisons. Eleven of twelve placements could be set up on three other roads. Each comparison used matching poses. The baseline retained its usual navigation inputs. Training histories differ, so the comparison cannot establish the independent effect of PID tracking.
+
+| Driver | Full drives passed | Median seconds to first problem | Recoveries | Stationary finishes |
+|---|---:|---:|---:|---:|
+| Step 500 | 0/5 | 5.32 | 0/11 | 0 |
+| Fresh lane planner | 0/5 | 8.50 | 1/11 | 2 |
+| Expert plan through the new controllers | 5/5 | 40.00 | 11/11 | 0 |
+
+The one learned recovery began 0.78 m off center. No across-line recovery succeeded. The new model finished stationary in all three towns including the excluded drive. It completed no stop-and-resume events. In a separate 60-second check on town seed 1, the expert plan stopped for red and resumed through the new controllers. The learner never demonstrated that behavior. Town seed 1 is also a training scene. These runs use empty roads and cannot establish gap selection in traffic.
+
+Keep this as an experimental planner. Before scaling up, inspect predicted stop distance, speed and acceleration at standstill and measure premature stops separately from legitimate red-light waits. A longer time before deviation while sitting still is not a lane-keeping improvement.
+
+### A 60 m path at any speed
+
+The distance variant changes the curvature labels from 0–3 seconds to 0–60 m, sampled every 2 m. It uses the same 24 accepted demonstrations, initialization seed and 500 updates. The velocity targets are unchanged. The viewer shows both paths over 60 m when the route has enough road left. The three-second forecast remains available by explicitly selecting planner.onnx.
+
+On 1,200 expert frames from country seeds 101–103, the new line averaged 1.56 m lateral error at 30 m versus 2.61 m for a straight line. Where the reference was over 2 m to either side at 30 m, the new model got the side right on 575/583 frames. These frames are correlated. On the 943 frames where the earlier model reached 30 m, error increased from 1.18 to 1.29 m. For the 934 consecutive matched pairs the 95th percentile absolute change in signed error at 30 m fell from 0.78 to 0.63 m per tick. At 60 m the new prediction averaged 6.23 m error across all frames.
+
+Neither variant passed a qualifying drive. Median seconds before first problem changed from 8.50 to 8.20, stationary finishes from two to three and recoveries from 1/11 to 0/11. The longer view is useful for diagnosis. It does not establish improved driving. Next compare learned curvature with expert speed and expert curvature with learned speed on identical roads, scoring both as assisted diagnostics.

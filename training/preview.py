@@ -68,6 +68,9 @@ class Preview:
         name = intent.replace("lane_change", "change").replace("_", " ")
         return f"Model · {name} {distance:.0f} m"
 
+    def guide(self, origin, axes, reference):
+        return origin + reference[TIME_INDEX, :2] @ axes
+
     def vertices(self, env):
         if self.mode == 4:
             return None
@@ -87,7 +90,7 @@ class Preview:
         visible = np.flatnonzero(plan[:, 0] > 1.5)
         out = ribbon(path[visible[0]:], .32, CYAN, height) if visible.size else []
         if self.mode == 0:
-            guide = origin + reference[TIME_INDEX, :2] @ axes
+            guide = self.guide(origin, axes, reference)
             out.extend(ribbon(guide, .13, GREEN, height, dashed=True, lift=.115))
         if self.mode in (2, 3):
             start = 0 if self.mode == 2 else 2

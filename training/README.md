@@ -137,3 +137,117 @@ training/.venv/bin/python -m training.watch --checkpoint training/runs/plan-prev
 ```
 
 The ONNX `plan` output has 13 samples and 13 columns per sample. Columns 0–4 give forward and right displacement in metres, speed in m/s, acceleration in m/s² and heading in radians relative to the capture pose. These use the time grid in `training/plan.py` out to 4.73 seconds. Columns 5–8 give rightward offsets in metres for the left and right lane markings and pavement edges. Columns 9–12 estimate their availability. Boundaries use a spatial grid out to 31.7 metres so they remain visible when stopped. Missing geometry is masked individually. The forecast does not feed back into the controller.
+
+### Fine-tune a forecast and test trajectory tracking
+
+```bash
+training/.venv/bin/python -m training.trajectory
+training/.venv/bin/python -m training.score_trajectory training/runs/plan-28/round-0.onnx
+training/.venv/bin/python -m training.score_trajectory training/runs/trajectory-test/step-500.onnx
+training/.venv/bin/python -m training.watch --checkpoint training/runs/trajectory-test/step-500.onnx --tracking path --seed 1
+```
+
+The first command starts from the local checkpoint 28 forecast model and its matching encoder. It updates the forecast layer faster than the recurrent policy and adds extra lateral loss on near-term predictions. Each of 500 updates uses all accepted practice demonstrations. The five validation drives supply metrics only. The camera encoder stays frozen. See `errors.json` for absolute errors on the same expert states and `scenes.json` for scene selection.
+
+The score command evaluates the five familiar and five validation drives from reset in each mode and writes a sibling `.scores.json` file. Use the same `--tracking` values in the viewer. The default `direct` uses the model's immediate controls. In `path` mode pure pursuit steers toward the predicted path roughly one second ahead, clamped to 5–22 m, retaining direct steering if the prediction ends short. The `both` mode also adjusts pedals toward predicted speed one second ahead. Neither tracking mode uses the green planner line as a control input.
+
+### Lane centering and shoulder recoveries
+
+```bash
+training/.venv/bin/python -m training.recovery_fit
+training/.venv/bin/python -m training.score_recovery
+```
+
+These commands build on the step-500 trajectory checkpoint, matching camera encoder and direct-control scores above. Each worker generates an empty country road. A seeded sequence alternates small offsets, larger lane errors, starts across the road and starts straddling the near pavement edge. The last two include heading toward and away from the target line. Placement resets recurrent state and the vehicle controls. The expert receives eight seconds to recover. A crash, violation, premature end or failure to stay moving within 40 cm and 5 degrees of the route throughout the last second rejects the demonstration. Only shoulder drills allow the placement helper's own-side paving check to fail.
+
+The joint policy trains for 400 updates with equal loss weight on complete recoveries and original clean demonstrations. Validation compares the expert and both unassisted policies at matched placements on separate seeds, then runs ordinary 40-second drives. Inspect `training/runs/recovery` for the checkpoints, placement outcomes and fresh-drive scores. These drills use empty roads and modest heading errors. They do not evaluate traffic gaps, reversing or full turnarounds.
+
+### Compare road geometry supervision and camera fine-tuning
+
+Start with the step-500 trajectory checkpoint and matching camera weights from the trajectory experiment. Run from the repository root.
+
+```bash
+training/.venv/bin/python -m training.vision_trial
+training/.venv/bin/python -m training.vision_check
+training/.venv/bin/python -m training.score_vision
+```
+
+The simulator generates expert images in memory. The learner caches the frozen camera activations before each final residual block. Each trial starts from the same policy and samples one clean drive and five complete recovery episodes per update for 400 updates. The two groups contribute equally. The cameras use fixed batch normalization statistics.
+
+| Export under `training/runs/vision-trial` | Objective | Camera weights |
+|---|---|---|
+| `control.onnx` | Actions and plan | Frozen |
+| `geometry.onnx` | Actions, plan and signed road geometry | Frozen |
+| `tuned.onnx` | Same as geometry | Last residual block of both cameras updated |
+
+The extra `road_state` ONNX output predicts lateral offset in metres, heading error in radians and curvature in inverse metres at 5, 15 and 30 metres ahead. Its only input is the shared image representation. Labels follow the simulator's route line, which can differ from the nearest lane center when the car crosses into another lane. The geometry output supplies a training loss. Steering still comes from the joint policy. To reproduce the tuned export use `tuned-encoder.pt` with `tuned.pt`.
+
+`errors.json` tracks validation error during training. `first-second.json` checks the actual ONNX outputs on the first ten frames of each reserved successful expert recovery, including steering direction when the expert requests at least 0.5 m/s² of lateral acceleration in magnitude. The score command compares autonomous recoveries and uninterrupted drives in separate JSON files for each model.
+
+The last part of `vision_check` places the car 0.75 m right and 0.75 m left of the same reference on each of 12 fresh country seeds. Both images use the same station, speed, heading, time and zero recurrent state. A calibrated visual offset should increase by 1.5 m. See `paired.json` for the immediate lateral acceleration and estimated offset at both placements.
+
+### Balanced wide-camera feedback
+
+This experiment uses the step-500 driver and the placement list from the vision trial. Keep the original camera weights, the trajectory checkpoint and its scores, and the local tuned vision export for the paired camera check.
+
+```bash
+training/.venv/bin/python -m training.spatial
+training/.venv/bin/python -m training.spatial_export pooled
+training/.venv/bin/python -m training.spatial_export spatial
+training/.venv/bin/python -m training.score_spatial
+training/.venv/bin/python -m training.score_spatial --first-second --additional
+training/.venv/bin/python -m training.watch --checkpoint training/runs/spatial/spatial.onnx --seed 1
+```
+
+Twelve times along each live expert drive the renderer makes ten wide-camera views from displaced and rotated poses. The car stays on its actual trajectory. The offset and yaw magnitudes span five ranges with independent signs. Only geometry is supervised at these poses. A perturbed view never inherits the original steering command. The learner trains on 36 generated country roads, checks eight separate roads, and measures sensitivity to a 1.5 m shift on twelve paired views. The renderer and network use the same wide-camera field of view.
+
+Both models learn from the same images and labels. The pooled model averages the final feature map over space. The spatial model compresses its channels and keeps the 6 by 16 layout. The latter has more parameters. At export the learned visual estimate supplies a bounded steering correction proportional to estimated offset and sideways speed. The model runs in a single ONNX graph. The original recurrent controls, predicted plan and pedals remain intact except for the added steering correction. The blue overlay still shows the recurrent forecast and does not simulate the path after correction.
+
+```bash
+training/.venv/bin/python -m training.spatial_export spatial --gain 0.5
+training/.venv/bin/python -m training.spatial_export spatial --heading-only
+training/.venv/bin/python -m training.score_spatial spatial-gain0.5 spatial-heading
+training/.venv/bin/python -m training.spatial --roads 96
+training/.venv/bin/python -m training.spatial_export spatial96
+training/.venv/bin/python -m training.score_spatial spatial96
+training/.venv/bin/python -m training.score_spatial --first-second --additional spatial96
+```
+
+The 96-road run uses the same validation seeds and epoch count with more optimizer updates. All exports and scores are local to `training/runs/spatial`.
+
+### Lane following from base image weights
+
+Run these commands at the repository root. Only the optional baseline comparison needs an old driving checkpoint (trajectory-test/step-500.onnx).
+
+```bash
+training/.venv/bin/python -m training.pid_trial
+training/.venv/bin/python -m training.score_pid expert oracle planner
+training/.venv/bin/python -m training.score_pid baseline
+training/.venv/bin/python -m training.score_pid --lights oracle baseline planner
+training/.venv/bin/python -m training.watch --lane town --seed 1
+```
+
+Use `--lane country` for rural roads. P switches between the blue prediction alone and a comparison with the dashed green reference. The reference is drawn only in the viewer. Ordinary watch commands still support the earlier drivers.
+
+The simulator's optional `stay_in_lane` setting follows the main lane through straight junctions, omits closures and ends the drive where continuing straight is impossible. Training uses empty, dry, daylight worlds. The simulator needs a route to teach and measure the task. The student's only inputs are road and wide images, forward speed, steering angle, yaw rate and its own memory. There are no route instructions, speed limits or planner targets in its input.
+
+Each camera uses the same fixed ImageNet RegNetY-800MF weights. The training process caches spatial feature maps in memory and learns a spatial projection, a 128-unit LSTM and a single three-second plan. Each training example is a complete drive or recovery, padded within a batch with the padding excluded from loss. The default 500 updates start fresh. Rerunning replaces the local model in `training/runs/lane-pid`. The cache is sized for this small experiment.
+
+The network predicts current lateral and heading errors, distance to a stop (100 m represents no near stop), and 31 samples of curvature, speed relative to current speed, acceleration and road bank compensation. The display integrates the same curvature and speed used for control. The model updates at 10 Hz and the existing PIDSteeringController and SpeedController track its latest plan at 60 Hz. There is no secondary steering correction or direct action output.
+
+The expert score runs the full self-driving mode. The oracle passes the simulator plan through the student's plan format and the same two controllers. The learned driver builds fresh PID targets from its predictions. Evaluation uses fresh starts, including paired placements with reset memory after four seconds of expert driving. A legal stop can exceed the generic five-second standstill trigger, so inspect the separate stop and resume events in the 60-second light checks. These checks do not test yielding to traffic.
+
+### Fixed-distance preview
+
+```bash
+training/.venv/bin/python -m training.pid_trial --distance
+training/.venv/bin/python -m training.score_pid distance
+training/.venv/bin/python -m training.check_distance
+training/.venv/bin/python -m training.watch --lane country --seed 102
+```
+
+The lane viewer prefers `training/runs/lane-pid/distance.onnx` when available. Specify `--checkpoint training/runs/lane-pid/planner.onnx` to see the original three-second prediction. The dashed green guide samples up to 60 m of the driving line, ending at the route boundary. It is only read when drawing the comparison.
+
+The distance model predicts curvature at 2 m intervals out to 60 m. Its blue curve shows the road path even at a standstill. Its speed, acceleration and road bank estimates still cover three seconds. The controller samples the same curvature at distances derived from predicted speed. A long blue line does not imply permission to proceed past a stop. The original model still draws only the path it predicted.
+
+Run `training.check_distance` after training both variants for a paired comparison on three expert drives. It measures lateral error at equal distances along the curves in the vehicle frame. The older forecast often ends before the measurement point. The matched counts exclude those frames. For a separate diagnostic, `training.pid_trace` logs the original time-based driver's outputs and PID requests on three fresh drives to CSV.

@@ -17,13 +17,16 @@ def state(env):
                            body.rot.rotate(np.array([0., 0., 1.]))))
 
 
-def drive(path, scene, seconds, expert=False, prefix=None):
+def drive(path, scene, seconds, expert=False, prefix=None, tracking="direct", pixels=False):
     """Replay prior controls from reset, then use either PID or the current policy."""
     from src.sim.control_api import DriverCommand
 
     seed, world, *config = scene
     env = open_env(seed, world, *config)
     x, y, commands, poses, trim = [], [], [], [], []
+    if pixels and (not expert or prefix is not None):
+        raise ValueError("Pixel collection requires a continuous expert drive")
+    images = []
     triggers = []
     start = 0 if prefix is None else len(prefix["commands"])
 
@@ -36,7 +39,9 @@ def drive(path, scene, seconds, expert=False, prefix=None):
             command = DriverCommand(*prefix["commands"][len(commands)])
             target = driver.unlabeled()
         elif expert:
-            command, target = driver.expert_sample(telemetry, manual)
+            command, target = driver.expert_sample(telemetry, manual, pixels=pixels)
+            if pixels:
+                images.append(driver.pixels)
         else:
             command = driver.command(telemetry, manual)
             target = driver.unlabeled()
@@ -45,7 +50,7 @@ def drive(path, scene, seconds, expert=False, prefix=None):
         y.append(target)
         return command
 
-    driver = model_controller(str(path), lesson=step)
+    driver = model_controller(str(path), lesson=step, tracking=tracking)
     driver.attach(env)
     env.attach_controller(driver)
     driver.enable()
@@ -93,7 +98,10 @@ def drive(path, scene, seconds, expert=False, prefix=None):
     if triggers:
         report.update(trigger=triggers[0][1], trigger_s=round(float(triggers[0][0]), 2))
     if expert:
-        return dict(report=report, x=np.stack(x), y=np.asarray(y, dtype=np.float32))
+        episode = dict(report=report, x=np.stack(x), y=np.asarray(y, dtype=np.float32))
+        if pixels:
+            episode["images"] = np.stack(images)
+        return episode
     return dict(report=report, commands=commands, poses=poses, trim=trim)
 
 
