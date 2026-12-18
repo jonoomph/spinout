@@ -88,3 +88,30 @@ Use `--rewind 4 1.5` to branch four seconds before the first round's failures an
 Use `--holdout 10` to reserve ten additional scenes for a baseline and final comparison after training. They are separate from `--extra-scenes` and supply no training labels. See `holdout.json` for the scored scene indices and all raw reports. Use a fixed seed and scene counts when comparing runs. An encoder trained elsewhere may have seen these scenes, so check its training set too.
 
 The whole-drive gate requires a normal finish, no reported violations, at most 1.25 m deviation, at least 80% of the expert's final route coordinate, at least as many cleared signs, the first required turn, and no excessive terminal standstill. Route coordinates start above zero. For a short process check, this gate can pass before the car encounters the target maneuver. Also inspect first-turn tracking, stationary finishes, crashes and violations separately. A higher turn count alone can hide a traffic violation.
+
+### Comparing live corrections
+
+Keep the seed, encoder, scene count, duration and update count fixed. Give each run its own output directory. The same lesson works on generated scenes with `--extra-scenes`. No map edits or recorded drives are needed.
+
+```bash
+training/.venv/bin/python -m training.practice --lesson disturb --rounds 1 --holdout 5 --out training/runs/disturb
+```
+
+- `--lesson rewind` keeps the original single rewind per failed drive.
+- `--lesson correct` gives PID the wheel after 0.85 m of lateral error, 0.20 radians of heading error or five seconds stationary. A legal wait can also trigger this check. PID drives for at least two seconds and hands back after one second within 0.4 m and 0.08 radians of the route.
+- `--lesson disturb` adds throttle or braking for 1–2 seconds or a steering bias for 0.4–0.9 seconds. Errors start only while moving and aligned. Drift interrupts the error immediately. Otherwise a seeded choice gives the model a chance to recover or calls the expert. Each scene and round has its own random stream.
+- Add `--guard-stops` to either continuous lesson to give PID control near planned stops until the plan releases the stop and the car is aligned. This is an experimental teaching heuristic.
+
+The LSTM sees every frame through handbacks. Its inputs are two camera views, speed, simulated blind-spot flags, posted limit and navigation intent with distance. The last two come from the simulator map. Planner errors, stop distance and the identity of the driver are unavailable to the network. Any future deployment needs equivalent inputs or retraining.
+
+Only completed expert intervals with finite labels contribute to the loss. Crashes, violations and abnormal endings discard all labels in a lesson. This conservative rule can lose useful early examples. Alignment alone does not prove a recovery was optimal. Inspect `rounds[].lesson_metrics` and each assisted drive's `events` in `summary.json`. Events use zero-based 10 Hz ticks. The handback tick belongs to the model. Compare fresh autonomous drives and held-out results separately from assisted drives.
+
+### Watch a checkpoint in the game
+
+```bash
+training/.venv/bin/python -m training.watch --seed 1
+```
+
+This loads the local `training/runs/overnight-1218/round-28.onnx` checkpoint. Use `--checkpoint PATH.onnx` for another exported driving policy. Checkpoints are excluded from Git. Press Space at the loading screen to start with the model engaged. Press S to toggle model control, R for another scene or Esc to pause. The default uses empty roads in dry daylight. Add `--traffic` for normal game conditions. Custom controller sessions cannot be replayed with the built-in expert.
+
+Watch mode polls for completed commands at 60 Hz. It captures both cameras on the game thread at 10 Hz and runs ONNX in one background worker. The car holds the previous command until a new prediction is ready. A slow prediction can delay capture, and inference latency can change the trajectory. Training and checkpoint scoring keep synchronous per-tick inference for reproducibility.

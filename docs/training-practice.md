@@ -36,3 +36,38 @@ training/.venv/bin/python -m training.practice --encoder training/runs/probe/tur
 ```
 
 The local encoder checkpoint is ignored by Git. Omit the encoder argument for the ImageNet initialization, which changes the experiment. Results from the pilot are in `training/runs/practice/summary.json` and `holdout.json`. The next useful comparison would repeat the same update budget with more varied approaches to the same maneuvers. Track stop, restart, turn exit and intervention-free distance on unseen routes. Add training volume in stages while that curve improves.
+
+## Continuous lessons compared with one rewind
+
+One 40-second practice round used seed 41, the same frozen camera checkpoint as above, 250 initial updates and 100 additional updates per method. We compared fresh autonomous drives on the five familiar scenes and five previously reserved scenes. Times below are median seconds before the first trigger. The batches differed in supervised tick count and simulator time.
+
+| Lesson | Familiar seconds | Familiar crashes | Violations | Held-out seconds |
+|---|---:|---:|---:|---:|
+| Initial imitation | 10.52 | 4 | 2 | 4.12 |
+| Rewind | 10.82 | 4 | 2 | 4.42 |
+| Repeated corrections | 13.02 | 5 | 2 | 3.72 |
+| Corrections with disturbances | 10.02 | 4 | 1 | 4.72 |
+| Corrections with planned stop guard | 10.62 | 4 | 2 | 3.92 |
+
+No policy passed a whole scene. Every policy crashed on all five held-out drives. The disturbance policy stopped and completed the right turn in town 24 within 0.891 m of the route, then crashed. Only the country and town 21 assisted lessons supplied new targets for that policy. Town 24 was still in initial imitation. The held-out drives had no reference turns within the horizon.
+
+Repeated corrections yielded 150 supervised ticks across two accepted drives. Disturbances yielded 281 across two. The guard increased that to 830 across five without improving held-out driving over initial imitation. Two independent workers reproduced identical events, features and labels for the seeded country disturbance drive.
+
+Keep rewind as the default. Test disturbances across multiple initializations and more generated scenes with unseen turns before promoting them. Reserve fresh evaluation seeds after tuning on this set. See the [lesson options](../training/README.md#comparing-live-corrections).
+
+## Eight-hour disturbance run
+
+Started with the disturbance policy above. Six workers generated 60-second drives on new empty roads. Each round mixed successful demonstrations and completed recoveries with five reference drives and a rolling buffer of 96 episodes. The vision encoder stayed frozen. The joint LSTM received 100 updates per round at 0.0002.
+
+In 215 rounds the run processed 1,290 generated scenes, accepted 1,150 expert drives and 813 disturbance drives, and used 263,716 recovery labels. The 56 checks reused six reserved 40-second scenes. No drive passed. Of 336 first triggers, 288 were route deviations, 46 were stop signs and two were standstills.
+
+| Checkpoint | Crashes out of six | Violations | Median seconds before trigger |
+|---|---:|---:|---:|
+| Starting model | 4 | 0 | 7.67 |
+| Round 28 | 3 | 1 | 6.17 |
+| Round 172 | 4 | 1 | 10.87 |
+| Round 215 | 6 | 1 | 8.02 |
+
+Round 28 was selected for viewing by crash count. These results give no evidence of reliable lane following. The next experiment should expose predicted geometry and speeds to distinguish perception errors from control errors. Local reports and checkpoints are under `training/runs/overnight-1218`.
+
+The watch app originally blocked the display on inference. On seed 1 at 4K the asynchronous version averaged 59.9 FPS versus 40.2 with synchronous inference, while predicting ten times per second. Use synchronous evaluation for checkpoint comparisons.

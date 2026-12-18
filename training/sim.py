@@ -235,13 +235,15 @@ def expert_drive(seed: int, seconds: float = 40.0, world: Optional[str] = None, 
 # -- the model drives ----------------------------------------------------------
 
 
-def model_controller(onnx_path: str, mode: str = "full"):
+def model_controller(onnx_path: str, mode: str = "full", *, lesson=None, interactive=False):
     """A controller that runs an ONNX file ``FPS`` times a second and turns its answer into
     steering and pedals.  (The simulator's modules are imported here, in the sim's process.)
 
     ``mode``: "full", "steer" (the expert works the pedals) or "pedals" (the expert steers).
     In any mode, :meth:`take_over` hands the car to the expert for a while (see
     :func:`model_drive`); its commands are then labels, as on its own drives."""
+    from concurrent.futures import ThreadPoolExecutor
+
     import onnxruntime as ort
 
     from src.controllers.longitudinal import PedalModel
@@ -256,7 +258,15 @@ def model_controller(onnx_path: str, mode: str = "full"):
             super().__init__(control_rate_hz=FPS)
             self.name = "model"
             options = ort.SessionOptions()
-            options.intra_op_num_threads = 2
+            if interactive and (lesson is not None or mode != "full"):
+                raise ValueError("Interactive inference requires standalone model control")
+            self.worker = None
+            self.pending = None
+            if interactive:
+                # Poll at display cadence, keeping the planner preview at 10 Hz.
+                self.control_rate_hz = 60.
+                options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            options.intra_op_num_threads = 6 if interactive else 2
             self.session = ort.InferenceSession(onnx_path, options, providers=["CPUExecutionProvider"])
             inputs = {i.name: i.shape for i in self.session.get_inputs()}
             self.with_feedback = inputs["scalars"][1] == len(SCALARS) + 2
@@ -296,21 +306,78 @@ def model_controller(onnx_path: str, mode: str = "full"):
             env._refresh_initial_telemetry()
             self.expert, self.expert_until = True, float(env.time) + seconds
 
-        def on_attach(self) -> None:
+        def reset(self):
+            super().reset()
+            self.hand_back()
+            if self.pending is not None:
+                self.pending.cancel()
+                self.pending = None
+            self.held = DriverCommand()
+            self.next_capture = 0.
+            self._pedals = None
+            self.last = {}
             if self.memory is not None:
-                self.memory.fill(0)
+                self.memory = np.zeros_like(self.memory)
+
+        def on_attach(self) -> None:
             self.device = Device(self._env)
             self.views = Views(self.device)
 
+        def on_detach(self):
+            if self.worker is not None:
+                self.worker.shutdown(wait=False, cancel_futures=True)
+                self.worker = None
+
+        def expert_sample(self, telemetry, manual):
+            """Watch one PID tick and label the pre-action frame with its request."""
+            if not self.expert or self._env.time >= self.expert_until:
+                raise RuntimeError("Cannot label a model command as expert supervision")
+            frame, _ = self.predict()
+            command = super().step(telemetry, manual)
+            target = (lateral_accel(self.device.curvature_of(command.steer), frame.speed),
+                      self.speed.last_request, self.speed.standing)
+            return command, target
+
+        def hand_back(self):
+            """Keep recurrent history when the model watched the expert drive."""
+            self.expert = False
+            self._trim, self._prev_v, self._accel = 0.0, None, 0.0
+
         def step(self, telemetry, manual):
+            if interactive:
+                return self.live_command(telemetry, manual)
+            if lesson is not None:
+                return lesson(self, telemetry, manual)
+            return self.command(telemetry, manual)
+
+        def live_command(self, telemetry, manual):
+            # Only ONNX runs off-thread. OpenGL and controller state stay on
+            # the game thread. Never queue stale frames behind a slow inference.
+            if self.pending is not None and self.pending.done():
+                out = self.unpack(self.pending.result())
+                self.pending = None
+                self.held = self.controls(self.captured_frame, out, self.captured_telemetry, manual)
+            if self.pending is None and self._env.time + 1e-9 >= self.next_capture:
+                if self.worker is None:
+                    self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy")
+                self.captured_frame, inputs = self.capture()
+                self.captured_telemetry = telemetry
+                self.pending = self.worker.submit(self.session.run, None, inputs)
+                self.next_capture = self._env.time + 1 / FPS
+            return self.held
+
+        def command(self, telemetry, manual):
             if self.expert:
                 if self._env.time < self.expert_until:
                     return super().step(telemetry, manual)
                 self.expert = False
                 if self.memory is not None:
-                    self.memory.fill(0)
+                    self.memory = np.zeros_like(self.memory)
                 self._trim, self._prev_v = 0.0, None
             frame, out = self.predict()
+            return self.controls(frame, out, telemetry, manual)
+
+        def controls(self, frame, out, telemetry, manual):
             steer_lat, accel, stop = float(out[0]), float(out[2]), float(out[4]) > 0.0
             self.last = {"steer": steer_lat, "accel": accel, "stop": stop}
             wheel = -math.atan(float(self._env.car.wheelbase_m) * curvature_of(steer_lat, frame.speed))
@@ -327,17 +394,23 @@ def model_controller(onnx_path: str, mode: str = "full"):
             return DriverCommand(steer=steer, throttle=throttle, brake=brake)
 
         def predict(self):
+            frame, inputs = self.capture()
+            return frame, self.unpack(self.session.run(None, inputs))
+
+        def capture(self):
             frame = self.device.read(images=False, labels=False)
             road, wide = self.views()
             values = scalars(frame, self.with_feedback)
             inputs = {"road": road[None], "wide": wide[None], "scalars": values[None]}
             if self.memory is not None:
                 inputs["memory"] = self.memory
-            outputs = self.session.run(None, inputs)
+            return frame, inputs
+
+        def unpack(self, outputs):
             if self.memory is not None:
                 self.memory = outputs[1]
             self.features = outputs[2][0] if len(outputs) > 2 else None
-            return frame, outputs[0][0]
+            return outputs[0][0]
 
         def _pedal(self, accel: float, stop: bool, telemetry) -> tuple:
             """As the openpilot bridge works the pedals: a model of them, trimmed by what the car does.

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .sim import FPS, _drive, lateral_accel, model_controller, open_env, run_many
+from .sim import FPS, _drive, model_controller, open_env, run_many
 
 
 def state(env):
@@ -23,16 +23,11 @@ def drive(path, scene, seconds, expert=False, prefix=None):
 
     seed, world, *config = scene
     env = open_env(seed, world, *config)
-    driver = model_controller(str(path))
-    driver.attach(env)
-    env.attach_controller(driver)
-    driver.enable()
-    original = driver.step
     x, y, commands, poses, trim = [], [], [], [], []
     triggers = []
     start = 0 if prefix is None else len(prefix["commands"])
 
-    def step(telemetry, manual):
+    def step(driver, telemetry, manual):
         poses.append(state(env))
         trim.append((driver._trim, driver._prev_v, driver._accel))
         if len(commands) < start:
@@ -41,19 +36,19 @@ def drive(path, scene, seconds, expert=False, prefix=None):
             command = DriverCommand(*prefix["commands"][len(commands)])
             target = (np.nan,) * 3
         elif expert:
-            frame, _ = driver.predict()
-            command = original(telemetry, manual)
-            target = (lateral_accel(driver.device.curvature_of(command.steer), frame.speed),
-                      driver.speed.last_request, driver.speed.standing)
+            command, target = driver.expert_sample(telemetry, manual)
         else:
-            command = original(telemetry, manual)
+            command = driver.command(telemetry, manual)
             target = (np.nan,) * 3
         commands.append((command.steer, command.throttle, command.brake))
         x.append(driver.features)
         y.append(target)
         return command
 
-    driver.step = step
+    driver = model_controller(str(path), lesson=step)
+    driver.attach(env)
+    env.attach_controller(driver)
+    driver.enable()
     history = []
     if start:
         while env.time < prefix["pose"][0] - 1e-9:
@@ -170,23 +165,44 @@ def practice(encoder, policy, scenes, examples, runs, summary, args, previous=()
     references = reports(examples)
     replay = list(previous)
     for number in range(len(summary["rounds"]) + 1, args.rounds + 1):
-        failures = [i for i, r in enumerate(runs) if not passed(r["report"], references[i])]
-        if not failures:
-            break
-        lead = args.rewind[min(number, len(args.rewind)) - 1]
-        prefixes = [rewind(runs[i], lead) for i in failures]
-        selected = [scenes[i] for i in failures]
         parent = args.out / f"round-{number-1}.onnx"
-        demos = evaluate(parent, selected, args.seconds, args.workers, prefixes, expert=True)
-        accepted = [i for i, d in enumerate(demos) if passed(d["report"], references[failures[i]])]
-        record = {"round": number, "rewind": lead, "scene_indices": failures, "expert": reports(demos),
-                  "accepted_indices": [failures[i] for i in accepted]}
+        prefixes = None
+        if args.lesson == "rewind":
+            indices = [i for i, r in enumerate(runs) if not passed(r["report"], references[i])]
+            if not indices:
+                break
+            lead = args.rewind[min(number, len(args.rewind)) - 1]
+            prefixes = [rewind(runs[i], lead) for i in indices]
+            selected = [scenes[i] for i in indices]
+            demos = evaluate(parent, selected, args.seconds, args.workers, prefixes, expert=True)
+            accepted = [i for i, d in enumerate(demos) if passed(d["report"], references[indices[i]])]
+        else:
+            from .playground import lesson_drive
+
+            indices = list(range(len(scenes)))
+            jobs = [(parent, scene, args.seconds, f"{args.seed}/{number}/{scene[0]}/{scene[1]}",
+                     args.lesson == "disturb", args.guard_stops) for scene in scenes]
+            demos = run_many(lesson_drive, jobs, args.workers)
+            accepted = [i for i, d in enumerate(demos) if d["report"]["supervised_ticks"]]
+        record = {"round": number, "scene_indices": indices, "expert": reports(demos),
+                  "accepted_indices": [indices[i] for i in accepted]}
+        if prefixes:
+            record["rewind"] = lead
+        else:
+            events = [e for d in demos for e in d["report"]["events"]]
+            record["lesson_metrics"] = {
+                "disturbances": sum("action" in e for e in events),
+                "takeovers": sum("takeover" in e for e in events),
+                "handbacks": sum("handback" in e for e in events),
+                "accepted_drives": len(accepted),
+                "supervised_ticks": sum(d["report"]["supervised_ticks"] for d in demos),
+            }
         summary["rounds"].append(record)
         if not accepted:
             record["unassisted"] = reports(runs)
             save(summary, args.out)
             break
-        replay.extend((failures[i], demos[i]) for i in accepted)
+        replay.extend((indices[i], demos[i]) for i in accepted)
         replay = replay[-args.buffer:]
         # Equal optimizer steps and batch sizes, with ordinary expert examples
         # taking the place of each recovery in the control branch.
@@ -194,11 +210,13 @@ def practice(encoder, policy, scenes, examples, runs, summary, args, previous=()
             control = args.out / f"control-{number}.onnx"
             repeats = [examples[i] for i, _ in replay]
             teach(control, encoder, deepcopy(policy), examples + repeats, args.updates, args.lr, args.seed + number)
-            record["control_retry"] = reports(evaluate(control, selected, args.seconds, args.workers, prefixes))
+            if prefixes:
+                record["control_retry"] = reports(evaluate(control, selected, args.seconds, args.workers, prefixes))
             record["control_unassisted"] = reports(evaluate(control, scenes, args.seconds, args.workers))
         path = args.out / f"round-{number}.onnx"
         teach(path, encoder, policy, examples + [d for _, d in replay], args.updates, args.lr, args.seed + number)
-        record["retry"] = reports(evaluate(path, selected, args.seconds, args.workers, prefixes))
+        if prefixes:
+            record["retry"] = reports(evaluate(path, selected, args.seconds, args.workers, prefixes))
         runs = evaluate(path, scenes, args.seconds, args.workers)
         record["unassisted"] = reports(runs)
         save(summary, args.out)
@@ -278,8 +296,13 @@ def main():
     parser.add_argument("--updates", type=int, default=100, help="optimizer updates per practice round")
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--buffer", type=int, default=20, help="maximum recovery episodes in addition to the expert drives")
+    parser.add_argument("--lesson", choices=("rewind", "correct", "disturb"), default="rewind",
+                        help="rewind once, repeatedly correct, or also inject seeded driving errors")
+    parser.add_argument("--guard-stops", action="store_true", help="ask the expert to demonstrate planned stops")
     parser.add_argument("--control", action="store_true", help="compare with equal updates on repeated original drives")
     args = parser.parse_args()
+    if args.guard_stops and args.lesson == "rewind":
+        parser.error("--guard-stops requires --lesson correct or disturb")
     if (min(args.workers, args.seconds, args.buffer, args.steps, args.updates, args.lr) <= 0
             or min(*args.rewind, args.rounds, args.extra_scenes, args.holdout, args.seed) < 0):
         parser.error("Invalid duration, step count, worker count, replay size or learning rate")

@@ -181,7 +181,7 @@ def _start_openpilot():
         return None
 
 
-def main(argv=None) -> None:
+def main(argv=None, *, driver=None, config=None) -> None:
     parser = argparse.ArgumentParser(description="Drive in SPINOUT.")
     parser.add_argument("--scenario", help="drive a scenario level instead of a random world "
                         "(cones, crossing or crowd; see src/sim/scenario.py)")
@@ -194,7 +194,7 @@ def main(argv=None) -> None:
     parser.add_argument("--frozen", choices=("yes", "no"),
                         help="on snow: ice on the bridges and across the roads (left out, one world in five)")
     args = parser.parse_args(argv)
-    env_cfg = dict(DEFAULT_GAME_ENV_CFG)
+    env_cfg = {**DEFAULT_GAME_ENV_CFG, **(config or {})}
     if args.scenario:
         env_cfg["scenario"] = args.scenario
     for key, value in (("road_type", args.road), ("terrain", args.ground), ("weather", args.weather),
@@ -225,11 +225,16 @@ def main(argv=None) -> None:
     # Toyota Corolla and steers and works the pedals over simulated CAN.
     # Q and E are the turn signal; while openpilot drives it is also put on
     # ahead of the route's turns, which is all openpilot learns of the route.
-    builtin = PIDDriveController()
+    builtin = PIDDriveController() if driver is None else driver
     openpilot = None
     controller = builtin
     env.attach_controller(controller)
-    auto_steer_enabled = False
+    auto_steer_enabled = driver is not None
+    if driver is not None:
+        controller.enable()
+        pygame.display.set_caption(f"SPINOUT — {driver.name}")
+        env.hud_note(driver.name, "engaged")
+        print(f"{driver.name} engaged")
 
     # Every drive is recorded so it can be replayed exactly (tools/replay.py);
     # M marks a moment worth looking into.  The folder is printed on exit.
@@ -242,6 +247,8 @@ def main(argv=None) -> None:
         drive.info["surface_idx"] = int(getattr(env, "surface_idx", 0))
         if controller is not builtin:
             drive.not_replayable("driven by openpilot")
+        elif driver is not None:
+            drive.not_replayable(f"custom controller: {driver.name}")
 
     drive = None
     start_recording(True)

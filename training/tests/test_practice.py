@@ -90,3 +90,45 @@ def test_first_turn_progress_is_visible_even_after_a_later_crash():
     result = metrics([{**ref, "ended": "crash", "worst_off": 3., "trigger_s": 15.}], [ref])
     assert result["median_before_trigger_s"] == 15.
     assert result["passed"] == 0 and result["first_turns_on_route"] == 1
+
+
+def test_live_driver_holds_commands_and_discards_late_results(monkeypatch):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    from training.sim import model_controller
+
+    session = SimpleNamespace(get_inputs=lambda: [SimpleNamespace(name="scalars", shape=[1, len(SCALARS)]),
+                                                  SimpleNamespace(name="memory", shape=[1, 4])], run=None)
+    monkeypatch.setattr(ort, "InferenceSession", lambda *args, **kwargs: session)
+    driver = model_controller("test.onnx", interactive=True)
+    driver.reset()
+    driver._env = SimpleNamespace(time=0.)
+    jobs = []
+
+    def submit(*args):
+        job = Future()
+        job.set_running_or_notify_cancel()
+        jobs.append(job)
+        return job
+
+    driver.worker = SimpleNamespace(submit=submit)
+    driver.capture = lambda: (None, {"memory": driver.memory})
+    driver.controls = lambda frame, out, telemetry, manual: out[0]
+    for i in range(6):
+        driver._env.time = i / 60
+        if i == 2:
+            jobs[0].set_result([np.array([[.4]]), np.ones((1, 4))])
+        command = driver.step(None, None)
+        assert (command.steer == 0 if i < 2 else command == .4)
+    assert len(jobs) == 1
+    driver._env.time = .1
+    assert driver.step(None, None) == .4
+    assert len(jobs) == 2
+    driver._env.time = .3
+    assert driver.step(None, None) == .4
+    assert len(jobs) == 2
+    driver.reset()
+    jobs[1].set_result([np.array([[.9]]), np.ones((1, 4))])
+    assert driver.step(None, None).steer == 0
+    assert not driver.memory.any()
