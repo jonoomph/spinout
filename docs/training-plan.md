@@ -92,6 +92,29 @@ Nothing above shows the model a real picture, and a model that has only seen the
 - **What helps, in the order to try:** a vision part that starts from weights trained on photos; varying the sim's colours, noise, blur and exposure; training the vision part on real drives as well, with the real path as its label.
 - If the real-road error does not come down as the sim score goes up, stop adding sim parts and work on this.
 
+## First runs
+
+17 December, `training/memorize.py`, on the 5070 machine: seeds 0–9, 40 s each, empty roads at noon, in the dry. The model sees one moment, both cameras at 512×192, with no memory; the vision parts are RegNetY-800MF from ImageNet weights, 12.4M parameters in all. The model is tested on the same seeds it learnt, so this shows the loop works, not that it drives roads it has not seen (measured).
+
+| Run | Crashed | Metres (expert 4,142) |
+|---|---|---|
+| Expert drives only, 30 epochs | 8 of 10 | 2,102 |
+| The same, with the car put off its line every 3 s | 9 of 10 | 2,365 |
+| Then the model drives and the expert takes over, round 1 | 4 of 10 | 3,498 |
+| Round 2 | 1 of 10 | 3,595 |
+| Round 3 | 2 of 10 | 3,605 |
+| Round 4 | 1 of 10 | 3,241 |
+
+- **The plumbing works.** The ONNX file gives what the trained model gives to within 5e-6; the steering label turns back into the same steering exactly.
+- **One plumbing bug, found and fixed:** the model's pedals were trimmed by the telemetry's acceleration, which is over one physics step and read 2.35 m/s² for a car standing still. Three of the ten drives never got going. It is now measured from the speed between moments, as the expert's own speed controller does.
+- **Copying alone cannot drive, even roads it has learnt by heart.** It fitted the expert's steering to within 0.04 m/s² (labels average 0.5), and still crashed on 8 of 10. Working the pedals alone it drove all ten; steering alone it crashed or wandered off on all ten. Small steering errors add up, and it has never seen the car off its line.
+- **Putting the car off its line helps a little; the expert taking over helps a lot.** A takeover happens when the car is 0.6 m or 6° off its line; the expert drives 3 s, and those moments are trained on. Takeovers fell from 54 to 30 in four rounds, and the metres the model drove between them from 36 to 95.
+- **It levels off after two rounds,** still well short of the expert in towns: on seed 2 it stops 11 m short of a stop sign and never sets off again. From one picture it cannot tell it has already stopped. This needs the memory of the last seconds.
+- **The expert cannot watch.** Asked for a command it does not drive with, its feedback winds up: it asked for +0.23 steering where on its own drive it gave +0.003. A takeover resets it and has the planner lay a way back, as a placement does.
+- **Speed:** one sim makes the two pictures at about 8x real time on this machine; ten 40 s drives took 20 s. 30 epochs over 4,000 moments took about 4 minutes.
+
+Next, in order: memory of the last 2 s, then the same test on seeds it has not seen.
+
 ## Decisions
 
 Agreed with Jonathan:
@@ -169,7 +192,7 @@ About 24M parameters at full size (guess); start at about 12M. Scarab, openpilot
 - **Outputs, about 2M:** path, steering, acceleration, lanes, road edges, road users and lights.
 - **Do not feed in its own past commands.** It tends to learn "keep doing what I was doing".
 - Start vision from weights trained on ordinary photos. Not FastViT, though Scarab uses it: it has Apple's own licence.
-- **Vision part: RegNetY-800MF** from torchvision (BSD), about 5.6M parameters without its classifier. It is plain and grouped convolutions with ReLU, which export to ONNX cleanly and train in less memory than EfficientNet for the same work. The others to time against it on the 3X, each one line to swap: EfficientNet-B0 (4.0M; openpilot used EfficientNets until 0.9.5, published) and ResNet-18 (11.2M, the simplest). A small ConvNeXt is a fourth, and needs the timm package: comma's large 1.0 model, Springbok, has a 349M ConvNeXt-XL vision part (reported by Unite.ai, not checked against the model card).
+- **Vision part: RegNetY-800MF** from torchvision (BSD), about 5.6M parameters without its classifier. On the 5070 (measured, 17 December, torch 2.16): a training step on 64 pictures at 512×192 takes 87 ms, about 740 pictures a second, in 3.0 GB; exported to ONNX it is 22 MB and one picture takes 7 ms on that machine's CPU. It is plain and grouped convolutions with ReLU, which export to ONNX cleanly and train in less memory than EfficientNet for the same work. The others to time against it on the 3X, each one line to swap: EfficientNet-B0 (4.0M; openpilot used EfficientNets until 0.9.5, published) and ResNet-18 (11.2M, the simplest). A small ConvNeXt is a fourth, and needs the timm package: comma's large 1.0 model, Springbok, has a 349M ConvNeXt-XL vision part (reported by Unite.ai, not checked against the model card).
 
 ## Pictures
 
