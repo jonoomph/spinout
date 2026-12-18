@@ -2253,6 +2253,12 @@ class Environment:
         self._draw_scene(cam_pos, forward, right, up_vec, dt, fov_deg=fov_deg)
         if ranging is not None and len(ranging):
             self.render_ctx.render_debug_lines(ranging, self.render_ctx._current_mvp)
+        recorder = self.__dict__.get("recorder")
+        if recorder is not None and not self.__dict__.get("_hold_frame"):
+            # G: the picture as it is, before the HUD (and the red dot) go over it.
+            recorder.capture(self.render_ctx.ctx, dt)
+            if recorder.error:
+                self.stop_recording()
         self._draw_hud()
         paused = self.__dict__.get("_paused_overlay")
         if paused is not None:
@@ -2559,6 +2565,33 @@ class Environment:
         self._render(0.0)
         self._paused_overlay = None
 
+    def toggle_recording(self) -> None:
+        """G: start recording the screen to an mp4, or stop and save it (see ``recorder.py``)."""
+        from . import recorder as rec
+
+        if self.__dict__.get("recorder") is not None:
+            self.stop_recording()
+            return
+        if not rec.available():
+            self.hud_note("Recording", "needs ffmpeg")
+            return
+        self.recorder = rec.Recorder(f"spinout-seed{self.cfg.get('seed')}")
+        self.hud_note("Recording", "G to stop")
+
+    def stop_recording(self) -> None:
+        """Finish the video being recorded, if one is, and say where it went."""
+        recorder = self.__dict__.get("recorder")
+        if recorder is None:
+            return
+        self.recorder = None
+        path = recorder.stop()
+        if path is not None:
+            self.hud_note("Saved", path.name)
+            print(f"Recorded {recorder.frames / recorder.fps:.1f} s: {path}")
+        elif recorder.error:
+            self.hud_note("Recording failed", recorder.error)
+            print(f"Recording failed: {recorder.error}")
+
     def still_frame(self):
         """The scene as it stands, with the HUD, as a picture (None before there is one).
 
@@ -2650,6 +2683,7 @@ class Environment:
             "sensors": on(self.show_ranging),
             "wind": on(self.wind_vectors_enabled),
             "details": on(self.hud.show_details),
+            "recording": on(self.__dict__.get("recorder") is not None),
             "fullscreen": on(window.is_fullscreen()),
         }
 
@@ -2689,6 +2723,7 @@ class Environment:
             heading_deg=heading_deg,
             parked=parked,
             free_camera=self.camera_mode == 3,
+            recording=None if self.__dict__.get("recorder") is None else self.recorder.seconds,
             states=states,
             details=details,
         )
@@ -3093,6 +3128,8 @@ class Environment:
                             0.0 if self.render_ctx.wetness > 0.0 else 1.0
                         )
                         self.hud_note("Wet road", on_off(self.render_ctx.wetness > 0.0))
+                    elif e.key == pygame.K_g:
+                        self.toggle_recording()
                     elif e.key == pygame.K_t:
                         self._cycle_surface()
                         self.hud_note("Terrain", self._terrain_label())

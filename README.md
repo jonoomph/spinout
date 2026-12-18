@@ -37,6 +37,7 @@ Drive with the arrow keys, or press `S` and let the expert drive. Press `H` in t
 | `L` | Show what the radar and lidar see |
 | `R` | A new drive |
 | `M` | Mark something odd, with an optional note |
+| `G` | Record the screen to an mp4 (60 fps, in `~/Videos/Spinout`); `G` again stops |
 | `Esc` | Pause, with your score and the drive's seed |
 
 Every drive comes from a seed. Click it on the pause screen to copy it, and `python -m src.game --seed 482913` drives the same world, traffic and weather again.

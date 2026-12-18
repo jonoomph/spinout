@@ -69,6 +69,7 @@ KEYS: Sequence[Tuple[str, Sequence[Tuple[Tuple[str, ...], str, Optional[str]]]]]
     ("View", (
         (("C",), "Camera", "camera"),
         (("F",), "Free camera", None),
+        (("G",), "Record video", "recording"),
         (("F11",), "Fullscreen", "fullscreen"),
         (("H",), "This panel", None),
     )),
@@ -102,6 +103,7 @@ class HudInfo:
       heading_deg: the car's heading, 0 = north
       parked: the car is stopped and no one else is driving
       free_camera: the camera is flying free of the car
+      recording: seconds the screen has been recorded for (G), or None
       states: what each switch in the keys panel is set to
       details: rows for the details box (shown with F3)
     """
@@ -118,6 +120,7 @@ class HudInfo:
     heading_deg: Optional[float] = None
     parked: bool = False
     free_camera: bool = False
+    recording: Optional[float] = None
     states: Dict[str, str] = field(default_factory=dict)
     details: Sequence[Tuple[str, str]] = ()
 
@@ -360,6 +363,18 @@ class Hud:
                 y += row_h
         return surf
 
+    def _rec_picture(self, lit: bool, label: str) -> pygame.Surface:
+        u = self.u
+        text = _text(self.medium, label, INK)
+        r = int(7 * u)
+        pad_x, pad_y = int(12 * u), int(7 * u)
+        hgt = max(text.get_height(), 2 * r) + 2 * pad_y
+        surf = _round_rect((pad_x + 2 * r + int(8 * u) + text.get_width() + pad_x, hgt), 10 * u, GLASS, EDGE)
+        colour = (235, 40, 40) if lit else (120, 30, 30)
+        pygame.draw.circle(surf, colour, (pad_x + r, hgt // 2), r)
+        surf.blit(text, (pad_x + 2 * r + int(8 * u), (hgt - text.get_height()) // 2))
+        return surf
+
     def _details_picture(self, rows: Sequence[Tuple[str, str]]) -> pygame.Surface:
         u = self.u
         f = self.detail_font
@@ -443,6 +458,17 @@ class Hud:
                 alpha = min(alpha, age / 0.15) if age < 0.15 else alpha
                 out["note"] = (id(pic), pic, ((w - pic.get_width()) // 2, int(18 * u)), int(255 * max(0.0, alpha)))
 
+        # Recording (G): a red dot, slowly pulsing, and how long, top left.
+        if info.recording is not None:
+            lit = (now % 1.2) < 0.8
+            secs = int(info.recording)
+            label = f"REC  {secs // 60}:{secs % 60:02d}"
+            key, pic = self._piece("rec", (lit, label), lambda: self._rec_picture(lit, label))
+            top = int(16 * u)
+            if self.show_details and info.details and "details" in self._drawn:
+                top = self._drawn["details"][1].bottom + int(8 * u)
+            out["rec"] = (key, pic, (int(16 * u), top), 255)
+
         # Details, top left, refreshed four times a second.
         if self.show_details and info.details:
             if now - self._details[0] > 0.25:
@@ -486,7 +512,7 @@ class Hud:
         bounds = surf.get_rect()
         dirty = [r.clip(bounds) for r in _merge(dirty)]
         dirty = [r for r in dirty if r.width > 0 and r.height > 0]
-        order = ("details", "card", "where_chip", "keys_chip", "hint", "note", "panel")
+        order = ("details", "rec", "card", "where_chip", "keys_chip", "hint", "note", "panel")
         for r in dirty:
             surf.set_clip(r)
             surf.fill((0, 0, 0, 0), r)

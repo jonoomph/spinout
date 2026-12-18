@@ -251,6 +251,7 @@ def main(argv=None) -> None:
         if session.closed:
             return
         session.closed = True
+        env.stop_recording()
         drive.end(env, "quit")
         print(session.summary())
 
