@@ -81,7 +81,7 @@ class Views:
         return np.ascontiguousarray(road), self.device.image(self.wide)
 
 
-def scalars(frame) -> np.ndarray:
+def scalars(frame, with_feedback: bool = False) -> np.ndarray:
     """The model's other inputs, each about -1 to 1: see :data:`SCALARS`."""
     limit = frame.speed_limit if math.isfinite(frame.speed_limit) else 0.0
     to_go = frame.intent_distance
@@ -89,6 +89,7 @@ def scalars(frame) -> np.ndarray:
     return np.concatenate((
         [frame.speed / 30.0, limit / 30.0, to_go, float(frame.blindspot[0]), float(frame.blindspot[1])],
         np.asarray(frame.intent, dtype=float),
+        [frame.steering_angle_deg / 90.0, frame.gyroscope[2] * 3.0] if with_feedback else [],
     )).astype(np.float32)
 
 
@@ -101,36 +102,86 @@ def curvature_of(lat: float, speed: float) -> float:
     return lat / max(2.5, speed) ** 2
 
 
-def _drive(env, until: float, on_moment: Callable) -> dict:
+def turn_report(maneuvers, stops, trace):
+    """Check progress through each mapped turn using the route projection at each physics tick."""
+    if not trace:
+        return []
+    seconds, station, offset, speed = np.asarray(trace).T
+    results = []
+    for move in maneuvers:
+        if move["kind"] not in ("left", "right"):
+            continue
+        start, end = move["s"], move["end_s"]
+        if end < station[0] or start > station.max() + 30:
+            continue
+        # A town stop line is typically 4–6 m before the turn begins.
+        stop = max((p for p in stops if p.kind in ("signal", "stop_sign") and 0 <= start - p.s <= 12),
+                   key=lambda p: p.s, default=None)
+        line = start if stop is None else stop.s
+        near = (station >= line - 8) & (station <= line + 2)
+        entered = np.flatnonzero(station >= line - 8)
+        exited = np.flatnonzero(station >= end + 3)
+        worst = None
+        if entered.size:
+            section = slice(entered[0], exited[0] + 1 if exited.size else None)
+            worst = round(float(offset[section].max()), 3)
+        results.append({
+            "direction": move["kind"], "start_m": round(float(start), 1),
+            "control": stop.kind if stop else None,
+            "red_on_approach": bool(stop and stop.state_fn and
+                                    any(stop.state_fn(float(t)) == "red" for t in seconds[near])),
+            "min_speed_mps": round(float(speed[near].min()), 2) if near.any() else None,
+            "reached_exit": bool(exited.size), "worst_off": worst,
+        })
+    return results
+
+
+def _drive(env, until: float, on_moment: Callable, *, history=None) -> dict:
     """Step ``env`` to ``until``, calling ``on_moment`` ``FPS`` times a second; how the drive went."""
     planner = env._planner
-    off, worst, n, last_s, moments = 0.0, 0.0, 0, 0.0, 0
+    trace = list(history or [])
+    off, worst, n, last_s = 0.0, 0.0, 0, 0.0
     ended = "time"
+    stationary = longest_stop = 0.0
+    throttle_ticks = brake_ticks = 0
     while env.time < until - 1e-9:
         _, _, terminated, truncated, info = env.step(None, [])
-        if env.time + 1e-9 >= moments / FPS:
+        # The first command runs on step one. Sampling at multiples of
+        # 0.1 s catches the held command just before its replacement.
+        if env._controller_following_last_step and env._controller_timer == 0.0:
+            command = env._controller_last_command
+            throttle_ticks += int(command.throttle > 0.02)
+            brake_ticks += int(command.brake > 0.02)
             on_moment()
-            moments += 1
+        stationary = stationary + env.dt if abs(env._telemetry.state.v_ego) < 0.25 else 0.0
+        longest_stop = max(longest_stop, stationary)
         where = planner._last_projection
         if where is not None:
             off += abs(float(where[1]))
             worst = max(worst, abs(float(where[1])))
             n += 1
             last_s = float(where[0])
+            trace.append((env.time, last_s, abs(float(where[1])), abs(env._telemetry.state.v_ego)))
         if terminated or truncated:
             ended = info.get("reason") or "over"
             break
     crash = getattr(env, "crash", None)
-    return {"ended": ended, "seconds": round(float(env.time), 2), "metres": round(last_s, 1),
+    stops = getattr(planner.speed, "stops", None) or []
+    turns = turn_report(env.world.route.maneuvers, planner.stops, trace)
+    return {"turns": turns, "ended": ended, "seconds": round(float(env.time), 2), "metres": round(last_s, 1),
             "mean_off": round(off / max(n, 1), 3), "worst_off": round(worst, 3),
             "crash": None if not crash else {"kind": crash["kind"], "fault": crash["fault"]},
-            "cost": round(float(env.episode_cost), 1)}
+            "stationary_end_s": round(stationary, 2), "longest_stationary_s": round(longest_stop, 2),
+            "throttle_ticks": throttle_ticks, "brake_ticks": brake_ticks,
+            "signs_passed": sum(1 for stop in stops if stop.kind == "stop_sign" and stop.cleared),
+            "violations": [v["kind"] for v in env.violations], "cost": round(float(env.episode_cost), 1)}
 
 
 # -- the expert drives ---------------------------------------------------------
 
 
-def expert_drive(seed: int, seconds: float = 40.0, world: Optional[str] = None, place_every: float = 0.0) -> dict:
+def expert_drive(seed: int, seconds: float = 40.0, world: Optional[str] = None, place_every: float = 0.0,
+                 with_feedback: bool = False) -> dict:
     """The built-in driver drives ``seed`` for ``seconds``: every moment's pictures, inputs and labels.
 
     ``steer`` is the lateral acceleration its steering asks for [m/s^2], ``accel`` the
@@ -160,7 +211,7 @@ def expert_drive(seed: int, seconds: float = 40.0, world: Optional[str] = None, 
         road, wide = views()
         rows["road"].append(road)
         rows["wide"].append(wide)
-        rows["scalars"].append(scalars(frame))
+        rows["scalars"].append(scalars(frame, with_feedback))
         rows["steer"].append(lateral_accel(frame.expert_curvature, frame.speed))
         rows["accel"].append(frame.expert_accel)
         rows["stop"].append(frame.expert_should_stop)
@@ -204,10 +255,12 @@ def model_controller(onnx_path: str, mode: str = "full"):
         def __init__(self) -> None:
             super().__init__(control_rate_hz=FPS)
             self.name = "model"
-            self.controls_speed = mode != "full"     # (the expert's pedals follow the sim's speed plan)
             options = ort.SessionOptions()
             options.intra_op_num_threads = 2
             self.session = ort.InferenceSession(onnx_path, options, providers=["CPUExecutionProvider"])
+            inputs = {i.name: i.shape for i in self.session.get_inputs()}
+            self.with_feedback = inputs["scalars"][1] == len(SCALARS) + 2
+            self.memory = np.zeros((1, inputs["memory"][1]), np.float32) if "memory" in inputs else None
             self.device = self.views = self._pedals = None
             self._trim = 0.0
             self._prev_v: Optional[float] = None
@@ -215,6 +268,12 @@ def model_controller(onnx_path: str, mode: str = "full"):
             self.last: dict = {}
             self.expert = False             # its commands are labels only while it has the car
             self.expert_until = -1.0
+
+        @property
+        def controls_speed(self) -> bool:
+            # Hold the speed plan while PID follows it. Rebuilding the plan
+            # from current speed each tick starves the expert of acceleration.
+            return self.expert or mode == "steer"
 
         def take_over(self, seconds: float) -> None:
             """The expert drives for ``seconds`` from here, starting afresh (``place.put`` without moving
@@ -238,6 +297,8 @@ def model_controller(onnx_path: str, mode: str = "full"):
             self.expert, self.expert_until = True, float(env.time) + seconds
 
         def on_attach(self) -> None:
+            if self.memory is not None:
+                self.memory.fill(0)
             self.device = Device(self._env)
             self.views = Views(self.device)
 
@@ -246,10 +307,10 @@ def model_controller(onnx_path: str, mode: str = "full"):
                 if self._env.time < self.expert_until:
                     return super().step(telemetry, manual)
                 self.expert = False
+                if self.memory is not None:
+                    self.memory.fill(0)
                 self._trim, self._prev_v = 0.0, None
-            frame = self.device.read(images=False, labels=False)
-            road, wide = self.views()
-            out = self.session.run(None, {"road": road[None], "wide": wide[None], "scalars": scalars(frame)[None]})[0][0]
+            frame, out = self.predict()
             steer_lat, accel, stop = float(out[0]), float(out[2]), float(out[4]) > 0.0
             self.last = {"steer": steer_lat, "accel": accel, "stop": stop}
             wheel = -math.atan(float(self._env.car.wheelbase_m) * curvature_of(steer_lat, frame.speed))
@@ -264,6 +325,19 @@ def model_controller(onnx_path: str, mode: str = "full"):
                 else:
                     steer = expert.steer
             return DriverCommand(steer=steer, throttle=throttle, brake=brake)
+
+        def predict(self):
+            frame = self.device.read(images=False, labels=False)
+            road, wide = self.views()
+            values = scalars(frame, self.with_feedback)
+            inputs = {"road": road[None], "wide": wide[None], "scalars": values[None]}
+            if self.memory is not None:
+                inputs["memory"] = self.memory
+            outputs = self.session.run(None, inputs)
+            if self.memory is not None:
+                self.memory = outputs[1]
+            self.features = outputs[2][0] if len(outputs) > 2 else None
+            return frame, outputs[0][0]
 
         def _pedal(self, accel: float, stop: bool, telemetry) -> tuple:
             """As the openpilot bridge works the pedals: a model of them, trimmed by what the car does.
@@ -292,13 +366,15 @@ def model_controller(onnx_path: str, mode: str = "full"):
 
 
 def model_drive(onnx_path: str, seed: int, seconds: float = 40.0, world: Optional[str] = None,
-                mode: str = "full", takeover: Optional[tuple] = None) -> dict:
+                mode: str = "full", takeover: Optional[tuple] = None,
+                stalled_seconds: float = 0.0) -> dict:
     """The model drives ``seed``; how it went.
 
     ``takeover`` ``(metres off, degrees off, seconds)``: when the car is that far off its line,
     or turned that far from it, the expert takes over for that long and then hands back.  The
     moments it drives are kept, pictures and labels, as ``expert_drive`` keeps them: they start
     where the model went wrong, which is what the model needs to learn from (DAgger).
+    With a positive stalled_seconds, also ask the expert to check prolonged standstills.
     """
     from src.sim.device import Device
 
@@ -310,26 +386,29 @@ def model_drive(onnx_path: str, seed: int, seconds: float = 40.0, world: Optiona
     device, views = Device(env), Views(Device(env))
     rows = {k: [] for k in ("road", "wide", "scalars", "steer", "accel", "stop")}
     count = {"takeovers": 0, "model_metres": 0.0}
-    last = {"s": None}
+    last = {"s": None, "moving": 0.0}
 
     def moment():
         where = env._planner._last_projection
         if where is not None and not driver.expert and last["s"] is not None:
             count["model_metres"] += max(float(where[0]) - last["s"], 0.0)
         last["s"] = None if where is None else float(where[0])
+        if driver.expert or abs(env._telemetry.state.v_ego) >= 0.25:
+            last["moving"] = env.time
         if driver.expert:
             frame = device.read(images=False, labels=False)
             road, wide = views()
             rows["road"].append(road)
             rows["wide"].append(wide)
-            rows["scalars"].append(scalars(frame))
+            rows["scalars"].append(scalars(frame, driver.with_feedback))
             rows["steer"].append(lateral_accel(frame.expert_curvature, frame.speed))
             rows["accel"].append(frame.expert_accel)
             rows["stop"].append(frame.expert_should_stop)
         elif takeover is not None and where is not None:
             forward = env.car.body.rot.rotate(np.array([0.0, 0.0, 1.0]))
             turned = math.degrees((math.atan2(forward[0], forward[2]) - float(where[2]) + math.pi) % (2 * math.pi) - math.pi)
-            if abs(float(where[1])) > takeover[0] or abs(turned) > takeover[1]:
+            stalled = stalled_seconds > 0 and env.time - last["moving"] >= stalled_seconds
+            if stalled or abs(float(where[1])) > takeover[0] or abs(turned) > takeover[1]:
                 driver.take_over(takeover[2])
                 count["takeovers"] += 1
 
@@ -344,11 +423,11 @@ def model_drive(onnx_path: str, seed: int, seconds: float = 40.0, world: Optiona
     return out
 
 
-def expert_report(seed: int, seconds: float = 40.0, world: Optional[str] = None) -> dict:
+def expert_report(seed: int, seconds: float = 40.0, world: Optional[str] = None, cfg: Optional[dict] = None) -> dict:
     """How the built-in driver does on ``seed``, with no pictures taken (for comparison)."""
     from src.controllers.pid import PIDDriveController
 
-    env = open_env(seed, world)
+    env = open_env(seed, world, cfg)
     controller = PIDDriveController()
     controller.attach(env)
     env.attach_controller(controller)
@@ -370,4 +449,5 @@ def run_many(fn: Callable, jobs: list, workers: int = 10) -> list:
 
     with ProcessPoolExecutor(max_workers=min(workers, len(jobs)), mp_context=mp.get_context("spawn"),
                              initializer=_one_thread, max_tasks_per_child=1) as pool:
-        return list(pool.map(fn, *zip(*jobs)))
+        futures = [pool.submit(fn, *job) for job in jobs]
+        return [future.result() for future in futures]

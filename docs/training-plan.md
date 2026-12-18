@@ -1,6 +1,6 @@
 # Driving model: training plan and notes
 
-Planning notes from 16 December 2026, revised twice on 17 December, the second time around one live training loop. The steps were then put in a new order: a model drives early, the expert is improved alongside, and real roads are checked from the start. There is no trainer yet. Each number is marked as one of:
+Planning notes from 16 December 2026, revised twice on 17 December, the second time around one live training loop. The steps were then put in a new order: a model drives early, the expert is improved alongside, and real roads are checked from the start. The trainer and [live smoke comparisons](training-smoke.md) now cover the first driving experiments. Each number is marked as one of:
 
 - **measured**: run on the Zenbook (Ryzen 7 8840HS, Radeon 780M) on one of those days
 - **published**: from comma's or LEAD's own pages, linked at the end
@@ -113,7 +113,7 @@ Nothing above shows the model a real picture, and a model that has only seen the
 - **The expert cannot watch.** Asked for a command it does not drive with, its feedback winds up: it asked for +0.23 steering where on its own drive it gave +0.003. A takeover resets it and has the planner lay a way back, as a placement does.
 - **Speed:** one sim makes the two pictures at about 8x real time on this machine; ten 40 s drives took 20 s. 30 epochs over 4,000 moments took about 4 minutes.
 
-Next, in order: memory of the last 2 s, then the same test on seeds it has not seen.
+The [follow-up smoke comparisons](training-smoke.md) tested a 1.6 s GRU, driver feedback, and the speed plan during takeovers.
 
 ## Decisions
 
