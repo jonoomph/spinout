@@ -375,6 +375,26 @@ void main() {
 """
 
 
+def _indexed(vertices):
+    """Share only identical GPU rows, including material, bone and normal seams."""
+    rows = np.ascontiguousarray(vertices, dtype="f4")
+    keys = rows.view(np.dtype((np.void, rows.strides[0]))).ravel()
+    _, first, indices = np.unique(keys, return_index=True, return_inverse=True)
+    # Keep nearby vertices together for the GPU vertex cache.
+    order = np.argsort(first)
+    remap = np.empty(len(first), dtype="u2" if len(first) <= 65536 else "u4")
+    remap[order] = np.arange(len(first))
+    return rows[first[order]], remap[indices]
+
+
+def _visible(positions, radii, mvp, mirror_y):
+    """Test the six clip planes for this camera, including reflection passes."""
+    planes = np.concatenate((mvp[3] + mvp[:3], mvp[3] - mvp[:3]))
+    planes[:, 1] *= mirror_y
+    distances = positions @ planes[:, :3].T + planes[:, 3]
+    return np.all(distances >= -radii[:, None] * np.linalg.norm(planes[:, :3], axis=1), axis=1)
+
+
 class ActorRenderer:
     """Meshes on the GPU and the instances of them to draw.
 
@@ -402,6 +422,12 @@ class ActorRenderer:
         """Send ``meshes`` to the GPU, replacing whatever was there."""
         self.release(programs=False)
         self.meshes = list(meshes)
+        self._data = [np.empty((0, INSTANCE_FLOATS), dtype="f4") for _ in meshes]
+        # Bone rotations preserve length. Adding the largest translation bounds
+        # every posed vertex, including blends between two rows of the pose table.
+        self._radii = np.array([np.linalg.norm(m.vertices[:, :3], axis=1).max()
+                                + np.linalg.norm(m.poses[..., 3], axis=-1).max() + 0.01
+                                for m in meshes], dtype="f4")
         rows = sum(len(m.poses) for m in meshes)
         table = np.zeros((max(rows, 1), MAX_BONES * 3, 4), dtype="f4")
         at = 0
@@ -412,14 +438,17 @@ class ActorRenderer:
             table[at:at + len(mesh.poses), :bones * 3] = mesh.poses.reshape(len(mesh.poses), bones * 3, 4)
             self._base.append(at)
             at += len(mesh.poses)
-            vbo = self.ctx.buffer(np.ascontiguousarray(mesh.vertices, dtype="f4").tobytes())
+            vertices, indices = _indexed(mesh.vertices)
+            vbo = self.ctx.buffer(vertices)
+            ibo = self.ctx.buffer(indices)
             inst = self.ctx.buffer(reserve=MAX_INSTANCES * INSTANCE_FLOATS * 4, dynamic=True)
             vaos = {}
             for name, program in self.programs.items():
                 wanted = [(vbo, "3f 3f 4f 1f 1f", "in_vert", "in_normal", "in_color", "in_tag", "in_bone"),
                           (inst, INSTANCE_FORMAT, *INSTANCE_NAMES)]
-                vaos[name] = self.ctx.vertex_array(program, _present(program, wanted))
-            self._vbos.append(vbo)
+                vaos[name] = self.ctx.vertex_array(program, _present(program, wanted), index_buffer=ibo,
+                                                   index_element_size=indices.itemsize)
+            self._vbos.extend((vbo, ibo))
             self._instances.append(inst)
             self._vaos.append(vaos)
             self._counts.append(0)
@@ -435,7 +464,7 @@ class ActorRenderer:
         if len(data):
             data = data.copy()
             data[:, 12:14] += self._base[mesh]
-            self._instances[mesh].write(data.tobytes())
+        self._data[mesh] = data
         self._counts[mesh] = len(data)
 
     def draw(self, name: str, mvp: np.ndarray, uniforms: Optional[dict] = None) -> None:
@@ -453,9 +482,17 @@ class ActorRenderer:
         self._poses.use(5)
         if "poses" in program:
             program["poses"].value = 5
-        for vaos, count in zip(self._vaos, self._counts):
-            if count:
-                vaos[name].render(moderngl.TRIANGLES, instances=count)
+        data = np.concatenate(self._data)
+        ids = np.repeat(np.arange(len(self._counts)), self._counts)
+        keep = _visible(data[:, :3], self._radii[ids], np.asarray(mvp), defaults["mirror_y"])
+        visible = data[keep]
+        counts = np.bincount(ids[keep])
+        start = 0
+        for i in np.flatnonzero(counts):
+            count = int(counts[i])
+            self._instances[i].write(visible[start:start+count])
+            self._vaos[i][name].render(moderngl.TRIANGLES, instances=count)
+            start += count
 
     def release(self, programs: bool = True) -> None:
         for vaos in self._vaos:

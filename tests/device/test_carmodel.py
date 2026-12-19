@@ -136,3 +136,18 @@ def test_device_sits_at_the_top_of_the_windscreen():
     fixed = Device(env, DeviceConfig(mount_height=1.22, mount_forward=0.0))
     assert fixed.mount_height == pytest.approx(1.22)
     assert np.allclose(fixed.pose()[0], env.car.body.pos + up * (1.22 - env.car.cg_height_m))
+
+
+def test_compact_model_draws_the_same_body_and_lamps(car):
+    from src.sim.carmodel import GLASS, render_model, signal_lamps
+
+    full = car_model(car)
+    draw = render_model(car)
+    assert draw is render_model(car)
+    assert draw.triangles.nbytes + draw.indices.nbytes < full.triangles.nbytes
+    indices = draw.indices[:len(full.triangles)]
+    np.testing.assert_array_equal(draw.triangles[indices], full.triangles)
+    for side, mask in signal_lamps(full).items():
+        np.testing.assert_array_equal(signal_lamps(draw)[side][indices], mask)
+    outside = ~np.all(np.isclose(full.triangles[:, 6:10], GLASS), axis=1)
+    np.testing.assert_array_equal(draw.inside_indices[:outside.sum()], indices[outside])
