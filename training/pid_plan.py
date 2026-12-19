@@ -6,6 +6,7 @@ from .sim import FPS
 
 N = 31  # three seconds, including now
 METRES = np.linspace(0., 60., N)
+LANE_METRES = np.array([0., 2., 4., 6., 8., 10., 15., 20., 30., 40., 60.])
 SCALE = np.array([.02, 5., 3., 1.], dtype=np.float32)
 SIZE = 3 + N * len(SCALE)
 

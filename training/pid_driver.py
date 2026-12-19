@@ -23,6 +23,16 @@ class PlanPreview(Preview):
         return "Lane following · no navigation"
 
 
+class LanePreview(PlanPreview):
+    modes = (*PlanPreview.modes, "Blue PID path / white predicted lane edges")
+
+    def boundaries(self, frame, plan):
+        # The lane predictions share arc-length stations with the fitted PID path.
+        forward = np.interp(pid_plan.LANE_METRES, pid_plan.METRES, plan[:, 0])
+        for edge in frame.lanes[1:]:
+            yield np.column_stack((forward, edge))
+
+
 class Tracker(PIDSteeringController):
     """Hold each 10 Hz plan while both controllers track it at 60 Hz."""
 
@@ -31,9 +41,12 @@ class Tracker(PIDSteeringController):
         self.preview_rate_hz = FPS
         self.speed = SpeedController()
 
-    def reset(self):
+    def reset_controls(self):
         super().reset()
         self.speed.reset()
+
+    def reset(self):
+        self.reset_controls()
         self.current = None
         self.next_capture = 0.
 
@@ -61,7 +74,8 @@ class LaneDriver(Tracker):
             raise ValueError("Expected a lane planner checkpoint")
         if self.output == "distance_plan":
             self.name = "60 m lane planner + PID"
-        self.preview = PlanPreview() if interactive else None
+        preview = LanePreview if any(x.name == "lanes" for x in self.session.get_outputs()) else PlanPreview
+        self.preview = preview() if interactive else None
         self.worker = None
         self.pending = None
 
@@ -78,7 +92,8 @@ class LaneDriver(Tracker):
 
     def reset(self):
         super().reset()
-        self.memory = np.zeros((1, 256), dtype='f')
+        width = next(x.shape[1] for x in self.session.get_inputs() if x.name == "memory")
+        self.memory = np.zeros((1, width), dtype='f')
         if self.pending is not None:
             self.pending.cancel()
             self.pending = None
@@ -86,25 +101,40 @@ class LaneDriver(Tracker):
             self.preview.clear()
 
     def accept(self, outputs):
-        plan, self.memory = outputs
+        plan, self.memory = outputs[:2]
         spatial = self.output == "distance_plan"
         self.current = pid_plan.decode(self.captured, plan[0], distance_plan=spatial)
         if self.preview is not None:
+            if isinstance(self.preview, LanePreview):
+                self.pose.lanes = outputs[2].reshape(3, len(pid_plan.LANE_METRES))
             line = pid_plan.path(self.current, plan[0] if spatial else None)
             self.preview.update(self.pose, line, self.reference)
+
+    def resume_from_override(self):
+        # The actuators were under manual control. Perception never stopped.
+        self.reset_controls()
+
+    def observe_override(self, state):
+        self.observe(state)
 
     def step(self, telemetry, manual):
         if not self.enabled:
             return manual
+        self.observe(telemetry.state)
+        return self.follow(telemetry.state, manual)
+
+    def observe(self, state):
         if self.pending is not None and self.pending.done():
             self.accept(self.pending.result())
             self.pending = None
         if self.pending is None and self._env.time + 1e-9 >= self.next_capture:
-            self.captured = telemetry.state
+            self.captured = state
             road, wide = self.views()
             inputs = dict(road=road[None], wide=wide[None], memory=self.memory,
                           scalars=pid_plan.sensors(self.captured)[None])
             names = [self.output, "next_memory"]
+            if isinstance(self.preview, LanePreview):
+                names.append("lanes")
             if self.worker is None:
                 self.accept(self.session.run(names, inputs))
             else:
@@ -120,4 +150,3 @@ class LaneDriver(Tracker):
                     points = planner.driving_line_points(start, start + pid_plan.METRES[-1])
                     self.reference = np.asarray(points).reshape(-1, 5)[:, :2]
             self.next_capture = self._env.time + 1 / FPS
-        return self.follow(telemetry.state, manual)

@@ -14,8 +14,8 @@ OUT = Path("training/runs/lane-pid")
 KINDS = ("center", "lane", "across_in", "across_out")
 
 
-def world(seed, template):
-    env = open_env(seed, template, {"stay_in_lane": True})
+def world(seed, template, cfg=None):
+    env = open_env(seed, template, {**(cfg or {}), "stay_in_lane": True})
     route = env.world.route
     if route.lane_changes or any(m["kind"] != "straight" for m in route.maneuvers):
         raise ValueError("Unexpected maneuver in lane practice")
@@ -46,7 +46,7 @@ def place(env, seed, kind):
     return spot
 
 
-def demonstration(seed, template, kind=None, distance=False, steering_noise=None):
+def demonstration(seed, template, kind=None, distance=False, steering_noise=None, lanes=False):
     from src.controllers.pid import PIDDriveController
     from src.sim.device import Device
 
@@ -57,7 +57,11 @@ def demonstration(seed, template, kind=None, distance=False, steering_noise=None
     class Teacher(PIDDriveController):
         def step(self, telemetry, manual):
             if collecting:
-                rows.append((*views(), pid_plan.sensors(telemetry.state), pid_plan.label(telemetry, env._planner if distance else None)))
+                target = pid_plan.label(telemetry, env._planner if distance else None)
+                if lanes:
+                    from .lane_trial import lane_targets
+                    target = np.concatenate((target, lane_targets(views.device)))
+                rows.append((*views(), pid_plan.sensors(telemetry.state), target))
                 trace.append(errors(telemetry))
             command = super().step(telemetry, manual)
             if steering_noise is not None and collecting and telemetry.state.v_ego > 3:

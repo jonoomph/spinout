@@ -71,6 +71,12 @@ class Preview:
     def guide(self, origin, axes, reference):
         return origin + reference[TIME_INDEX, :2] @ axes
 
+    def boundaries(self, frame, plan):
+        start = 0 if self.mode == 2 else 2
+        for k in (start, start + 1):
+            lateral = np.where(plan[:, 9+k] >= .5, plan[:, 5+k], np.nan)
+            yield np.column_stack((METRES, lateral))
+
     def vertices(self, env):
         if self.mode == 4:
             return None
@@ -93,11 +99,9 @@ class Preview:
             guide = self.guide(origin, axes, reference)
             out.extend(ribbon(guide, .13, GREEN, height, dashed=True, lift=.115))
         if self.mode in (2, 3):
-            start = 0 if self.mode == 2 else 2
-            for k in (start, start + 1):
-                lateral = np.where(plan[:, 9+k] >= .5, plan[:, 5+k], np.nan)
-                border = origin + np.column_stack((METRES, lateral)) @ axes
-                out.extend(ribbon(border, .09, WHITE if start == 0 else GOLD, height))
+            for line in self.boundaries(frame, plan):
+                border = origin + line @ axes
+                out.extend(ribbon(border, .09, WHITE if self.mode == 2 else GOLD, height))
         # A predicted transition to rest, independent of the planner's stop bars.
         stops = np.flatnonzero((plan[:-1, 2] > .5) & (plan[1:, 2] <= .5))
         if stops.size:

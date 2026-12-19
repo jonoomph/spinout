@@ -45,6 +45,12 @@ class Assisted(LaneDriver):
 
     def accept(self, outputs):
         plan, memory = outputs
+        if self.mode == "expert-pose":
+            # Diagnostic ceiling for correcting only the two near-field outputs.
+            t = self.teacher.target
+            plan = plan.copy()
+            plan[0, :2] = t.road_lateral_error, 10 * t.road_heading_error
+            return super().accept((plan, memory))
         reference = pid_plan.label(self.teacher, self._env._planner)
         super().accept((mix(plan[0], reference, self.mode)[None], memory))
 

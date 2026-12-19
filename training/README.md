@@ -267,3 +267,241 @@ training/.venv/bin/python -m training.watch --lane country --seed 102 --checkpoi
 Each run uses 500 updates on full drives. The disturbance count adds seeded expert drives with a new steering bias every 1.5 seconds above 3 m/s. Labels come from the expert before the disturbance. The absolute-speed model predicts speed directly and converts it back to the same controller interface inside the exported graph. To restore its PyTorch weights use `Planner(absolute_speed=True)`.
 
 Outputs are under `training/runs/one-road`. The optional prior baseline is the multi-road distance checkpoint. The two assisted diagnostics replace only one part of the plan with teacher values. Only the joint trial uses both learned controls unaided. Use `--score-only` with the same model options to rescore a saved export. After scoring, `--verify` measures time to the expert's 40-second finish station with fixed inference delays of zero, one and two simulation frames.
+
+### Ten-road generalization check
+
+Start with the one-road absolute-speed export above. The following commands produce two fresh checkpoints and score all three models against matching expert runs.
+
+```bash
+training/.venv/bin/python -m training.road_scale --train
+training/.venv/bin/python -m training.road_scale --group conditions expert one early ten
+training/.venv/bin/python -m training.road_scale --group reserved expert one early ten
+training/.venv/bin/python -m training.road_scale --group train expert one early ten
+```
+
+The ten-road model uses seed 102 and nine other country seeds. Each road supplies one clean drive and six perturbed drives. The training loop rejects failed demonstrations, keeps full episodes, and encodes each road's images before rendering the next road. During rendering the fixed camera features accumulate in system memory. The trainer saves them to `training/runs/ten-roads/features.pt` and checks available GPU memory before moving the cache back for optimization. Allow about 8 GiB each in system memory and local storage for these feature maps. Use `--train --reuse` only to repeat optimization on the same encoded lessons. Rerender after changes to seeds, images, sensors, encoder weights or labels. The 500-update checkpoint (`early`) matches the one-road optimizer budget. The 5,000-update checkpoint (`ten`) allows roughly the same updates per road. Both share a training run and use the one-road architecture and absolute speed targets.
+
+The reserved group uses seeds 801–810. All ordinary scores cover 40 seconds from rest. Passing requires staying within 1.25 m of the lane center, finishing without crashes or violations, reaching at least 80% of the reference progress and spending less than four seconds stopped at the end. Progress is measured from the start station. A car that leaves the road can project to the wrong station, so consider progress alongside lane deviation and termination.
+
+The conditions group varies one factor at a time on seed 102, with a road geometry hash check. For recovery, an expert drives for five seconds before the car moves 45 cm left or right, with no heading change. The model starts with fresh memory and drives another 40 seconds. This can carry it past the original training segment. The JSON reports include absolute offset two seconds after the start. Checkpoints and scores are in `training/runs/ten-roads`.
+
+Two optional checks help explain generalization failures.
+
+```bash
+training/.venv/bin/python -m training.road_probe
+training/.venv/bin/python -m training.road_scale --group reserved learned-speed learned-steering
+```
+
+The probe compares PyTorch plans on the same first 20 seconds of expert observations on each road. It reports mean absolute lateral error at 10, 20 and 30 m, then raw speed prediction error at one second in m/s. Its simple reference continues straight at current speed. The assisted drives use the final ten-road network with the other half of the plan supplied by the simulator. Keep their scores separate from unassisted driving.
+
+### Camera tuning and lane supervision
+
+Start with the ten-road run's `distance.pt`, `features.pt`, lesson reports and reserved expert scores. From the repository root run
+
+```bash
+training/.venv/bin/python -m training.lane_trial --prepare
+training/.venv/bin/python -m training.lane_trial --train
+training/.venv/bin/python -m training.lane_trial --probe
+training/.venv/bin/python -m training.lane_trial --score
+training/.venv/bin/python -m training.lane_trial --fresh
+training/.venv/bin/python -m training.lane_trial --confirm
+```
+
+The first command renders the same seeded drives, checks the original accepted drives, sensor inputs and plan targets, and stores about 8 GiB of features before the final RegNet block under `training/runs/lane-trial`. It resumes from per-road files. Use a fresh cache if the cameras, labels or encoder change.
+
+All variants continue the 5,000-update ten-road planner for five epochs in the same order, one whole drive per update. The planner learning rate is 0.0001. Use `--variant` with train or score for a single variant.
+
+| Name | Final camera block | Additional lane targets |
+|---|---|---|
+| control | Frozen | None |
+| lanes | Frozen | Center and boundaries |
+| camera | Trainable | None |
+| both | Trainable | Center and boundaries |
+
+Camera tuning uses a learning rate of 0.00001 and fixed batch normalization statistics. Lane supervision trains a linear readout of the visual projection before the LSTM. The teacher supplies the lateral position of the lane center and two near boundaries every 4 m through 32 m. Missing points are masked. The extra loss has weight 0.25 and its readout is discarded at export. The network still uses only cameras, speed, steering angle, yaw rate and memory.
+
+The probe measures path and speed error on identical expert frames. The simulator score runs each exported model alone, then repeats with expert speed as a steering diagnostic. Both sets reuse the ten reserved roads. Pass counts are exploratory because this split has already been used for model comparisons.
+
+Use `--fresh` to compare predictions on seeds 911–920 and `--confirm` to drive those roads with the expert, original baseline, control and combined model.
+
+### Small checks for steering signals
+
+Use the ten-road baseline and existing train/reserved expert JSON files. Run from the repository root with the training virtual environment activated.
+
+```bash
+python -m training.visual_probe --capture
+python -m training.visual_probe --capture --expanded
+python -m training.near_field wide wide-path ground ground-path ground-contrast ground-contrast-path wide-contrast ground-spatial ground-contrast-spatial
+python -m training.near_field --export offset ground-contrast-spatial
+python -m training.near_field --export pose ground-contrast ground-contrast-spatial
+python -m training.signal_check merge center baseline ground-contrast-pose ground-contrast-spatial-offset ground-contrast-spatial-pose
+python -m training.signal_check --full baseline ground-contrast-pose ground-contrast-spatial-offset ground-contrast-spatial-pose
+```
+
+- **Camera checks** use the same 20 stations per road with different virtual camera positions. Training uses 102 and 701–704. Checks use 801–805. The first command fits linear readouts on each camera and several stages of the frozen encoder. The second adds large displacements and replays 10 Hz histories. Omit `--capture` to reuse the image arrays in `training/runs/signals` (about 4 GB total). Regenerate after changes to the sim, camera or labels.
+- **Metrics** list absolute lateral errors in meters at 0, 5, 10, 20 and 30 m followed by heading error in degrees. Response measures how much the predicted offset changes between paired ±45 cm and ±1 m views and how much predicted heading changes between ±4° views. A response of 1 means the average change matches the displacement. Also check absolute errors since a biased predictor can get this ratio right.
+- **Image experiments** use 500 updates of 64 single images each. Only lateral geometry is supervised on shifted views. A shift does not provide valid speed or action targets. The spatial head predicts lateral position and heading only. The exported joint model keeps the original speed, bank, memory and curvature when using `pose`. Using `offset` also keeps the original heading.
+- **Recovery** starts with six seconds of expert driving, then places the car at 8 m/s with a fresh controller for eight seconds. Each side gets 45 cm, 1 m and one actual lane width. Inspect the placement reason in the JSON. Some starts are off the paving on empty roads. They are stress tests only. The entire last second must stay within 40 cm and 5° while moving above 1 m/s, with no early termination or violations. `merge` and `center` are privileged reference drivers. Use `--full` for unassisted 40-second drives without placements.
+
+To compare coverage at fixed sample count and optimizer budget, keep the expanded evaluation set and rerender the five training roads with two seconds between samples.
+
+```bash
+python -m training.visual_probe --spread
+model=ground-contrast-spatial-spread
+python -m training.near_field "$model"
+for field in offset pose; do
+    python -m training.near_field --export "$field" "$model"
+    python -m training.signal_check --full "$model-$field"
+    python -m training.signal_check "$model-$field"
+done
+```
+
+Check frame-to-frame changes on the unchanged expert histories. Each row contains changes in meters and degrees, first at the median and then at the 95th percentile. These are changes in the predicted quantities while driving. The ground truth can change between observations too.
+
+```bash
+python -m training.near_field --stability ground-contrast ground-contrast-spatial ground-contrast-spatial-spread
+```
+
+To repeat the broader driving checks, use the original ten training roads, reserved roads 801–810, and additional roads 951–953. The new group reruns the expert first.
+
+```bash
+candidate=ground-contrast-spatial-spread-pose
+python -m training.signal_check --group train baseline "$candidate"
+python -m training.signal_check --group reserved baseline "$candidate"
+python -m training.signal_check --group new baseline ground-contrast-pose "$candidate"
+```
+
+For a fixed-budget ten-road comparison, render the remaining five training roads. The ten-road variant keeps all 15 camera poses every four seconds. It uses 100 moments, just like the five-road variant.
+
+```bash
+python -m training.visual_probe --additional
+model=ground-contrast-spatial-spread-ten
+python -m training.near_field "$model"
+python -m training.near_field --export pose "$model"
+python -m training.signal_check "$model-pose"
+for group in train reserved new; do
+    python -m training.signal_check --group "$group" "$model-pose"
+done
+```
+
+### Whole-drive pose experiments
+
+These trials start with the ten-road recurrent planner and the ten-road spatial camera checkpoint. Both are frozen for the fusion trials. Use the training environment from the repository root. The optional image cache in `training/runs/signals/motion` needs about 11 GB for all three collections. Rerun preparation after changing the renderer, controllers, frozen checkpoints or camera setup.
+
+```bash
+python -m training.motion_data
+python -m training.motion_fit --prepare --export frame history motion
+python -m training.motion_data --push
+python -m training.motion_fit --push --prepare --export gate motion
+python -m training.motion_data --student
+python -m training.motion_fit --student --prepare --export motion gate
+python -m training.motion_vision
+python -m training.motion_vision --student
+```
+
+- The first collection runs clean 40 s drives and independent 8 s recoveries. The latter use four seeded placements per scene, with separate model memory for each. Only completed drives meeting the quality checks enter the cache manifest. The expert supplies actual offset and heading relative to the lane. The recovery plan can start under the car.
+- `--push` applies a short steering bias seven times per training drive while retaining history. `--student` runs a separate collection using `fusion-motion.onnx`. The expert takes over for two seconds after excessive error and for the final three seconds. The student continues observing. Only camera images and measured telemetry reach the network.
+- `motion_fit` trains a small correction on the frozen planner and camera outputs. Each run starts from scratch. `frame` resets its added memory at every tick. `history` keeps it. `motion` also matches changes in pose. `gate` limits corrections to the interval between the two predictions. Each extra collection is paired with the original examples independently. Omit `--prepare` to reuse frozen outputs.
+- `motion_vision` instead updates the spatial camera network on the clean drives, returns and pushed drives. Pass `--student` to substitute the ten assisted drives for the pushed drives. Both variants leave the LSTM, curve prediction and controllers intact. Reported errors are mean absolute errors in meters and degrees for pose, change per tick and the first second of each drive, in that order.
+
+Use `--full` for the seven-road screen. Omit it for 24 placements, or use `--group train`, `--group reserved` or `--group new` for the complete splits.
+
+```bash
+python -m training.signal_check --full fusion-frame fusion-history fusion-motion
+python -m training.signal_check --full fusion-push-gate fusion-push-motion fusion-student-motion fusion-student-gate
+python -m training.signal_check --full ground-contrast-spatial-pose-tuned-pose ground-contrast-spatial-motion-tuned-pose ground-contrast-spatial-motion-student-pose
+python -m training.road_scale --group reserved expert-pose
+```
+
+The last command is a privileged diagnostic. It substitutes only the true lane offset and heading while keeping the baseline's other outputs. Exclude it from autonomous model rankings.
+
+For a moving recovery test, `--nudge` adds one second of steering bias after six seconds of model control, once in each direction on four roads. It keeps the car and recurrent state continuous. Check the peak offset during the disturbance and the last second of a 14 s drive. The placement and nudge tests have different initial conditions and should be scored separately.
+
+```bash
+model=ground-contrast-spatial-motion-tuned-pose
+python -m training.signal_check --nudge baseline "$model"
+python -m training.signal_check "$model"
+python -m training.watch --lane country --seed 801 --checkpoint "training/runs/signals/$model.onnx"
+```
+
+### Dual-camera lane perception
+
+This experiment keeps both 512 × 192 cameras, the joint speed planner and SpinOut's controllers. A small network reads spatial features from the shared pretrained RegNet before its last block. It estimates lane center, both boundaries and their expected absolute errors at 11 distances along the road, plus signed offset and heading. The error estimates are experimental and do not control the car. The lateral fit uses the center and pose estimates to generate a smooth curvature profile. The PID and blue overlay consume the same fitted plan.
+
+Run from the project root in the training environment. The comparison needs the ten-road planner, the previous motion-tuned spatial camera weights, and the existing expert score files. The optional returns variant also needs the accepted recovery episodes from `training.motion_data`.
+
+```bash
+python -m training.perception_data --workers 4
+python -m training.perception prepare
+python -m training.perception train
+python -m training.perception score --split validation
+python -m training.perception export
+python -m training.signal_check --full perception-frame
+python -m training.signal_check --nudge perception-frame
+python -m training.signal_check perception-frame
+python -m training.perception confirm
+python -m training.perception score --split test
+python -m training.perception check-views --split test
+python -m training.watch --lane country --seed 801 --checkpoint training/runs/signals/perception-frame.onnx
+```
+
+Use **P** to cycle through the blue path with the dashed green reference, blue alone and blue with white predicted boundaries. All lines are display-only overlays on the spectator camera. No overlays enter either model camera.
+
+- The capture step renders one continuous 40-second drive per seed plus 200 independent shifted pairs. Training uses ten seeds, validation uses 801–805 and the second comparison uses 806–810. These evaluation roads have been used in earlier experiments.
+- The first training stage shuffles independent observations. To add temporal pose estimation, run `train`, `score`, `export` and `confirm` with `--variant history` or `--variant returns` after training the frame model. Pass the matching `perception-history` or `perception-returns` name to `signal_check`. History uses complete pushed drives. Returns alternates those with complete expert recoveries. Each independent shifted pair is scored with fresh memory.
+- `score` compares predictions and fitted PID paths on identical observations. `confirm` extends the corresponding seven-road `--full` screen to 23 autonomous drives. Repeat the screen before confirming a changed checkpoint. The moving and placement tests use different starting conditions.
+- `check-views` pairs one camera with the image from half a drive away. A degradation shows reliance on that input. This is a sensitivity check and cannot tell us how well a separately trained single-camera model would do.
+- Files under `training/runs/signals/perception/` include the paired camera captures and frozen features, about 12 GiB together. The small caches allow controlled comparisons on identical pixels. Rerun preparation after changing either camera, the seed set or the encoder.
+
+The recovery-trained export can be previewed directly with `python -m training.watch --lane country --seed 801 --checkpoint training/runs/signals/perception-returns.onnx`.
+
+### Temporal lane stability
+
+Use the existing dual-camera caches, the frame reader and the recovery-trained GRU. These experiments leave the recurrent speed planner and PID controllers unchanged. The blue PID path and the white lane edges use the same temporal estimates. The optional lane error output still describes the single-frame reader and is uncalibrated.
+
+```bash
+python -m training.temporal train
+python -m training.temporal score
+python -m training.temporal export
+python -m training.signal_check --full perception-returns perception-average perception-aligned perception-pose
+python -m training.signal_check --nudge perception-returns perception-average perception-aligned perception-pose
+python -m training.signal_check --group fresh perception-returns perception-average perception-aligned perception-pose
+python -m training.signal_check perception-returns perception-pose
+python -m training.watch --lane country --seed 801 --checkpoint training/runs/signals/perception-pose.onnx
+```
+
+The score command writes per-road metrics to `training/runs/signals/perception/temporal-{validation,test}.json`. Jitter is the absolute change in lateral prediction error over a 100 ms step. The scorer uses measured speed to estimate the distance traveled and interpolates the preceding frame at the corresponding station. It reports the mean and 95th percentile separately for path and boundaries. The model receives no geometry labels. The extra memory resets with the car and holds at most four previous observations. A reset uses the current frame alone. The step assumes 10 Hz, so missed inference deadlines can affect watch mode.
+
+The fresh group uses seeds 1201–1208. These roads should count as previously evaluated in future comparisons. To reduce CPU contention, run one simulation command at a time.
+
+### Timed dual-camera perception run
+
+This experiment continues the frame reader under the existing recovery GRU and five-frame shape average. It needs the existing `signals/perception/frame.pt`, `signals/perception/returns.pt` and `ten-roads/distance.pt` under `training/runs`. The image backbone, GRU, speed planner and PID stay fixed. Each scene supplies 400 expert frames at 10 Hz with seven seeded pushes and 200 independent displaced views. The recurrent evaluation sees each complete drive in order. The displaced images train only the frame reader.
+
+From the repository root with the training environment active, choose a new run directory. The following example reserves the last few minutes for final scoring. Allow about 282 MiB of feature storage per road plus room for the camera queue. On Linux with ample free RAM, an empty private directory on tmpfs linked as `$run/raw` avoids writing the transient camera queue to disk. Up to 30 pending roads use about 10 GiB with five workers.
+
+```bash
+run=training/runs/hour-02
+mkdir "$run"
+end=$(($(date +%s) + 3600))
+python -u -m training.perception_roads "$run" --until "$((end-600))" --workers 5 --limit 440 >"$run/render.log" 2>&1 &
+python -u -m training.perception_scale "$run" prepare >"$run/encode.log" 2>&1 &
+python -u -m training.perception_scale "$run" train --until "$((end-240))" | tee "$run/train.log"
+wait
+python -m training.perception_scale "$run" export
+```
+
+The collector appends scene conditions, seeds, geometry hashes and rejected drives to `roads.jsonl`. It fills each split in worker groups, so the counts can exceed the requested target by a few roads. The encoder deletes this run's transient camera files only after writing the paired feature cache. If interrupted, restart the unfinished stages with the same directory and a new absolute deadline. Add `--resume` to training when `metrics.jsonl` already exists. It restores the latest checkpoint including optimizer, seen seeds and random states. Interrupting a partial replay and resuming starts a new shuffle.
+
+- **Training** mixes up to five new roads with two previously seen roads after the first ten. The frame reader takes four shuffled passes per group with AdamW and fixed batch normalization statistics. After encoding finishes, full replays use a lower learning rate.
+- **Selection** uses the minimum loss across 15 fixed validation roads. Training loss uses the same first ten training roads at every checkpoint. A rising validation loss alongside falling training loss warrants a closer look. After at least four full replays, four consecutive checkpoints without improvement stop the run.
+- **Loss** uses smooth L1 with a transition at 0.15 on scaled errors. The pose term averages offset in meters and heading in radians times ten. The geometry term averages lane center and both edges at eleven distances, dividing errors by `1 + distance / 10`. Missing geometry contributes zero. The error-estimation head trains separately on detached features. Its loss is excluded from selection.
+- **Scoring** retains per-road errors in `scores-NNN.json` and checkpoint averages in `metrics.jsonl`. The shifted offset is a single-frame measurement. The continuous path and jitter scores include the GRU, the shape average and the fit used by the controller.
+
+To inspect a checkpoint before the run ends, pass `--checkpoint N` to export. The default exports the minimum validation loss from `best.json`. Replace the example model name with the exported filename stem. Run test scoring only after selecting the model. The driving check matches the captured road geometry and conditions and gives each model control for 40 seconds.
+
+```bash
+python -m training.perception_roads "$run" --drive perception-pose perception-hour-02-006
+python -m training.perception_scale "$run" test
+python -m training.perception_roads "$run" --split test --drive perception-pose perception-hour-02-006
+```

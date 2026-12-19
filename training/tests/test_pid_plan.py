@@ -45,7 +45,8 @@ def test_blue_curve_and_pid_steer_same_way():
         assert pid_plan.path(controller.current)[-1, 1] * curvature < 0
 
 
-def test_student_does_not_read_expert_and_resets(monkeypatch):
+@pytest.mark.parametrize("width", [256, 272])
+def test_student_does_not_read_expert_and_resets(monkeypatch, width):
     import onnxruntime as ort
     calls = []
 
@@ -55,7 +56,9 @@ def test_student_does_not_read_expert_and_resets(monkeypatch):
         calls.append(inputs)
         return pid_plan.label(snapshot())[None], np.ones_like(inputs["memory"])
 
-    monkeypatch.setattr(ort, "InferenceSession", lambda *a, **kw: SimpleNamespace(run=infer, get_outputs=lambda: [SimpleNamespace(name="pid_plan")]))
+    session = SimpleNamespace(run=infer, get_outputs=lambda: [SimpleNamespace(name="pid_plan")],
+                              get_inputs=lambda: [SimpleNamespace(name="memory", shape=[1, width])])
+    monkeypatch.setattr(ort, "InferenceSession", lambda *a, **kw: session)
     driver = LaneDriver("dummy")
     env = SimpleNamespace(car=None, time=0.)
     driver._env, driver.dt = env, 1 / 60
@@ -67,7 +70,14 @@ def test_student_does_not_read_expert_and_resets(monkeypatch):
         env.time = i / 60
         driver.step(telemetry, DriverCommand())
     assert len(calls) == 2
+    assert calls[0]["memory"].shape == (1, width)
     assert not calls[0]["memory"].any() and calls[1]["memory"].all()
+    env.time = .2
+    driver.observe_override(telemetry.state)
+    assert len(calls) == 3 and calls[-1]["memory"].all()
+    active = driver.current
+    driver.resume_from_override()
+    assert driver.memory.all() and driver.current is active
     driver.reset()
     assert not driver.memory.any() and driver.current is None
 

@@ -2861,7 +2861,9 @@ class Environment:
             controller_preview = self._controller.preview_rate_hz
         if resuming:
             if self._controller_enabled_last_step:
-                self._controller.reset()  # coming back from a manual override
+                # Stateful perception can stay active while the driver steers.
+                resume = getattr(self._controller, "resume_from_override", self._controller.reset)
+                resume()
             self._controller_last_command = None
             self._controller_timer = 0.0
         # Driving line: while nobody is following it, it is re-drawn from under
@@ -2930,6 +2932,9 @@ class Environment:
                 applied_cmd = self._controller_last_command or manual_cmd
             self._override_base_steer = float(applied_cmd.steer)
         elif overriding:
+            observe = getattr(self._controller, "observe_override", None)
+            if observe is not None:
+                observe(state_now)
             # A keyboard ramps its steering up from zero, so add it to what the
             # controller was holding at takeover (no jump mid-corner).  A wheel
             # or stick reports where the driver actually has it, so use it as is.
