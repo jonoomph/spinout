@@ -26,10 +26,13 @@ from __future__ import annotations
 
 import math
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from typing import Dict, Iterable, List, Tuple
 
 import numpy as np
+
+from .fast import cross
 
 SENSORS = ("camera", "radar", "lidar")
 
@@ -143,6 +146,9 @@ class CarModel:
     # Nose and tail of the body along z, for anything that needs its extent.
     nose_z: float = 0.0
     tail_z: float = 0.0
+    indices: np.ndarray | None = None
+    inside_indices: np.ndarray | None = None
+    _compact: CarModel | None = field(default=None, init=False, repr=False)
 
 
 class _Mesh:
@@ -153,7 +159,7 @@ class _Mesh:
 
     def tri(self, a, b, c, colour) -> None:
         a, b, c = (np.asarray(p, dtype=float) for p in (a, b, c))
-        normal = np.cross(c - a, b - a)
+        normal = cross(c - a, b - a)
         size = np.linalg.norm(normal)
         if size < 1e-9:
             return
@@ -221,6 +227,7 @@ def _style(car) -> BodyStyle:
     return STYLES.get(name, STYLES["sedan"])
 
 
+@lru_cache(maxsize=256)
 def _wheel_mesh(radius: float, width: float) -> np.ndarray:
     """A tyre on a rim, hub at the origin and axle along x."""
     mesh = _Mesh()
@@ -467,6 +474,26 @@ def car_model(car, sensors: Iterable[str] = ()) -> CarModel:
     if key not in cache:
         cache[key] = build_car_model(car, key)
     return cache[key]
+
+
+def render_model(car, sensors=()):
+    """Compact the player's body for drawing. Retain lamp and windscreen boundaries."""
+    model = car_model(car, sensors)
+    if model._compact is None:
+        rows = model.triangles
+        # Signal masks belong to faces. Include them when welding otherwise identical vertices.
+        signals = signal_lamps(model)
+        keys = np.column_stack((rows, signals["left"], signals["right"]))
+        _, first, indices = np.unique(keys.view(np.dtype((np.void, keys.strides[0]))).ravel(),
+                                      return_index=True, return_inverse=True)
+        wheels = len(first) + np.arange(len(car.wheels) * len(model.wheel))
+        glass = np.all(np.isclose(rows[:, 6:10], GLASS), axis=1)
+        compact = replace(model, triangles=rows[first],
+                          indices=np.concatenate((indices, wheels)).astype("u4"),
+                          inside_indices=np.concatenate((indices[~glass], wheels)).astype("u4"))
+        _SIGNAL_LAMPS[id(compact)] = compact, {k: mask[first] for k, mask in signals.items()}
+        model._compact = compact
+    return model._compact
 
 
 # -- placing it in the world ---------------------------------------------------

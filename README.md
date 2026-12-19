@@ -2,7 +2,7 @@
 
 ### A fast, hackable driving sandbox for training and testing self-driving.
 
-https://github.com/user-attachments/assets/d72d63fa-b51e-49f2-900e-656cca77a985
+https://github.com/user-attachments/assets/9f432ff3-553e-4fe8-857e-1e86bf04c442
 
 Spinout is a driving simulator in Python that installs in a minute and runs on a laptop. Every drive is a new world: winding country roads, hills, towns full of traffic and people, rain, fog and night. A built-in expert driver knows how to get through all of it, and every camera, radar and lidar reading comes with labels.
 

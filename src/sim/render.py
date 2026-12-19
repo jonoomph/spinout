@@ -152,6 +152,8 @@ class RenderContext:
         self.main_vao = None
         self.shock_vao = None
         self.model_vbo = None
+        self.model_ibo = None
+        self.model_indices = None
         self.model_vaos = {}
         self.skid_vbo = None
         self.skid_vao = None
@@ -1413,7 +1415,7 @@ class RenderContext:
             shock_count = int(shock_array.size // 7)
             self.shock_vao.render(moderngl.LINES, vertices=shock_count)
 
-    def render_car_solid(self, vertices, mvp, finish=None):
+    def render_car_solid(self, vertices, mvp, finish=None, indices=None):
         """Draw a car's painted body and wheels: ``(n, 10)`` x y z, normal, r g b a.
 
         ``finish`` is ``(paint, glass, gloss)``: the body and glass colours, and
@@ -1430,19 +1432,29 @@ class RenderContext:
                 if glossy is None or glossy.ctx is not self.ctx:
                     glossy = self.car_paint = CarPaint(self.ctx)
         program = glossy.program if glossy is not None else self.prog_lit
-        data = np.ascontiguousarray(vertices, dtype='f4').tobytes()
-        if self.model_vbo is None or len(data) > self.model_vbo.size:
-            if self.model_vbo:
+        data = np.ascontiguousarray(vertices, dtype='f4')
+        resize = self.model_vbo is None or data.nbytes > self.model_vbo.size
+        reindex = indices is not self.model_indices
+        if resize or reindex:
+            for vao in self.model_vaos.values():
+                vao.release()
+            self.model_vaos.clear()
+        if reindex:
+            if self.model_ibo is not None:
+                self.model_ibo.release()
+            self.model_indices = indices
+            self.model_ibo = None if indices is None else self.ctx.buffer(indices)
+        if resize:
+            if self.model_vbo is not None:
                 self.model_vbo.release()
             self.model_vbo = self.ctx.buffer(data, dynamic=True)
-            self.model_vaos = {}
         else:
             self.model_vbo.write(data, 0)
-        vaos = self.__dict__.setdefault("model_vaos", {})
-        vao = vaos.get(id(program))
+        vao = self.model_vaos.get(id(program))
         if vao is None:
-            vao = vaos[id(program)] = self.ctx.vertex_array(
+            vao = self.model_vaos[id(program)] = self.ctx.vertex_array(
                 program, [(self.model_vbo, '3f 3f 4f', 'in_vert', 'in_normal', 'in_color')],
+                index_buffer=self.model_ibo,
             )
         was_wire = self.ctx.wireframe
         self.ctx.wireframe = False
@@ -1456,7 +1468,7 @@ class RenderContext:
                 program['noise_scale'].value = 0.0
             if 'terrain_mode' in program:
                 program['terrain_mode'].value = 0
-            vao.render(moderngl.TRIANGLES, vertices=len(data) // 40)
+            vao.render(moderngl.TRIANGLES, vertices=len(data) if indices is None else len(indices))
         finally:
             self.ctx.wireframe = was_wire
 

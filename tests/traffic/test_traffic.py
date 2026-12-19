@@ -746,3 +746,24 @@ def test_wheels_keep_their_size_however_the_poses_are_blended(kind):
                 for bone in wheels:
                     scale = np.linalg.norm(m[bone, :, :3], axis=0)
                     assert scale.min() > 0.985, (gait, down, r0, r1, b, scale)
+
+
+def test_indexing_preserves_material_and_pose_seams():
+    from src.sim.traffic.render import _indexed
+
+    model, _ = mesh_of(person_model(4))
+    rows = model.vertices
+    vertices, indices = _indexed(rows)
+    np.testing.assert_array_equal(vertices[indices], rows)
+    assert vertices.nbytes + indices.nbytes < rows.nbytes
+
+
+def test_culling_keeps_partial_and_reflected_actors():
+    from src.sim.traffic.render import _visible
+
+    positions = np.array([[0, 0, 0], [1.1, 0, 0], [0, 1.5, 0], [0, 0, -2]])
+    camera = np.eye(4)
+    camera[1, 3] = 0.5
+    radii = np.full(4, 0.25)
+    assert _visible(positions, radii, camera, 1).tolist() == [True, True, False, False]
+    assert _visible(positions, radii, camera, -1).tolist() == [True, True, True, False]

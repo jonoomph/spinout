@@ -870,9 +870,9 @@ class Environment:
         self.car.lamps = random_lamps(np.random.default_rng(None if seed is None else [int(seed) & 0xFFFFFFFF, 5821]),
                                       player=True)
 
-    def _cast_shadows(self, cam_pos, forward, dt: float) -> None:
+    def _cast_shadows(self, cam_pos, forward, dt: float) -> Optional[np.ndarray]:
         """Draw what casts a shadow into the sun's depth map for this view (``shadows.py``)."""
-        from .carmodel import body_vertices, car_model, wheel_vertices
+        from .carmodel import body_vertices, render_model, wheel_vertices
         from .shadows import SunShadows, enabled
 
         scene = self.render_ctx
@@ -901,12 +901,16 @@ class Environment:
                 scene._apply_common_uniforms(actors.programs["lit"])
                 actors.draw("lit", matrix, {"noise_scale": 0.0, "terrain_mode": 0})
 
+        car_vertices = None
+
         def hero(matrix) -> None:
+            nonlocal car_vertices
             # The car, alone in a map of its own that moves with it: the one shadow always in
             # the middle of the picture, and the one whose edge must keep still.
-            model = car_model(self.car, self.fitted_sensors)
-            scene.render_car_solid(np.concatenate([body_vertices(self.car, model),
-                                                   wheel_vertices(self.car, model, self.wheel_spin)]), matrix)
+            model = render_model(self.car, self.fitted_sensors)
+            car_vertices = np.concatenate([body_vertices(self.car, model),
+                                           wheel_vertices(self.car, model, self.wheel_spin)])
+            scene.render_car_solid(car_vertices, matrix, indices=model.indices)
 
         middle = np.asarray(self.car.body.pos, dtype=float) if self.car is not None else None
         shadows.draw(scene.light_dir, cam_pos, forward, casters, hero if middle is not None else None, middle)
@@ -916,6 +920,7 @@ class Environment:
             raining = float(scene.rain_intensity) if scene.precipitation == "rain" else 0.0
             scene.shadow_vp, scene.shadow_on = shadows.matrix, shadows.on * (1.0 - 0.85 * min(2.0 * raining, 1.0))
             scene.hero_vp = shadows.hero_matrix
+        return car_vertices
 
     def _ego_box(self):
         """The car as traffic and collisions see it: position, velocity, heading, size."""
@@ -2323,7 +2328,7 @@ class Environment:
         """
         import numpy as np
         from .car import collect_car_vertices
-        from .carmodel import GLASS, _paint, body_vertices, car_model, wheel_vertices
+        from .carmodel import GLASS, _paint, body_vertices, render_model, wheel_vertices
         from .paint import gloss
         from .utils import compute_mvp
 
@@ -2373,7 +2378,15 @@ class Environment:
         ctx = scene.ctx
         # (Not in wireframe, where nothing hides anything and the order shows.)
         solid_first = scene.mode != 0
-        self._cast_shadows(cam_pos, forward, dt)
+        # Advance wheel spin once, before both passes, so the same world-space
+        # geometry serves the shadow map and the paint pass.
+        if not onboard:
+            # The car: as wire with its tyres and shocks, or painted (B).
+            wire = self.car_wire or self.render_mode == 0
+            sensors = self.fitted_sensors
+            car_lines = collect_car_vertices(self.car, car_up_vec, car_dir, dt, self.wheel_spin, wire=wire,
+                                             sensors=sensors)
+        car_vertices = self._cast_shadows(cam_pos, forward, dt)
 
         def draw_solids() -> None:
             structures = self.road_layers.get("structures")
@@ -2464,14 +2477,12 @@ class Environment:
             self.lamp_glow.draw_halos(mvp, scene, dark)
 
         if not onboard:
-            # The car: as wire with its tyres and shocks, or painted (B).
-            wire = self.car_wire or self.render_mode == 0
-            sensors = self.fitted_sensors
-            car_lines = collect_car_vertices(self.car, car_up_vec, car_dir, dt, self.wheel_spin, wire=wire,
-                                             sensors=sensors)
             if not wire:
-                model = car_model(self.car, sensors)
-                body = body_vertices(self.car, model)
+                model = render_model(self.car, sensors)
+                if car_vertices is None:
+                    car_vertices = np.concatenate([body_vertices(self.car, model),
+                                                   wheel_vertices(self.car, model, self.wheel_spin)])
+                body = car_vertices[:len(model.triangles)]
                 if getattr(self.car, "lamps", None):
                     from .carmodel import light_lamps
                     light_lamps(body, model, self.car.lamps, getattr(self, "_lights_on", 0.0),
@@ -2481,11 +2492,14 @@ class Environment:
                     from .indicators import lit
                     if lit(self.time - getattr(self, "_signal_since", 0.0)):
                         body[signal_lamps(model)[self.turn_signal], 6:9] = SIGNAL_LIT
+                indices = model.indices
                 if getattr(self, "_inside_view", False):
-                    body = body[~np.all(np.isclose(body[:, 6:10], GLASS), axis=1)]
+                    if model.inside_indices is not None:
+                        indices = model.inside_indices
+                    else:
+                        car_vertices = car_vertices[~np.all(np.isclose(car_vertices[:, 6:10], GLASS), axis=1)]
                 self.render_ctx.render_car_solid(
-                    np.concatenate([body, wheel_vertices(self.car, model, self.wheel_spin)]),
-                    mvp,
+                    car_vertices, mvp, indices=indices,
                     finish=(_paint(self.car), GLASS,
                             gloss(str(getattr(self.car, "model_name", "")), self.cfg.get("seed"))),
                 )
