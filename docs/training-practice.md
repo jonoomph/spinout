@@ -1,5 +1,7 @@
 # Whole-drive practice in SpinOut
 
+Historical experiment notes. Use the [current training recipe](../training/README.md) for a new run. Earlier scripts and instructions are available at commit `2ed6a19`.
+
 **On five familiar scenes the first intervention trigger moved later. On five new scenes there was little change.** No autonomous drive met the full smoke criteria. This is a test of the training loop and a single model initialization. The current checkpoint is experimental.
 
 ## Fresh starts on the five practice scenes
@@ -28,7 +30,7 @@ The five randomized 40-second scenes used four vehicle models, wet and dry roads
 
 One joint 128-unit LSTM consumed cached features from the frozen camera networks of the earlier single-frame intersection model. It trained on five 400-tick expert drives for 250 updates. Each round kept the original examples and added successful expert recoveries, with the earlier model-controlled ticks used only for context. The first rewind used four seconds. Later rounds used 1.5 seconds. Ten concurrently dispatched drives reproduced all ten reports from the five-worker recovery and fresh-drive batches after correcting the handling of mixed job arguments.
 
-The [practice command](../training/README.md#rewind-and-practise-with-one-recurrent-policy) runs the loop. For similar settings on this machine use the following command. It runs the equal-update control in every round and evaluates the baseline and last checkpoint on held-out scenes.
+The practice command runs the loop. For similar settings on this machine use the following command. It runs the equal-update control in every round and evaluates the baseline and last checkpoint on held-out scenes.
 
 ```bash
 training/.venv/bin/python -m training.practice --encoder training/runs/probe/turns/base/base.pt \
@@ -53,7 +55,7 @@ No policy passed a whole scene. Every policy crashed on all five held-out drives
 
 Repeated corrections yielded 150 supervised ticks across two accepted drives. Disturbances yielded 281 across two. The guard increased that to 830 across five without improving held-out driving over initial imitation. Two independent workers reproduced identical events, features and labels for the seeded country disturbance drive.
 
-Keep rewind as the default. Test disturbances across multiple initializations and more generated scenes with unseen turns before promoting them. Reserve fresh evaluation seeds after tuning on this set. See the [lesson options](../training/README.md#comparing-live-corrections).
+Keep rewind as the default. Test disturbances across multiple initializations and more generated scenes with unseen turns before promoting them. Reserve fresh evaluation seeds after tuning on this set. See the lesson options.
 
 ## Eight-hour disturbance run
 
@@ -76,11 +78,11 @@ The watch app originally blocked the display on inference. On seed 1 at 4K the a
 
 With the same five practice scenes and update budget, the joint forecast and control model reached a first trigger at a median 2.92 seconds after imitation and 3.02 after one disturbance round. The earlier disturbance model reached 10.02 seconds. On the five reserved scenes the new model reached 3.62 seconds versus 4.72 for the earlier model, with three crashes versus five. Neither passed a scene. The experiment changed the loss, feedback inputs and initialization together, so the cause of the earlier deviations is unresolved.
 
-For a diagnostic comparison we froze checkpoint 28 and fitted only a forecast layer for 1,200 updates on five demonstrations. Across 12 synthetic recurrent ticks the exported commands, camera features and memory were identical to the original. The forecast estimates the planner target from the LSTM state. It does not reconstruct an internal trajectory used by the original policy. See [preview controls and reproduction](../training/README.md#preview-a-future-plan).
+For a diagnostic comparison we froze checkpoint 28 and fitted only a forecast layer for 1,200 updates on five demonstrations. Across 12 synthetic recurrent ticks the exported commands, camera features and memory were identical to the original. The forecast estimates the planner target from the LSTM state. It does not reconstruct an internal trajectory used by the original policy. See preview controls and reproduction.
 
 ## Trajectory fine-tuning from checkpoint 28
 
-The [500-update comparison](../training/README.md#fine-tune-a-forecast-and-test-trajectory-tracking) used 11 accepted demonstrations from 12 requested scenes and five separate validation drives. On matching expert observations the two-second mean absolute lateral error fell from 1.117 to 0.746 m and speed error fell from 8.17 to 5.21 m/s. This measures forecasts along expert trajectories.
+The 500-update comparison used 11 accepted demonstrations from 12 requested scenes and five separate validation drives. On matching expert observations the two-second mean absolute lateral error fell from 1.117 to 0.746 m and speed error fell from 8.17 to 5.21 m/s. This measures forecasts along expert trajectories.
 
 Median time to first trigger in seconds across five 40-second drives per group follows. Each column uses the same seeds. None of the 60 autonomous runs passed.
 
@@ -98,11 +100,11 @@ Starting from the 500-update trajectory model, we added 400 updates on five orig
 
 Of 18 requested placements on three separate roads, 16 could be set up. The expert held the final second within 40 cm and 5 degrees of the route while moving on 11 of them. Both learned policies passed zero of 16, including zero of those 11. Crashes rose from three to five. On ordinary drives the median first trigger moved from 17.12 to 11.42 seconds on the five familiar roads and 6.92 to 4.72 seconds on the five validation roads. No drive passed. Recovery imitation loss dropped from 0.379 at update 100 to 0.228 at update 400.
 
-Keep the earlier checkpoint as the baseline. The next diagnostic should measure signed lateral and heading error predictions on held-out poses and whether the initial correction points the right way. These placements measure a fresh start, so also test natural drift with uninterrupted memory. See [drill commands](../training/README.md#lane-centering-and-shoulder-recoveries).
+Keep the earlier checkpoint as the baseline. The next diagnostic should measure signed lateral and heading error predictions on held-out poses and whether the initial correction points the right way. These placements measure a fresh start, so also test natural drift with uninterrupted memory. See drill commands.
 
 ## Road geometry and camera fine-tuning
 
-The [matched vision trial](../training/README.md#compare-road-geometry-supervision-and-camera-fine-tuning) reused the 58 successful recoveries and five anchors. Each update sampled one anchor and five recoveries. This differs from the earlier recovery run, which used every episode at every step. The matched control is the best comparison for the auxiliary loss.
+The matched vision trial reused the 58 successful recoveries and five anchors. Each update sampled one anchor and five recoveries. This differs from the earlier recovery run, which used every episode at every step. The matched control is the best comparison for the auxiliary loss.
 
 The geometry head sees the image embedding before the LSTM. It predicts signed displacement and heading relative to the route and curvature at 5, 15 and 30 metres. Fine-tuning changed 26 parameter tensors across the two final residual blocks. No earlier camera weights changed.
 

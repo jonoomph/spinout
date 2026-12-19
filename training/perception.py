@@ -1,5 +1,4 @@
 """Dual-camera lane perception experiment. Ground truth is only read by the loss and scorer."""
-import argparse
 import json
 
 import numpy as np
@@ -8,13 +7,11 @@ from torch import nn
 from torch.nn import functional as F
 
 from . import pid_plan
-from .near_field import Near
-from .perception_data import CACHE, STATIONS, TEST, TRAIN, VALIDATION
+from .perception_data import CACHE, STATIONS, TRAIN
 from .pid_fit import Camera, Planner
 from .road_scale import OUT as BASE
 from .signal_check import OUT
 
-REFERENCE = "ground-contrast-spatial-motion-tuned"
 N = len(STATIONS)
 
 
@@ -32,27 +29,21 @@ def final_maps(features, tail):
 
 
 @torch.no_grad()
-def prepare(device):
-    camera, tail, planner = backbone()
-    near = Near(REFERENCE)
-    near.load_state_dict(torch.load(OUT / f"{REFERENCE}.pt", map_location="cpu", weights_only=True))
-    for net in (camera, tail, planner, near):
-        net.eval().to(device)
-    for seed in TRAIN + VALIDATION + TEST:
-        with np.load(CACHE / f"{seed}.npz") as data:
-            road, wide, state, pose, geometry = (torch.from_numpy(data[k]).to(device)
-                                                 for k in ("road", "wide", "state", "pose", "geometry"))
-            count = int(data["continuous"])
-        features = torch.cat([camera(a, b) for a, b in zip(road.split(32), wide.split(32))])
-        # The current preview checkpoint uses a wide-camera pose and the joint LSTM's curvature.
-        maps = torch.cat([final_maps(x, tail) for x in features.split(32)])
-        normal, _ = planner(maps[:count], state[None, :count])
-        shifted, _ = planner(maps[count:], state[count:, None])
-        plan = torch.cat((normal[0], shifted[:, 0]))
-        plan[:, :2] = torch.cat([near(x) for x in wide.split(32)])
-        torch.save(dict(maps=features.half().cpu(), pose=pose.cpu(), geometry=geometry.cpu(),
-                        reference=plan.cpu(), continuous=count), CACHE / f"{seed}.pt")
-        print("encoded", seed, flush=True)
+def encode_road(path, dest, camera, device):
+    with np.load(path) as data:
+        road, wide = [torch.from_numpy(data[key]) for key in ("road", "wide")]
+        n = int(data["continuous"])
+        target = torch.from_numpy(np.column_stack((data["pose"], data["geometry"].reshape(len(road), -1))))
+        sensors = torch.from_numpy(data["state"][:n])
+    maps = torch.cat([camera(a.to(device), b.to(device)).half().cpu()
+                      for a, b in zip(road.split(32), wide.split(32))])
+    if not maps.isfinite().all() or not target[:, :2].isfinite().all():
+        raise ValueError(f"Nonfinite pose or image features on {path}")
+    torch.save(dict(maps=maps, target=target, state=sensors), dest.with_suffix(".tmp"))
+    dest.with_suffix(".tmp").replace(dest)
+    # Only remove this run's transient camera data after a successful cache write.
+    path.unlink()
+    print("encoded", path.stem, flush=True)
 
 
 class LaneReader(nn.Module):
@@ -84,20 +75,17 @@ def objective(pred, target, scale):
     return err[:, :2].mean() + err[:, 2:].masked_fill(~good[:, 2:], 0.).mean()
 
 
-def load(seed, device):
-    row = torch.load(CACHE / f"{seed}.pt", weights_only=True, mmap=True, map_location="cpu")
-    y = torch.cat((row["pose"], row["geometry"].flatten(1)), 1)
-    return row["maps"].to(device), y.to(device), row["continuous"], row["reference"]
+def load(seed):
+    return torch.load(CACHE / f"{seed}.pt", weights_only=True, mmap=True, map_location="cpu")
 
 
-def train(device, epochs=16):
+def train(device, epochs=16, seeds=TRAIN):
     torch.manual_seed(41)
     model = LaneReader().to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=.001)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(opt, epochs, eta_min=.00008)
-    rows = [load(s, "cpu") for s in TRAIN]
-    x = torch.cat([r[0] for r in rows]).to(device)
-    y = torch.cat([r[1] for r in rows]).to(device)
+    rows = [load(s) for s in seeds]
+    x, y = [torch.cat([r[k] for r in rows]).to(device) for k in ("maps", "target")]
     del rows
     for epoch in range(epochs):
         total = 0.
@@ -154,60 +142,6 @@ def weights(model, name, device):
     return model.eval().to(device)
 
 
-@torch.no_grad()
-def predictions(reader, seed, device):
-    x, y, n, plan = load(seed, device)
-    p, err = [torch.cat(v) for v in zip(*(reader(m) for m in x.split(64)))]
-    return p, err, y, n, reference_geometry(plan)
-
-
-@torch.no_grad()
-def check_views(device, seeds, group):
-    """Mismatch one camera by half a drive to test reliance on each view."""
-    model = weights(LaneReader(), "frame", device)
-    rows = []
-    for seed in seeds:
-        maps, y, n, _ = load(seed, device)
-        road, wide = maps[:n].chunk(2, dim=1)
-        for name, a, b in (("paired", road, wide), ("road-shuffled", road.roll(n // 2, 0), wide),
-                           ("wide-shuffled", road, wide.roll(n // 2, 0))):
-            pred = torch.cat([model(x)[0] for x in torch.cat((a, b), 1).split(64)])
-            rows.append(dict(seed=seed, input=name, **metrics(pred, y[:n], True)))
-    (CACHE / f"{group}-views.json").write_text(json.dumps(rows, indent=2))
-    for name in ("paired", "road-shuffled", "wide-shuffled"):
-        print(name, {key: round(float(np.mean([r[key] for r in rows if r["input"] == name])), 4)
-                     for key in ("offset_m", "heading_deg", "center10_m", "center30_m")})
-
-
-@torch.no_grad()
-def score(device, seeds, group, temporal=None):
-    reader = weights(LaneReader(), "frame", device)
-    if temporal:
-        memory = weights(History(), temporal, device)
-    rows = []
-    for seed in seeds:
-        p, _, y, n, ref = predictions(reader, seed, device)
-        variants = {"reference": ref, "frame": p.cpu(), "frame-pid": fitted_geometry(p.cpu())}
-        if temporal:
-            with np.load(CACHE / f"{seed}.npz") as data:
-                state = torch.from_numpy(data["state"]).to(device)
-            history, _ = memory(p[None, :n], state[None, :n])
-            single, _ = memory(p[n:, None], state[n:, None])
-            variants[temporal] = torch.cat((history[0], single[:, 0])).cpu()
-            variants[temporal + "-pid"] = fitted_geometry(variants[temporal])
-        y = y.cpu()
-        for name, pred in variants.items():
-            for kind, idx in [("drive", slice(n)), ("shift", slice(n, None))]:
-                rows.append(dict(seed=seed, model=name, kind=kind,
-                                 **metrics(pred[idx], y[idx], kind == "drive")))
-    (CACHE / f"{group}.json").write_text(json.dumps(rows, indent=2))
-    for name in variants:
-        for kind in ("drive", "shift"):
-            selected = [r for r in rows if r["model"] == name and r["kind"] == kind]
-            print(group, name, kind, {k: round(float(np.mean([r[k] for r in selected])), 4)
-                                      for k in list(selected[0])[3:]}, flush=True)
-
-
 class History(nn.Module):
     """Use changes in visual estimates and measured motion over a whole drive."""
     width = 32
@@ -240,20 +174,21 @@ def returns(reader, device):
     return tuple(torch.stack(items) for items in zip(*rows))
 
 
-def train_history(device, recover=False):
+def train_history(device, recover=False, seeds=TRAIN, steps=300):
     torch.manual_seed(41)
     reader = weights(LaneReader(), "frame", device)
     drives = []
-    for seed in TRAIN:
-        p, _, y, n, _ = predictions(reader, seed, device)
-        with np.load(CACHE / f"{seed}.npz") as data:
-            state = torch.from_numpy(data["state"]).to(device)
-        drives.append((p[:n], state[:n], y[:n, :2]))
+    for seed in seeds:
+        data = load(seed)
+        state = data["state"].to(device)
+        with torch.no_grad():
+            pred = torch.cat([reader(x.to(device))[0] for x in data["maps"][:len(state)].split(64)])
+        drives.append((pred, state, data["target"][:len(state), :2].to(device)))
     pred, state, target = [torch.stack(v) for v in zip(*drives)]
     model = History().to(device)
     extra = returns(reader, device) if recover else None
     opt = torch.optim.AdamW(model.parameters(), lr=.003)
-    for step in range(300):
+    for step in range(steps):
         opt.zero_grad()
         x, sensors, labels = extra if recover and step % 2 else (pred, state, target)
         corrected, _ = model(x, sensors)
@@ -327,47 +262,3 @@ def export(temporal, *, lane_memory=None, name=None, reader_state=None):
                       external_data=False, input_names=["road", "wide", "scalars", "memory"],
                       output_names=["distance_plan", "next_memory", "lanes", "lane_error"])
     return path
-
-
-def confirm(name):
-    """Complete the 23 roads after the seven-road screen, using the same expert checks."""
-    from .road_scale import compare, evaluate
-    from .sim import run_many
-
-    rows = json.loads((OUT / f"perception-{name}-full.json").read_text())
-    completed = {r["seed"] for r in rows}
-    files = [BASE / "reserved-expert.json", OUT / "new-expert.json", BASE / "train-expert.json"]
-    refs = [r for path in files for r in json.loads(path.read_text()) if r["seed"] not in completed]
-    jobs = [("joint", r["seed"], "normal", OUT / f"perception-{name}.onnx") for r in refs]
-    for r, ref in zip(run_many(evaluate, jobs, 7), refs, strict=True):
-        r.update(compare(r, ref))
-        rows.append(r)
-    (OUT / f"perception-{name}-complete.json").write_text(json.dumps(rows, indent=2))
-    print(name, [(r["seed"], r["passed"], r["ended"]) for r in rows], flush=True)
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "train", "score", "check-views", "export", "confirm"))
-    parser.add_argument("--variant", choices=("frame", "history", "returns"), default="frame")
-    parser.add_argument("--split", choices=("train", "validation", "test"), default="validation")
-    args = parser.parse_args()
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    temporal = None if args.variant == "frame" else args.variant
-    if args.action == "prepare":
-        prepare(device)
-    elif args.action == "train":
-        if temporal:
-            train_history(device, temporal == "returns")
-        else:
-            train(device)
-    elif args.action in ("score", "check-views"):
-        seeds = {"train": TRAIN, "validation": VALIDATION, "test": TEST}[args.split]
-        if args.action == "score":
-            score(device, seeds, f"{args.split}-{args.variant}", temporal)
-        else:
-            check_views(device, seeds, args.split)
-    elif args.action == "export":
-        export(temporal)
-    elif args.action == "confirm":
-        confirm(args.variant)

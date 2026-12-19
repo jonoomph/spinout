@@ -79,13 +79,13 @@ def collect(root, until, workers=5, limit=440):
     (root / "done").touch()
 
 
-def drive(root, split, names, workers):
+def drive(root, split, names, workers, count=15):
     """Compare exported policies and the expert under the original scene conditions."""
     from .road_scale import compare, evaluate
     from .signal_check import OUT
 
-    roads = [r for r in manifest(root) if r["split"] == split][:15]
-    if len(roads) < 15:
+    roads = [r for r in manifest(root) if r["split"] == split][:count]
+    if len(roads) < count:
         raise ValueError(f"Incomplete {split} set")
     for name in ("expert", *names):
         dest = root / f"drive-{split}-{name}.json"

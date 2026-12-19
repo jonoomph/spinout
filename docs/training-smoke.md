@@ -1,5 +1,7 @@
 # Live driving checks, 17 December 2026
 
+Historical experiment notes. Use the [current training recipe](../training/README.md) for a new run. Earlier scripts and instructions are available at commit `2ed6a19`.
+
 **Keep the saved round 4 checkpoint as the reference.** It drove the country scene and stayed near the route on both town scenes. It finished stationary for 21.78 seconds on seed 2 and ran a stop sign on seed 7. The expert finished moving on both. The saved model still had those two problems with expert steering. With expert pedals it cleared seed 2, but crashed on seed 7. The two control tasks need separate checks.
 
 ## What changed
@@ -51,7 +53,7 @@ The saved model had ten seeds, randomized placements and four takeover rounds. I
 - **Memory.** Compare the 256-unit GRU with the grouped control. Both trained on four 16-frame windows per batch. Each window started with fresh state. Inference carried state for the entire drive. Recomputing batch normalization on shuffled frames did not resolve the problem. A second pair froze the aligned model's vision networks and trained new heads on their features. These tests leave longer sequences, warm starts and recurrent takeover training open.
 - **Interventions.** Extra training and each takeover branch started from the same aligned checkpoint. Each got ten more epochs at 0.0001, with 303 additional slots filled with takeovers and random expert examples. Lateral triggers used 0.6 m or 6° and handed control to the expert for three seconds. The stall trigger added four seconds below 0.25 m/s as another reason to call the expert. Correcting the speed plan changed the states reached and the number of examples. Lateral takeovers supplied 215 frames before and 123 after. Adding the stall trigger supplied 303 and 180 respectively.
 
-See the [training commands](../training/README.md#compare-live-drives) to repeat the main comparisons. The runner uses the corrected speed plan and matches the extra training count to the largest set of interventions in that run. Historical timing, controller diagnostics, speed prediction, spatial pooling, loss changes and the frozen and recalibrated models were separate checks.
+See the training commands to repeat the main comparisons. The runner uses the corrected speed plan and matches the extra training count to the largest set of interventions in that run. Historical timing, controller diagnostics, speed prediction, spatial pooling, loss changes and the frozen and recalibrated models were separate checks.
 
 ## Was the speed target repeatable?
 
@@ -84,7 +86,7 @@ Keep the saved checkpoint for demonstrations and keep scenes 2 and 7 in the benc
 
 The optional 256-unit LSTM shares both cameras, vehicle and route inputs, memory, and a single readout for steering, acceleration and brake hold. The same policy operated all controls in these trials. On the original 20-epoch test it crashed on scene 1, reached only 65.0 and 49.9 m on scenes 2 and 7, and deviated by 15.05, 11.80 and 3.04 m. Neither town drive reached the first stop line. The GRU and grouped controls above used the same window length and training budget, though the exact shuffle order differed between experiments.
 
-The [intersection test](../training/README.md#one-policy-for-curves-and-intersections) trained both models for 12 epochs on four 32-second expert drives. The LSTM trained on 16-frame windows and the single-frame model shuffled individual frames. This compares the training approaches together, without isolating recurrence from batching.
+The intersection test trained both models for 12 epochs on four 32-second expert drives. The LSTM trained on 16-frame windows and the single-frame model shuffled individual frames. This compares the training approaches together, without isolating recurrence from batching.
 
 | Scene | Single frame | LSTM |
 |---|---|---|

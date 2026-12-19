@@ -8,10 +8,22 @@ import numpy as np
 from . import pid_plan
 from .practice import valid_reference
 from .recovery import recovered
-from .sim import Views, _drive, open_env, run_many
+from .pid_driver import Tracker
+from .sim import FPS, Views, _drive, open_env, run_many
 
 OUT = Path("training/runs/lane-pid")
 KINDS = ("center", "lane", "across_in", "across_out")
+
+
+class Oracle(Tracker):
+    """Expert control for supervised examples and comparisons. Send teacher plans through the same compressed interface."""
+    controls_speed = True
+
+    def step(self, telemetry, manual):
+        if self._env.time + 1e-9 >= self.next_capture:
+            self.current = pid_plan.decode(telemetry.state, pid_plan.label(telemetry))
+            self.next_capture = self._env.time + 1 / FPS
+        return self.follow(telemetry.state, manual)
 
 
 def world(seed, template, cfg=None):
@@ -46,7 +58,7 @@ def place(env, seed, kind):
     return spot
 
 
-def demonstration(seed, template, kind=None, distance=False, steering_noise=None, lanes=False):
+def demonstration(seed, template, kind=None, distance=False, steering_noise=None):
     from src.controllers.pid import PIDDriveController
     from src.sim.device import Device
 
@@ -58,9 +70,6 @@ def demonstration(seed, template, kind=None, distance=False, steering_noise=None
         def step(self, telemetry, manual):
             if collecting:
                 target = pid_plan.label(telemetry, env._planner if distance else None)
-                if lanes:
-                    from .lane_trial import lane_targets
-                    target = np.concatenate((target, lane_targets(views.device)))
                 rows.append((*views(), pid_plan.sensors(telemetry.state), target))
                 trace.append(errors(telemetry))
             command = super().step(telemetry, manual)

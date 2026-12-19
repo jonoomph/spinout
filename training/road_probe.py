@@ -4,9 +4,8 @@ import json
 import numpy as np
 
 from . import pid_plan
-from .pid_trial import world
+from .pid_trial import Oracle, world
 from .road_scale import MODELS, OUT, RESERVED, TRAIN
-from .score_pid import Oracle
 from .sim import Views, _drive, run_many
 
 

@@ -1,5 +1,10 @@
 # Driving model: training plan and notes
 
+## Current baseline
+
+Use the [training recipe](../training/README.md) to rebuild the dual-camera lane driver. Keep its lane reader fixed for the next speed experiment. Measure both underspeed and overspeed, then add stop and resume scenarios. Earlier planning notes follow.
+
+
 Planning notes from 16 December 2026, revised twice on 17 December, the second time around one live training loop. The steps were then put in a new order: a model drives early, the expert is improved alongside, and real roads are checked from the start. The trainer and [live smoke comparisons](training-smoke.md) now cover the first driving experiments. Each number is marked as one of:
 
 - **measured**: run on the Zenbook (Ryzen 7 8840HS, Radeon 780M) on one of those days

@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, IterableDataset
 
-from .perception import History, LaneReader, backbone, export, objective, weights
+from .perception import History, LaneReader, backbone, encode_road, export, objective, weights
 from .perception_roads import manifest
 from .temporal import make_memory, measure, track
 
@@ -30,22 +30,7 @@ def prepare(root, device):
             if shutil.disk_usage(root).free < 50 * 2**30:
                 raise RuntimeError("Not enough space for more cached roads")
             seed = row["seed"]
-            path = root / "raw" / f"{seed}.npz"
-            with np.load(path) as data:
-                road, wide = [torch.from_numpy(data[key]) for key in ("road", "wide")]
-                n = int(data["continuous"])
-                target = torch.from_numpy(np.column_stack((data["pose"], data["geometry"].reshape(len(road), -1))))
-                sensors = torch.from_numpy(data["state"][:n])
-            maps = torch.cat([camera(a.to(device), b.to(device)).half().cpu()
-                              for a, b in zip(road.split(32), wide.split(32))])
-            if not maps.isfinite().all() or not target[:, :2].isfinite().all():
-                raise ValueError(f"Nonfinite pose or image features on {seed}")
-            dest = feature(root, seed)
-            torch.save(dict(maps=maps, target=target, state=sensors), dest.with_suffix(".tmp"))
-            dest.with_suffix(".tmp").replace(dest)
-            # Only remove this run's transient camera data after a successful cache write.
-            path.unlink()
-            print(time.strftime("%T"), "encoded", seed, flush=True)
+            encode_road(root / "raw" / f"{seed}.npz", feature(root, seed), camera, device)
         if done:
             return
         if not pending:
@@ -140,7 +125,7 @@ def split_seeds(root, split):
     return [r["seed"] for r in manifest(root) if r["split"] == split and feature(root, r["seed"]).exists()]
 
 
-def train(root, device, until, resume=False):
+def train(root, device, until, resume=False, *, validation_count=15, anchor_count=10, replay=None):
     torch.manual_seed(41)
     rng = np.random.default_rng(41)
     reader = weights(LaneReader(), "frame", device)
@@ -186,9 +171,9 @@ def train(root, device, until, resume=False):
               "validation", round(report["validation"]["loss"], 5), "best", best["checkpoint"], flush=True)
 
     while time.time() < until:
-        validation = split_seeds(root, "validation")[:15]
-        anchor = split_seeds(root, "train")[:10]
-        if len(validation) == 15 and len(anchor) == 10:
+        validation = split_seeds(root, "validation")[:validation_count]
+        anchor = split_seeds(root, "train")[:anchor_count]
+        if len(validation) == validation_count and len(anchor) == anchor_count:
             break
         if (root / "encoded").exists():
             raise ValueError("Too few training or validation roads")
@@ -218,16 +203,23 @@ def train(root, device, until, resume=False):
             save()
         best = best_checkpoint(record)
         stale = record[-1]["checkpoint"] - best["checkpoint"]
-        if plateau(record):
+        if replay is not None and rounds >= len(replay):
+            break
+        if replay is None and plateau(record):
             print("Validation plateau", flush=True)
             break
-        optimizer.param_groups[0]["lr"] = .0001 if stale < 2 else .000035
-        order = rng.permutation(seen).tolist()
+        rate, count = ((.0001 if stale < 2 else .000035), len(seen)) if replay is None else replay[rounds]
+        optimizer.param_groups[0]["lr"] = rate
+        order = rng.permutation(seen).tolist()[:count]
         for i in range(0, len(order), 6):
             if time.time() >= until or (root / "pause").exists():
                 break
             steps += update(reader, optimizer, root, order[i:i+6], device, repeats=1)
         else:
+            if len(order) < len(seen):
+                # The original timed run stopped partway through its final replay.
+                save()
+                break
             rounds += 1
         save()
     if record[-1]["steps"] != steps:
@@ -239,10 +231,10 @@ def load_reader(root, number):
     return checkpoint["reader"]
 
 
-def test(root, device):
+def test(root, device, count=15):
     best = json.loads((root / "best.json").read_text())["checkpoint"]
-    seeds = split_seeds(root, "test")[:15]
-    if len(seeds) < 15:
+    seeds = split_seeds(root, "test")[:count]
+    if len(seeds) < count:
         raise ValueError("Test roads are incomplete")
     reader = LaneReader().to(device)
     history = weights(History(), "returns", device)

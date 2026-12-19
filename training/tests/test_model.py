@@ -84,16 +84,6 @@ def test_record_only_fresh_commands():
     assert ticks == [1, 7, 13]
 
 
-def test_stop_errors_even_when_accuracy_is_high():
-    from training.memorize import fit_report
-
-    data = dict(steer=np.zeros(100), accel=np.zeros(100), stop=np.arange(100) == 0)
-    report = fit_report(np.zeros((100, 5)), data)
-    assert report["stop_accuracy"] == 0.99
-    assert report["missed_stops"] == report["stop_examples"] == 1
-    assert report["false_stops"] == 0
-
-
 @pytest.mark.parametrize("lstm", [False, True])
 def test_recurrent_export_streams_like_training(tmp_path, lstm):
     model = DrivingModel(pretrained=False, memory=32, feedback=True, lstm=lstm).eval()
@@ -113,25 +103,6 @@ def test_recurrent_export_streams_like_training(tmp_path, lstm):
         np.testing.assert_allclose(state[0], final[drive].numpy(), atol=1e-4)
 
 
-def test_comparison_never_splices_drives_in_a_window():
-    from training.compare import examples
-
-    drives = [dict(steer=np.arange(n), scalars=np.zeros((n, len(SCALARS) + 2))) for n in (5, 3)]
-    data = examples(drives, steps=2, feedback=False)
-    assert data["steer"].tolist() == [0, 1, 2, 3, 0, 1]
-    assert data["scalars"].shape == (6, len(SCALARS))
-
-
-def test_recovery_comparison_equalizes_training_updates():
-    from training.compare import matched_data
-
-    original = {"steer": np.arange(5)}
-    for n in (0, 2, 4):
-        result = matched_data(original, [{"steer": np.full(n, -1)}], total=4, seed=41)
-        assert len(result["steer"]) == 9
-        assert (result["steer"] == -1).sum() == n
-
-
 def test_expert_takeover_holds_the_speed_plan(monkeypatch):
     from types import SimpleNamespace
     from training.sim import model_controller
@@ -146,15 +117,6 @@ def test_expert_takeover_holds_the_speed_plan(monkeypatch):
     driver.expert = False
     assert not driver.controls_speed
     assert model_controller("unused", "steer").controls_speed
-
-
-def test_speed_targets_do_not_cross_the_end_of_a_drive():
-    from training.compare import speed_targets
-
-    drives = [{"steer": np.zeros(n), "scalars": np.arange(n)[:, None] / 30.0} for n in (12, 3, 11)]
-    targets = speed_targets(drives)
-    np.testing.assert_allclose(targets[[0, 1, 15]], [1.0, 1.1, 1.0])
-    assert np.isfinite(targets).sum() == 3
 
 
 def test_speed_controller_converts_to_bounded_acceleration():

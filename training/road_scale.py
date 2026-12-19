@@ -2,26 +2,24 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
 
 import numpy as np
 
 from .one_road import OUT as SINGLE, SEED, SECONDS, Assisted, check_road, perturbation
 from .pid_driver import LaneDriver
-from .pid_trial import demonstration
+from .pid_trial import Oracle, demonstration
 from .practice import valid_reference
-from .score_pid import Oracle
-from .sim import _drive, open_env, run_many
+from .sim import RUNS, _drive, open_env, run_many
 
-OUT = Path("training/runs/ten-roads")
+OUT = RUNS / "ten-roads"
 TRAIN = (SEED, *range(701, 707), 708, 709, 711)
 
 
-def lessons():
-    for seed in TRAIN:
+def lessons(seeds=TRAIN, disturbances=6, workers=7):
+    for seed in seeds:
         jobs = [(seed, "country", None, True, noise)
-                for noise in [None, *(perturbation(i) for i in range(6))]]
-        runs = run_many(demonstration, jobs, 7)
+                for noise in [None, *(perturbation(i) for i in range(disturbances))]]
+        runs = run_many(demonstration, jobs, workers)
         (OUT / f"lessons-{seed}.json").write_text(json.dumps([r for r, _ in runs], indent=2))
         accepted = [row for report, row in runs if report["accepted"]]
         print("Accepted", len(accepted), "on", seed, flush=True)

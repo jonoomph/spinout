@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from training import plan
+from training.plan import road_state
 from training.preview import CYAN, GREEN, WHITE, Preview, ribbon
 
 
@@ -99,3 +100,10 @@ def test_tracking_steers_toward_path_and_can_keep_direct_pedals():
 def test_tracking_short_path_preserves_steering_and_holds_stop():
     future = np.zeros(plan.SHAPE)
     assert plan.track(future, .1, .3, 1., False, pedals=True) == (.3, -.1, True)
+
+
+def test_road_state_is_signed_and_drops_past_end():
+    planner = SimpleNamespace(_last_projection=(50., 0., 0.), s=[0., 75.],
+                              _curvatures_at=lambda stations: (stations - 60.) / 1000.)
+    target = SimpleNamespace(road_lateral_error=-1.25, road_heading_error=.15)
+    np.testing.assert_allclose(road_state(planner, target), [-1.25, .15, -.005, .005, np.nan])

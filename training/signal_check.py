@@ -1,20 +1,18 @@
 """Small fixed placements to check the planner contract before scaling up."""
 import argparse
 import json
-from pathlib import Path
 
 import numpy as np
 
 from . import pid_plan
 from .one_road import check_road
 from .pid_driver import LaneDriver
-from .pid_trial import errors, world
+from .pid_trial import Oracle, errors, world
 from .recovery import recovered
 from .road_scale import MODELS
-from .score_pid import Oracle
-from .sim import FPS, _drive, run_many
+from .sim import FPS, RUNS, _drive, run_many
 
-OUT = Path("training/runs/signals")
+OUT = RUNS / "signals"
 SEEDS = (102, 702, 801, 802)
 OFFSETS = (-1., -.45, .45, 1., "left", "right")
 

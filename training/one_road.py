@@ -7,8 +7,7 @@ import numpy as np
 
 from . import pid_plan
 from .pid_driver import LaneDriver
-from .pid_trial import OUT as PRIOR, demonstration, world
-from .score_pid import Oracle
+from .pid_trial import OUT as PRIOR, demonstration, world, Oracle
 from .sim import FPS, _drive, run_many
 
 OUT = Path("training/runs/one-road")

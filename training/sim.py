@@ -13,10 +13,13 @@ from __future__ import annotations
 import math
 import os
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
 from typing import Callable, Optional
 
 import numpy as np
 
+# A reproduction and all its spawned simulators share a private output directory.
+RUNS = Path(os.environ.get("SPINOUT_RUNS", "training/runs"))
 FPS = 10.0                          # moments a second
 SIZE = (512, 192)                   # width, height of each picture the model sees
 ROAD_FOCAL = 910.0                  # px: the long-range camera, as openpilot's model sees it

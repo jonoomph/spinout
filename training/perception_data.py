@@ -6,9 +6,8 @@ import numpy as np
 
 from . import pid_plan
 from .one_road import check_road
-from .pid_trial import world
+from .pid_trial import Oracle, world
 from .road_scale import TRAIN
-from .score_pid import Oracle
 from .signal_check import OUT
 from .sim import FPS, Views, _drive, run_many
 
