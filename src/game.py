@@ -27,6 +27,7 @@ from src.sim.debug_session import Session
 from src.sim.pause import ENDED_ACTIONS
 from src.sim.controls import (
     get_controls,
+    reset_steering,
     has_joystick,
     STEER_MAX,
     ACCEL_MAX,
@@ -157,6 +158,60 @@ def ask_mark_note(env, number: int, rows) -> tuple:
         clock.tick(30)
 
 
+def choose_approach(env, previous=None):
+    """Choose a route object on the frozen scene. Return (approach, quit)."""
+    from src.sim.approach import Approach, targets
+
+    options = targets(env.world) if env.world is not None and env.scenario is None else []
+    where = env._planner._last_projection
+    station = where[0] if where is not None else 0.
+    index = next((i for i, item in enumerate(options) if item.station > station), 0)
+    lead, speed, phase = 40, 0, 0
+    if previous and previous.target in options:
+        index = options.index(previous.target)
+        lead, speed, phase = previous.lead, previous.speed, previous.phase
+    clock = pygame.time.Clock()
+    while True:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                return None, True
+            if event.type != pygame.KEYDOWN:
+                continue
+            key = event.key
+            if key == pygame.K_ESCAPE or not options:
+                return None, False
+            if key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                return Approach(options[index], lead, speed, phase), False
+            if key in (pygame.K_LEFT, pygame.K_RIGHT):
+                index = (index + (1 if key == pygame.K_RIGHT else -1)) % len(options)
+            elif key in (pygame.K_UP, pygame.K_DOWN):
+                lead = min(200, max(5, lead + (5 if key == pygame.K_UP else -5)))
+            elif key in (pygame.K_w, pygame.K_s):
+                speed = min(30, max(0, speed + (1 if key == pygame.K_w else -1)))
+            elif key in (pygame.K_a, pygame.K_d):
+                phase = (phase + (1 if key == pygame.K_d else -1)) % 120
+        if options:
+            target = options[index]
+            tag = f"  /  {target.turn}" if target.turn else ""
+            clock_label = f"Start at {phase} s"
+            if target.kind == "signal":
+                light = next(s for s in env.world.route.stops if s["s"] == target.station and s["kind"] == "signal")
+                if light.get("state_fn"):
+                    clock_label += f"    {light['state_fn'](phase).title()}"
+            rows = [("Left / Right", f"{index+1} of {len(options)}    {target.name}{tag}"),
+                    ("Route position", f"{target.station:.0f} m"),
+                    ("Up / Down", f"{min(lead, target.station):.0f} m before"),
+                    ("W / S", f"{speed} m/s    ({speed * 2.237:.0f} mph)"),
+                    ("A / D", clock_label),
+                    ("Shift + J", "Repeat last approach")]
+            actions = (("Esc", "Cancel"), ("Enter", "Jump"))
+        else:
+            rows = [("No targets", "Try a generated town route")]
+            actions = (("Esc", "Back"),)
+        env.show_paused(stats=rows, title="Jump to approach", actions=actions)
+        clock.tick(30)
+
+
 def new_seed() -> int:
     """A seed for a new drive: six digits, short enough to read off the pause screen."""
     return 100000 + secrets.randbelow(900000)
@@ -277,7 +332,34 @@ def main(argv=None, *, driver=None, config=None) -> None:
     start_over = (pygame.K_RETURN, pygame.K_KP_ENTER)
     seed_click = SeedClick()
 
+    previous = None
+
+    def jump(event):
+        nonlocal previous, done, lever_held, paused, info
+        if previous and getattr(event, "mod", 0) & pygame.KMOD_SHIFT:
+            approach = previous
+        else:
+            approach, done = choose_approach(env, previous)
+        env.resume()
+        if approach is None:
+            return False
+        seed_click.leave(env)
+        drive.end(env, "jump")
+        approach.start(env)
+        reset_steering()
+        previous = approach
+        lever_held = 0.
+        paused = False
+        info = {}
+        start_recording(False)
+        drive.info["approach"] = dict(station=approach.station, speed=approach.speed, phase=approach.phase)
+        env.hud_note(approach.target.name, f"{approach.target.station - approach.station:.0f} m ahead")
+        return True
+
     def restart() -> None:
+        nonlocal previous, lever_held
+        previous = None
+        lever_held = 0.
         # Always a new one: a seed asked for (--seed) is the first drive's, not every drive's.
         seed = new_seed()
         drive.end(env, "restart")
@@ -294,6 +376,10 @@ def main(argv=None, *, driver=None, config=None) -> None:
     while not done:
         events = pygame.event.get()
         actions: list = []          # what the game did to the car this frame, for the recording
+        request = next((e for e in events if e.type == pygame.KEYDOWN and e.key == pygame.K_j), None)
+        if request is not None and not any(e.type == pygame.QUIT for e in events):
+            jump(request)
+            continue
         if paused:
             for event in events:
                 if event.type == pygame.QUIT:
@@ -407,20 +493,25 @@ def main(argv=None, *, driver=None, config=None) -> None:
         if (terminated or truncated) and not done:
             # The drive is over: show how it went until Esc exits or Enter starts over.
             title = "Crashed" if info.get("reason") == "crash" else "Drive over"
-            again = False
-            while not done and not again:
+            again = jumped = False
+            while not done and not again and not jumped:
                 for event in pygame.event.get():
                     if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
                         done = True
+                    elif event.type == pygame.KEYDOWN and event.key == pygame.K_j:
+                        jumped = jump(event)
+                        break
                     elif event.type == pygame.KEYDOWN and event.key in start_over:
                         again = True
                     else:
                         seed_click.handle(env, event)
-                if not done and not again:
+                if not done and not again and not jumped:
                     env.show_paused(title=title, actions=ENDED_ACTIONS, alert=info.get("reason") == "crash",
                                     notes=seed_click.notes())
                     clock.tick(30)
             seed_click.leave(env)
+            if jumped:
+                continue
             if again:
                 restart()
                 continue

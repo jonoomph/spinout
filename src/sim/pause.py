@@ -16,8 +16,8 @@ _DIM = (8, 10, 14, 150)
 _CARD = (12, 14, 18, 235)
 
 # What can be pressed: (key, what it does).
-PAUSED_ACTIONS: Tuple[Tuple[str, str], ...] = (("Esc", "Exit"), ("Enter", "Start over"), ("Any key", "Keep driving"))
-ENDED_ACTIONS: Tuple[Tuple[str, str], ...] = (("Esc", "Exit"), ("Enter", "Start over"))
+PAUSED_ACTIONS: Tuple[Tuple[str, str], ...] = (("Esc", "Exit"), ("Enter", "Start over"), ("J", "Jump"), ("Other", "Resume"))
+ENDED_ACTIONS: Tuple[Tuple[str, str], ...] = (("Esc", "Exit"), ("Enter", "Start over"), ("J", "Jump"))
 
 
 NOTE_LINES = 4          # the most lines a typed note may run to

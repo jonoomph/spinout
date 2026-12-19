@@ -18,6 +18,12 @@ _joystick = None
 _is_wheel = False
 
 
+def reset_steering():
+    """Discard held keyboard steering when starting a new approach."""
+    global _steer_idx
+    _steer_idx = 0
+
+
 def _update_steer(keys):
     """Return the discrete steering index for keyboard control."""
     global _steer_idx

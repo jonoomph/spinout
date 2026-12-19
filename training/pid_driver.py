@@ -26,6 +26,14 @@ class PlanPreview(Preview):
 class LanePreview(PlanPreview):
     modes = (*PlanPreview.modes, "Blue PID path / white predicted lane edges")
 
+    def label(self):
+        if self.sample is None or not hasattr(self.sample[0], "objects"):
+            return super().label()
+        values = self.sample[0].objects
+        control = ("No control", "Stop sign", "Red light", "Yellow light", "Green light")[int(values[0])]
+        line = f" · Line {values[4]:.0f} m" if values[4] >= 0 else ""
+        return f"Prediction · {control}{line}"
+
     def boundaries(self, frame, plan):
         # The lane predictions share arc-length stations with the fitted PID path.
         forward = np.interp(pid_plan.LANE_METRES, pid_plan.METRES, plan[:, 0])
@@ -75,13 +83,14 @@ class LaneDriver(Tracker):
         if self.output == "distance_plan":
             self.name = "60 m lane planner + PID"
         preview = LanePreview if any(x.name == "lanes" for x in self.session.get_outputs()) else PlanPreview
+        self.objects = any(x.name == "objects" for x in self.session.get_outputs())
         self.preview = preview() if interactive else None
         self.worker = None
         self.pending = None
 
     def on_attach(self):
         self.device = Device(self._env)
-        self.views = Views(self.device)
+        self.views = Views(self.device, full_road=self.objects)
         if self.preview is not None:
             self.worker = ThreadPoolExecutor(max_workers=1)
 
@@ -107,6 +116,8 @@ class LaneDriver(Tracker):
         if self.preview is not None:
             if isinstance(self.preview, LanePreview):
                 self.pose.lanes = outputs[2].reshape(3, len(pid_plan.LANE_METRES))
+            if self.objects:
+                self.pose.objects = outputs[3][0]
             line = pid_plan.path(self.current, plan[0] if spatial else None)
             self.preview.update(self.pose, line, self.reference)
 
@@ -135,6 +146,8 @@ class LaneDriver(Tracker):
             names = [self.output, "next_memory"]
             if isinstance(self.preview, LanePreview):
                 names.append("lanes")
+                if self.objects:
+                    names.append("objects")
             if self.worker is None:
                 self.accept(self.session.run(names, inputs))
             else:

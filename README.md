@@ -37,8 +37,13 @@ Drive with the arrow keys, or press `S` and let the expert drive. Press `H` in t
 | `L` | Show what the radar and lidar see |
 | `R` | A new drive |
 | `M` | Mark something odd, with an optional note |
+| `J` / `Shift+J` | Jump to an approach / repeat the last approach |
 | `G` | Record the screen to an mp4 (60 fps, in `~/Videos/Spinout`); `G` again stops |
 | `Esc` | Pause, with your score and the drive's seed |
+
+Press **J** while driving, paused or on the crash screen. Use **Left / Right** to choose a stop sign, traffic light or intersection along the current route. **Up / Down** sets the distance before it (40 m by default), **W / S** changes starting speed and **A / D** changes the start clock. The menu shows the light at the selected start time. Press **Enter** to jump or **Esc** to cancel.
+
+**Shift+J** repeats that setup on the same generated road. It starts a fresh drive, clearing the driver's memory, traffic history and score. Scripted scenarios and routes without junctions have no targets.
 
 Every drive comes from a seed. Click it on the pause screen to copy it, and `python -m src.game --seed 482913` drives the same world, traffic and weather again.
 

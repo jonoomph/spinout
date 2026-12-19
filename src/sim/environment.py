@@ -656,7 +656,10 @@ class Environment:
 
         self._set_status(0.7, "Loading car...")
 
-        # Load car data and spawn the car --------------------------------------
+        self._spawn()
+
+    def _spawn(self, station=15.0, speed=0.0, phase=0.0):
+        """Start a fresh episode on the loaded terrain and route."""
         with open(DATA_DIR / "cars.json") as f:
             cars = json.load(f)
 
@@ -676,8 +679,12 @@ class Environment:
             )
             self.car.body.pos = np.array([start_x, rest_y, start_z])
         else:
-            pos, rot = get_safe_start_position_and_rot(self.terrain, rp, 15.0)
+            pos, rot = get_safe_start_position_and_rot(self.terrain, self.rp, station)
             self.car.body.pos, self.car.body.rot = pos, rot
+            if speed:
+                self.car.body.vel = speed * rot.rotate(np.array([0., 0., 1.]))
+                for wheel in self.car.wheels:
+                    wheel.ang_vel = speed / wheel.radius
             begin = self.scenario.start() if self.scenario is not None else None
             if begin is not None:
                 # A scene says where the car is, the way it points and how fast it is going.
@@ -693,7 +700,7 @@ class Environment:
 
         # Reset counters --------------------------------------------------------
         self.step_count = 0
-        self.time = 0.0
+        self.time = phase
         self.episode_cost = 0.0
         self.struck, self._struck_ids = [], set()
         self.distance_m = 0.0
@@ -2790,6 +2797,28 @@ class Environment:
         if options is not None:
             self.cfg.update(options)
         self._build_world()
+        return self._reset_drive()
+
+    def restart_at(self, station: float, *, speed: float = 0., phase: float = 0.):
+        """Restart on this route, in metres, m/s and simulation seconds. Preserve the renderer."""
+        if self.world is None or self.scenario is not None:
+            raise ValueError("An approach needs a generated road")
+        if not (0 <= station < self.world.route.length and 0 <= speed < math.inf and 0 <= phase < math.inf):
+            raise ValueError("Invalid approach position, speed or phase")
+        if self._free_camera_active:
+            self._exit_free_camera()
+        self._shots = None
+        self.set_turn_signal("")
+        self._planner.set_plan(self.plan["drive_line"], self.plan.get("speed_limits"), self.plan)
+        self._spawn(station, speed, phase)
+        # Do not count the lines we skipped as violations or seen signs.
+        for stop in self._planner.stops:
+            if stop.s < station:
+                stop.cleared = True
+        self._planner._time = phase
+        return self._reset_drive()
+
+    def _reset_drive(self):
         self._traffic_owed, self._steps_to_come = 0.0, 0
         self._refresh_initial_telemetry()
         self._controller_timer = 0.0

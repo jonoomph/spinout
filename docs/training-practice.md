@@ -507,3 +507,56 @@ The loss improved on every test road. The worst lateral excursion in the new tes
 Checkpoint 15 passed all 24 familiar placements and eight moving nudges. The separate 801 steering replay peaked at 1.14 m and finished at 0.36 m. See `training/runs/hour-01/report.html` for the loss curves and `gallery.html` for matching expert-driven frames. The gallery compares checkpoints 0, 4 and 15 at the same timestamps on validation roads 41006, 41007 and 41000. Each comparison checks the cumulative hash of the camera and sensor inputs. The exported file is `training/runs/signals/perception-hour-01-015.onnx`.
 
 On the wider validation recovery test, checkpoint 15 passed **58/60**, including 29/30 full-lane starts and all 31 unflagged starts. Both failures were on 41007. The one-meter placement failed to recenter in time and the full-lane placement on the right crashed. In the separate speed diagnostic, checkpoint 15 passed both 41006 and 41007 with expert speed, with peak errors of 0.161 and 0.394 m respectively. Both failed with expert steering and learned speed.
+
+## Speed and stopping from checkpoint 15
+
+The first [speed experiment](../training/README.md#experiment-with-speed-and-stopping) froze checkpoint 15 and added one 64-unit GRU to the same ONNX driver. A replay of 12 consecutive town frames matched the original ONNX within 0.000016 across all outputs. The original camera pair, lane reader, recurrent lane state, curvature, bank and PID controllers stay in place. A different speed plan can still change steering because the controller samples the curve at distances calculated from predicted speed.
+
+The expert drove 40 seconds on each country road and 60 seconds in each town. Country seeds were 61000–61015 and 61500–61503, town seeds 62000–62015 and 62500–62503. The first range of each is for training, the second for validation. Two expert runs ended off terrain (61008 and 61503), leaving **31 training and seven validation drives**. The expert supplied a three-second speed and acceleration preview, known sign or light state and distance to its intended stop. The driver saw no planner, speed limit, signal state or stop location. Its inputs were the two cameras and measured speed, steering angle and yaw rate. There were no other road users.
+
+| Model | Speed error, m/s | Acceleration error, m/s² | Original country passes | Country crashes | Town passes | Town crashes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Checkpoint 15 | 4.65 | 0.99 | 13/15 | 1 | 0/4 | 4 |
+| Joint GRU | 1.23 | 0.75 | 7/15 | 0 | 0/4 | 0 |
+| Visual controls | 0.95 | 0.59 | 11/15 | 0 | 0/4 | 2 |
+| Visual controls with speed variation | 1.52 | 0.68 | 13/15 | 0 | 0/4 | 3 |
+
+Errors average absolute deviations over all 31 forecast samples on the seven **expert-driven** validation roads. Passes and crashes come from separate model-driven runs. For the original 15 country validation roads the historical score allows excessive speed. Three checkpoint 15 drives and one speed-variation drive exceeded 120% of expert distance. On 41008 the latter still covered 236%. On the three new country validation roads the models passed 3, 2, 2 and 3 respectively with an upper bound of 120%.
+
+On the separate 15 country test roads (51000–51014), the speed-variation version passed **13/15** against checkpoint 15's **12/15**. Both had zero crashes. Counting progress above 120% as a failure too gives **10/15** against **9/15**. Mean absolute deviation from expert progress fell from 25.7% to 19.7%, but the fastest run still covered 176% of the expert distance. These roads have been evaluated before. The one additional pass is promising, with too little evidence to replace the reference.
+
+The joint model learned all outputs from recurrent state. The visual version moved the control classifier and distance estimate to pooled camera features, added dropout and got more updates. That comparison changes several things together. The final version only added a speed bias per training drive, drawn with a standard deviation of 4 m/s. We adjusted the earlier model's relative speed feature to preserve its absolute forecast and left the expert target fixed. The bias is a sensitivity experiment. It does not simulate the changes in the pictures caused by actually driving faster.
+
+- **Copying speed** was a plausible shortcut. With the same camera frames, increasing the speed input by 4 m/s shifted the mean three-second forecast by 2.46 m/s in the visual model and 0.18 m/s after varying training speeds.
+- **Stopping** remained unreliable. The joint model reached only four signs, stopped near three and crossed after stopping only once. It also crossed a red after waiting. The speed-variation model ran seven signs and two red lights. Stops in this experiment were sampled at 10 Hz. The script now records the first stop and time below 0.5 m/s at physics rate. The simulator judges violations separately.
+- **Recognition** needs a direct check. On the visual model's auxiliary classifier, only 38 of 359 expert-known red frames and zero of 109 green frames were classified correctly. These are correlated frames from four drives. A control the expert remembers may already be out of frame. The visual classifier had no memory, and the recurrent stop decision could still use speed.
+- **Town steering** failed even with expert speed. All four drives exceeded 1.25 m of lateral error, with peaks of 3.59–5.39 m and two crashes. The fully expert drives stayed within 0.11 m. The frozen country reader needs separate intersection practice before town results can isolate speed control.
+
+Keep checkpoint 15 as the reference. The next controlled comparison should use expert steering to score stopping, and pair the same approaches at different actual speeds and signal phases. Check visible control recognition separately from remembering a previously seen control. Train the lane reader through straight intersections and verify it with expert speed before combining the changes.
+
+## Intersection perception
+
+The [intersection recipe](../training/README.md#intersection-perception-and-repeatable-approaches) starts from the country driver. Run `junction-01` used checkpoint 15. We kept the image encoder, speed network and PID controller fixed. The lane reader trained on 28 empty, straight-through town routes and four country routes, with extra camera poses shifted up to 2 m and rotated up to 7°. Five other towns determined the training duration. On six separate towns, 508 original and shifted views within 10 m before to 35 m after a controlled crossing gave mean absolute lane centre error at 10 m of **0.60 m before and 0.10 m after** tuning.
+
+We repeated the four town drives from the speed experiment (62500–62503). With expert speed, the car had to stay within 1.25 m of its lane centre. Country scores use the original 15 validation roads and original pass rule.
+
+| Lane reader | Town steering passes | Peak town error | Country passes | Country mean drift |
+| --- | ---: | ---: | ---: | ---: |
+| Checkpoint 15 | 0/4 | 5.39 m | 13/15 | 0.107 m |
+| Tuned | 4/4 | 0.38 m | 12/15 | 0.208 m |
+| 60% tuned weights, 40% original | 4/4 | 0.36 m | 13/15 | 0.133 m |
+
+The blend is a preview candidate chosen using these results. Each version crashed once on country validation. Four blended drives exceeded 120% of expert progress, up from three. With the original learned speed, checkpoint 15 crashed in all four towns. Both updated versions avoided crashes but each **ran nine stop signs and one red light** across the four drives. Keep checkpoint 15 as the reference.
+
+### What the cameras see
+
+We trained two detectors on matched images, including the same poses rendered under different light phases. Both got the wide camera. One also got the 96 rows above the usual narrow crop. We chose detection thresholds on validation roads. The game's jump feature supplied 556 views across 16 additional towns (74000–74015), with approaches at 60, 40, 25 and 12 m where space allowed. Views from one approach are correlated. A correct detection requires the right class and a location within 8 pixels in a camera that can see the target.
+
+| Narrow view | Correct light colour and position (264) | Correct stop sign (127) | False detection (165 negatives) | Stop line recall | Distance error on located lines |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cropped | 11.4% | 77.2% | 5.5% | 36.8% | 10.88 m |
+| Full | 68.2% | 69.3% | 10.9% | 36.6% | 10.71 m |
+
+The added sky area helped with high lights. Sign recognition regressed and the line distance is too unreliable for braking. The HUD displays these estimates. The driver receives no object labels, light phases or jump targets as inputs.
+
+Next, repeat each approach at several actual speeds with the same light phase. Check the distance labels against the visible paint and score distance by range. Measure missed stops, early stops, red crossings and successful restarts separately before connecting the detector to speed control.

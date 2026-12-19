@@ -119,6 +119,8 @@ class Replayer:
             controller.attach(env)
             if info.get("autosteer_at_start"):
                 controller.reset()
+        if "approach" in info:
+            env.restart_at(**info["approach"])
         env.surface_idx = int(info.get("surface_idx", getattr(env, "surface_idx", 0)))
         if self.render:
             env.prepare_renderer()

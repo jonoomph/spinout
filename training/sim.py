@@ -65,10 +65,12 @@ def open_env(seed: int, world: Optional[str] = None, cfg: Optional[dict] = None)
 
 
 class Views:
-    """The two pictures the model sees, ``(192, 512, 3)`` uint8 RGB each."""
+    """Two 512×192 RGB views. With full_road the narrow camera retains all 288 rows."""
 
-    def __init__(self, device) -> None:
+    def __init__(self, device, *, full_road=False) -> None:
         from src.sim.device import CameraSpec
+
+        self.full_road = full_road
 
         width, height = SIZE
         self.device = device
@@ -80,7 +82,9 @@ class Views:
 
     def __call__(self):
         height = SIZE[1]
-        road = self.device.image(self.road)[self.tall - height:]
+        road = self.device.image(self.road)
+        if not self.full_road:
+            road = road[self.tall - height:]
         return np.ascontiguousarray(road), self.device.image(self.wide)
 
 

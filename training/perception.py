@@ -231,7 +231,9 @@ class Drive(nn.Module):
         self.register_buffer("fit", curve_fit())
 
     def forward(self, road, wide, scalars, memory):
-        maps = self.camera(road, wide)
+        return self.from_maps(self.camera(road, wide), scalars, memory)
+
+    def from_maps(self, maps, scalars, memory):
         plan, (h, c) = self.planner(final_maps(maps, self.tail), scalars[:, None],
                                     memory[:, :256].unsqueeze(0).chunk(2, dim=2))
         next_state = [h[0], c[0]]
